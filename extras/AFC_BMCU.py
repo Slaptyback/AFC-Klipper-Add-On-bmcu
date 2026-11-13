@@ -15,8 +15,12 @@ from __future__ import annotations
 
 import binascii
 import contextlib
+import json
+import math
 import os
+import queue
 import struct
+import threading
 import traceback
 from configparser import Error as error
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TYPE_CHECKING
@@ -68,6 +72,25 @@ FEED_POLL_S = 0.1
 OP_QUERY_S = 1.0
 # The unload's pull-back must see the buffer away from its stops before it starts.
 UNLOAD_BUFFER_READY_S = 4.0
+# Parked lane swap, BMCU-Klipper's values: the contact threshold range of a feed into a
+# parked head (prestage_buffer_limit_pct), the search that finishes a partial prestage
+# (final_search_mm and its floor), the poll and status query periods of the docked
+# pull-back (_u1_background_poll_interval), and the margin of the background time budget.
+PARKED_CONTACT_PCT = 63
+PARKED_CONTACT_MIN_PCT = 55
+PRESTAGE_FINAL_SEARCH_MM = 250.0
+PRESTAGE_REMAINING_MIN_MM = 50.0
+PARKED_PULL_BACK_POLL_S = 0.5
+PARKED_STATUS_QUERY_S = 1.0
+PARKED_SWAP_MARGIN_S = 10.0
+PARKED_SWAP_STOP_WAIT_S = 10.0
+# The unit's own file of unstaged lanes, beside AFC's variables file. A save asked for
+# before AFC's prep is done is tried again every second, for ten minutes at most.
+UNSTAGED_FILE_SUFFIX = ".bmcu"
+UNSTAGED_SAVE_RETRY_S = 1.0
+UNSTAGED_SAVE_RETRIES = 600
+# One file for every BMCU unit: a unit reads, changes and replaces it under this lock.
+_UNSTAGED_FILE_LOCK = threading.Lock()
 
 MSG_HELLO = 0x01
 MSG_PING = 0x02
@@ -159,6 +182,10 @@ _RUNTIME_SYNC = struct.Struct("<14f3B4B")
 
 class BMCUError(Exception):
     """A BMCU link or command failure."""
+
+
+class BMCUStoppedError(BMCUError):
+    """Raised when a wait ended because its caller asked it to stop."""
 
 
 class BMCUTimeoutError(BMCUError):
@@ -1629,6 +1656,31 @@ class afcBMCU(afcUnit):
         self._slot_map: Dict[str, int] = {}
         self._slot_warned: set[str] = set()
         self._operation_active = False
+        self._operation_holds = 0
+        # Parked lane swap: channels holding the status sync, channels whose pull-back was
+        # prepared (value: filament seen at the channel switch then), channels told to stop
+        # and channels a parked swap method is running on.
+        self._parked_swap_held: set[int] = set()
+        self._parked_swap_tail: Dict[int, bool] = {}
+        self._parked_swap_aborted: set[int] = set()
+        self._parked_swap_running: set[int] = set()
+        # Channels whose lane parked_swap_feed left waiting at a head: the lane, its
+        # extruder, whether the head's sensor saw it, mm fed, the buffer reading, whether
+        # parked_swap_engage has set the BMCU following it and mm drawn into the gears.
+        self._parked_swap_prestaged: Dict[int, Dict[str, Any]] = {}
+        # Lanes that read ready to load (loaded_to_hub) with the tip not at the hub but
+        # further back: at the channel switch, or where an unload's pull-back left it.
+        self._unstaged: set[str] = set()
+        # The unstaged lanes are kept in a file of the unit's own so they survive a
+        # restart: whether it was read, what it holds for this unit, the retries left for
+        # a save that waits for AFC's prep, and the writer thread with its queue.
+        self._unstaged_read = False
+        self._unstaged_saved: List[str] = []
+        self._unstaged_queued: List[str] = []
+        self._unstaged_retries = 0
+        self._unstaged_queue: queue.Queue[Any] = queue.Queue()
+        self._unstaged_sentinel = object()
+        self._unstaged_thread: Optional[threading.Thread] = None
         self._prev_states_stale = False
         self._prev_present: Dict[str, bool] = {}
         self._first_connect_pending = False
@@ -1672,7 +1724,8 @@ class afcBMCU(afcUnit):
 
     def _handle_klippy_disconnect(self) -> None:
         """
-        Release the serial port on teardown so a restart can open it again.
+        Release the serial port on teardown so a restart can open it again, and end the
+        writer thread of the unstaged lanes file.
         """
         conn = self._conn
         if conn is not None:
@@ -1680,6 +1733,7 @@ class afcBMCU(afcUnit):
             with contextlib.suppress(Exception):
                 conn.disconnect()
         self._conn = None
+        self._join_unstaged_thread()
 
     def _runtime_payload(self, retract_override: Optional[Tuple[int, float]] = None) -> bytes:
         """
@@ -1886,18 +1940,253 @@ class afcBMCU(afcUnit):
         if self._is_virtual_hub(lane):
             lane._load_state = lane.tool_loaded if state is None else state
 
+    def _set_ready(self, lane: AFCLane, staged: bool) -> None:
+        """
+        Mark a lane whose channel holds filament ready to load. On a virtual hub the lane's
+        load_state is its loaded_to_hub (AFC_lane.py, load_state), so a lane that is to be
+        loaded again must keep it set, as AFC's own unload leaves it (AFC.py:2478) and as
+        the ACE unit does after its unwind (AFC_ACE.py:2431-2432).
+
+        :param lane: the lane
+        :param staged: True when the tip is at the hub, False when it is further back
+        """
+        lane.loaded_to_hub = True
+        if staged:
+            self._unstaged.discard(lane.name)
+        else:
+            self._unstaged.add(lane.name)
+        self._save_unstaged()
+
+    def _set_not_ready(self, lane: AFCLane) -> None:
+        """
+        Mark a lane whose channel no longer holds usable filament not ready to load.
+
+        :param lane: the lane
+        """
+        lane.loaded_to_hub = False
+        self._unstaged.discard(lane.name)
+        self._parked_swap_prestaged.pop(self._slot_map.get(lane.name, -1), None)
+        self._save_unstaged()
+
+    def _is_staged(self, lane: AFCLane) -> bool:
+        """
+        Whether the lane's tip is at the hub, so a feed to the toolhead needs no dist_hub.
+
+        :param lane: the lane
+        :return bool: True for a ready lane that is not known to sit further back
+        """
+        return (bool(lane.loaded_to_hub)
+                and lane.name not in self._unstaged)
+
+    # The unstaged lanes file
+    def _unstaged_file(self) -> Optional[str]:
+        """
+        Path of the unit's own file beside AFC's variables file.
+
+        :return Optional[str]: the path, None when AFC has no variables file
+        """
+        var_file = getattr(self.afc, "VarFile", None)
+        if not var_file:
+            return None
+        return f"{var_file}{UNSTAGED_FILE_SUFFIX}"
+
+    def _read_unstaged(self) -> None:
+        """
+        Read this unit's unstaged lanes from the file, once. Called from the first
+        system_Test: PREP restores every lane's saved state before it tests any lane, so
+        loaded_to_hub is the restored value here. A name is kept only for a lane of this
+        unit that is still ready. A missing file is normal; one that cannot be read or is
+        not in the expected shape is reported once and read as empty.
+        """
+        if self._unstaged_read:
+            return
+        self._unstaged_read = True
+        path = self._unstaged_file()
+        if (path is None
+            or not os.path.exists(path)):
+            return
+        try:
+            with open(path, "r") as f:
+                data = json.load(f)
+            names = data.get(self.name, [])
+            if not all(isinstance(name, str) for name in names):
+                error_str = "a lane name is not text"
+                raise ValueError(error_str)
+        except (OSError, ValueError, AttributeError, TypeError) as e:
+            self.logger.warning(f"BMCU {self.name}: could not read {path}, taking every lane "
+                                f"as staged at the hub: {e}")
+            return
+        self._unstaged_saved = sorted(names)
+        self._unstaged_queued = self._unstaged_saved
+        for name in names:
+            lane = self.lanes.get(name)
+            if (lane is not None
+                and lane.loaded_to_hub):
+                self._unstaged.add(name)
+        self._save_unstaged()
+
+    def _save_unstaged(self) -> None:
+        """
+        Queue the unstaged lanes for the file when they differ from what was last queued
+        for it. As
+        AFC.save_vars (AFC.py:1320) nothing is written before AFC's prep is done, so a
+        start-up cannot replace the file before it was read; the save is tried again later.
+        """
+        names = sorted(self._unstaged)
+        path = self._unstaged_file()
+        if (names == self._unstaged_queued
+            or path is None):
+            return
+        if not getattr(self.afc, "prep_done", False):
+            if self._unstaged_retries == 0:
+                self._unstaged_retries = UNSTAGED_SAVE_RETRIES
+                reactor = self.afc.reactor
+                reactor.register_callback(self._save_unstaged_retry,
+                                          reactor.monotonic() + UNSTAGED_SAVE_RETRY_S)
+            return
+        self._unstaged_queued = names
+        if self._unstaged_thread is None:
+            # A queue and a writer thread, as AFC keeps for its own variables file
+            # (AFC.py:175-179), so a slow disk does not block the reactor.
+            self._unstaged_thread = threading.Thread(target=self._unstaged_worker, daemon=True,
+                                                     name=f"afc_bmcu_{self.name}")
+            self._unstaged_thread.start()
+        self._unstaged_queue.put_nowait((path, names))
+
+    def _save_unstaged_retry(self, eventtime: float) -> None:
+        """
+        Reactor callback: save the unstaged lanes once AFC's prep is done, else look again
+        while retries are left.
+
+        :param eventtime: reactor event time (unused)
+        """
+        self._unstaged_retries -= 1
+        if getattr(self.afc, "prep_done", False):
+            self._unstaged_retries = 0
+            self._save_unstaged()
+            return
+        if self._unstaged_retries > 0:
+            reactor = self.afc.reactor
+            reactor.register_callback(self._save_unstaged_retry,
+                                      reactor.monotonic() + UNSTAGED_SAVE_RETRY_S)
+
+    def _unstaged_worker(self) -> None:
+        """
+        Writer thread loop: write the queued lists in order until the sentinel arrives
+        (AFC.py:1362-1379, _var_write_worker).
+        """
+        while True:
+            item = self._unstaged_queue.get()
+            if item is self._unstaged_sentinel:
+                return
+            path, names = item
+            self._write_unstaged(path, names)
+
+    def _write_unstaged(self, path: str, names: List[str]) -> None:
+        """
+        Write this unit's unstaged lanes into the file, keeping the other units' entries.
+        Runs on the writer thread. The file is written to a temporary one first and then
+        replaced, so it is never left half written (AFC.py:1381-1404,
+        _write_vars_snapshot).
+
+        :param path: the file
+        :param names: sorted lane names
+        """
+        try:
+            with _UNSTAGED_FILE_LOCK:
+                data: Dict[str, Any] = {}
+                if os.path.exists(path):
+                    with contextlib.suppress(OSError, ValueError):
+                        with open(path, "r") as f:
+                            existing = json.load(f)
+                        if isinstance(existing, dict):
+                            data = existing
+                data[self.name] = names
+                temp_path = f"{path}.tmp"
+                with open(temp_path, "w") as f:
+                    f.write(json.dumps(data, indent=4))
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(temp_path, path)
+        except Exception as e:
+            err = f"Error:{e}\n{traceback.format_exc()}"
+            # Back onto the reactor thread before logging, as AFC does (AFC.py:1400-1404).
+            self.afc.reactor.register_async_callback(
+                lambda et, err=err, names=names: self._unstaged_write_failed(err, names))
+            return
+        self.afc.reactor.register_async_callback(
+            lambda et, names=names: self._unstaged_written(names))
+
+    def _unstaged_written(self, names: List[str]) -> None:
+        """
+        On the reactor thread: the file now holds these names.
+
+        :param names: the names written
+        """
+        self._unstaged_saved = names
+
+    def _unstaged_write_failed(self, err: str, names: List[str]) -> None:
+        """
+        On the reactor thread: a write failed. It is logged, and the file is taken to hold
+        what it held before, so the next save writes again. Nothing retries on a timer, as
+        for AFC's own variables file, which its next save_vars rewrites (AFC.py:1397-1416).
+
+        :param err: formatted error and traceback
+        :param names: the names that were not written
+        """
+        self._log_unstaged_error(err)
+        if self._unstaged_queued == names:
+            self._unstaged_queued = self._unstaged_saved
+
+    def _log_unstaged_error(self, err: str) -> None:
+        """
+        Log a failed write of the unstaged lanes file, on the reactor thread.
+
+        :param err: formatted error and traceback
+        """
+        self.logger.error(f"BMCU {self.name}: could not save the unstaged lanes: {err}")
+
+    def _join_unstaged_thread(self) -> None:
+        """
+        End the writer thread after it has written what is queued, as AFC.join_threads
+        does on klippy:disconnect (AFC.py:1351-1358).
+        """
+        thread = self._unstaged_thread
+        if thread is None:
+            return
+        self._unstaged_queue.put_nowait(self._unstaged_sentinel)
+        thread.join()
+        self._unstaged_thread = None
+
     @contextlib.contextmanager
     def _operation(self) -> Iterator[None]:
         """
         Pause the status-driven lane sync while this unit moves filament, then force a
         re-baseline so the moves are not read as inserts or removals.
         """
-        self._operation_active = True
+        self._hold_status_sync()
         try:
             yield
         finally:
+            self._release_status_sync()
+
+    def _hold_status_sync(self) -> None:
+        """
+        Take one hold on the status-driven lane sync. Holds are counted, so a foreground
+        operation that ends while a parked swap still holds the sync does not release it.
+        """
+        self._operation_holds += 1
+        self._operation_active = True
+
+    def _release_status_sync(self) -> None:
+        """
+        Give one hold back. The sync resumes with the last hold, and the next status frame
+        only re-baselines.
+        """
+        self._operation_holds = max(self._operation_holds - 1, 0)
+        if self._operation_holds == 0:
             self._operation_active = False
-            self._prev_states_stale = True
+        self._prev_states_stale = True
 
     def _on_status(self, status: Dict[str, Any]) -> None:
         """
@@ -2005,6 +2294,19 @@ class afcBMCU(afcUnit):
         except Exception:
             pass
 
+    def lane_tool_loaded(self, lane: AFCLane) -> None:
+        """
+        Lane LED hook for a lane loaded in its head: also bring the virtual hub's signal in
+        line with it. AFC calls this as it marks a lane loaded (set_tool_loaded,
+        AFC_lane.py:1720-1729), so a lane a parked swap engaged with its head docked reads
+        occupied from the moment its load completes, also when the finish does not engage
+        it again.
+
+        :param lane: the lane
+        """
+        super().lane_tool_loaded(lane)
+        self._set_hub_state(lane)
+
     def lane_loaded(self, lane: AFCLane, force: bool = False) -> None:
         """
         Lane LED hook: also show the lane's colour on the BMCU, off the caller's path.
@@ -2039,6 +2341,10 @@ class afcBMCU(afcUnit):
         if (not load_to_hub
             or lane.loaded_to_hub
             or not lane.prep_state):
+            # Filament in the channel is ready to load from where it is, staged or not.
+            if (lane.prep_state
+                and not lane.loaded_to_hub):
+                self._set_ready(lane, False)
             return
         conn = self._connected()
         if conn is None:
@@ -2061,7 +2367,7 @@ class afcBMCU(afcUnit):
             self.logger.error(f"BMCU {self.name}: staging {lane.name} at the hub stopped: "
                               f"{result['reason']} after {result['measured_mm']:.0f}mm")
             return
-        lane.loaded_to_hub = True
+        self._set_ready(lane, True)
         self._set_hub_state(lane)
         self.afc.save_vars()
 
@@ -2098,7 +2404,9 @@ class afcBMCU(afcUnit):
                                 int(self.feed_timeout * 1000.0))
         return conn.wait_for_op(op_id, self.feed_timeout + 5.0, interrupt)
 
-    def _pull_back(self, conn: BMCUConnection, channel: int, timeout: float) -> Dict[str, Any]:
+    def _pull_back(self, conn: BMCUConnection, channel: int, timeout: float,
+                   interrupt: Optional[Callable[[], bool]] = None,
+                   allow_transient_buffer_extremes: bool = False) -> Dict[str, Any]:
         """
         Run the firmware's pull-back on a channel and wait until the channel is idle again,
         as BMCU-Klipper's _wait_pullback_safe does. The status is refreshed once after the
@@ -2109,7 +2417,13 @@ class afcBMCU(afcUnit):
         :param conn: the link
         :param channel: 0-based channel
         :param timeout: seconds to wait for the channel to come to rest
+        :param interrupt: polled each round; True stops the channel and ends the wait
+        :param allow_transient_buffer_extremes: no jam test on the buffer's stops, a 0.5 s
+            round and a status query every second, as BMCU-Klipper pulls back from a U1
+            head whose extruder does not hold the filament (manager.py:13244-13248,
+            8523, 8554-8557)
         :return dict: buffer_pct at the end and encoder_mm pulled
+        :raises BMCUStoppedError: when interrupt() turned True
         :raises BMCUError: on a jam, a timeout or a dropped link
         """
         reactor = self.afc.reactor
@@ -2121,7 +2435,19 @@ class afcBMCU(afcUnit):
         extreme_since: Optional[float] = None
         extreme_samples = 0
         last_revision = conn.status_revision
+        poll_s = FEED_POLL_S
+        query_s = 0.15
+        if allow_transient_buffer_extremes:
+            poll_s = PARKED_PULL_BACK_POLL_S
+            query_s = PARKED_STATUS_QUERY_S
         while True:
+            # The cancel check of BMCU-Klipper's _wait_pullback_safe (manager.py:8486-8499).
+            if (interrupt is not None
+                and interrupt()):
+                with contextlib.suppress(BMCUError):
+                    conn.stop_channel(channel)
+                error_str = f"BMCU {self.name}: pull-back stopped"
+                raise BMCUStoppedError(error_str)
             if not conn.connected:
                 error_str = f"BMCU {self.name}: link dropped during the pull-back"
                 raise BMCUError(error_str)
@@ -2131,7 +2457,8 @@ class afcBMCU(afcUnit):
             now = reactor.monotonic()
             if motion == MOTION_IDLE:
                 return {"buffer_pct": buffer_pct, "encoder_mm": encoder_mm}
-            if conn.status_revision != last_revision:
+            if (not allow_transient_buffer_extremes
+                and conn.status_revision != last_revision):
                 last_revision = conn.status_revision
                 if (buffer_pct <= 2
                     or buffer_pct >= 98):
@@ -2158,23 +2485,34 @@ class afcBMCU(afcUnit):
             if now >= next_poll:
                 with contextlib.suppress(BMCUError):
                     conn.send(MSG_GET_STATUS)
-                next_poll = now + 0.15
-            reactor.pause(min(deadline, now + FEED_POLL_S))
+                next_poll = now + query_s
+            reactor.pause(min(deadline, now + poll_s))
 
-    def _wait_unload_buffer_ready(self, conn: BMCUConnection, channel: int) -> int:
+    def _wait_unload_buffer_ready(self, conn: BMCUConnection, channel: int,
+                                  interrupt: Optional[Callable[[], bool]] = None) -> int:
         """
         Wait for the buffer to sit away from its stops (5..95 %) so the pull-back starts
         from a safe position, as BMCU-Klipper's _wait_unload_buffer_ready does.
 
         :param conn: the link
         :param channel: 0-based channel
+        :param interrupt: polled each round; True stops the channel and ends the wait
         :return int: the buffer percentage seen
+        :raises BMCUStoppedError: when interrupt() turned True
         :raises BMCUError: when it stays at a stop for UNLOAD_BUFFER_READY_S, or the link drops
         """
         reactor = self.afc.reactor
         deadline = reactor.monotonic() + UNLOAD_BUFFER_READY_S
         next_poll = 0.0
         while True:
+            # The cancel check of BMCU-Klipper's _wait_unload_buffer_ready
+            # (manager.py:8426-8439).
+            if (interrupt is not None
+                and interrupt()):
+                with contextlib.suppress(BMCUError):
+                    conn.stop_channel(channel)
+                error_str = f"BMCU {self.name}: wait for the buffer stopped"
+                raise BMCUStoppedError(error_str)
             if not conn.connected:
                 error_str = f"BMCU {self.name}: link dropped before the pull-back"
                 raise BMCUError(error_str)
@@ -2241,7 +2579,7 @@ class afcBMCU(afcUnit):
                                           f"{result['measured_mm']:.0f}mm")
             except BMCUError as e:
                 self.logger.error(f"BMCU {self.name}: eject failed for {lane.name}: {e}")
-        lane.loaded_to_hub = False
+        self._set_not_ready(lane)
         self._set_hub_state(lane)
 
     def lane_move(self, cur_lane: AFCLane, distance: float, speed_mode: Any) -> None:
@@ -2301,7 +2639,7 @@ class afcBMCU(afcUnit):
 
         :param lane: the lane
         """
-        lane.loaded_to_hub = False
+        self._set_not_ready(lane)
         self._set_hub_state(lane)
 
     def system_Test(self, cur_lane: AFCLane, delay: float, assignTcmd: bool,
@@ -2318,6 +2656,7 @@ class afcBMCU(afcUnit):
         """
         msg = ""
         succeeded = True
+        self._read_unstaged()
         cur_lane.unsync_to_extruder(False)
         self._wait_first_connect()
         conn = self._connected()
@@ -2330,8 +2669,11 @@ class afcBMCU(afcUnit):
             present = conn.channel_present(channel)
             cur_lane.prep_state = present
             if not present:
-                cur_lane.loaded_to_hub = False
+                self._set_not_ready(cur_lane)
                 self._set_hub_state(cur_lane)
+            elif not cur_lane.loaded_to_hub:
+                # Filament in the channel is ready to load from where it is.
+                self._set_ready(cur_lane, False)
             if not conn.channel_calibrated(channel):
                 msg += ("<span class=warning--text>BUFFER NOT CALIBRATED, run "
                         f"AFC_BMCU_CALIBRATE_BUFFER UNIT={self.name} LANE={cur_lane.name}"
@@ -2360,7 +2702,7 @@ class afcBMCU(afcUnit):
 
                 if (cur_lane.tool_loaded
                     and cur_lane.extruder_obj.lane_loaded == cur_lane.name):
-                    cur_lane.loaded_to_hub = True
+                    self._set_ready(cur_lane, True)
                     self._set_hub_state(cur_lane)
                     cur_lane.sync_to_extruder()
                     msg += cur_lane.extruder_obj.prep_on_shuttle_check(cur_lane)
@@ -2398,6 +2740,7 @@ class afcBMCU(afcUnit):
         :param cur_extruder: extruder the lane loads into
         :return bool: True on a verified load, False on failure
         """
+        self._parked_swap_wait_ended(self._channel(cur_lane))
         with self._operation():
             if not self._load_inner(cur_lane, cur_extruder):
                 return False
@@ -2443,21 +2786,41 @@ class afcBMCU(afcUnit):
             afc.error.handle_lane_failure(cur_lane, f"no filament in BMCU channel {channel + 1}",
                                           pause=afc.function.in_print())
             return False
+        # A head a parked lane swap fed and did not finish: another lane's feed is pulled
+        # back first, this lane's own is the start of this load.
+        if not self._parked_swap_clear_others(conn, cur_lane, cur_extruder, channel):
+            return False
+        record = self._parked_swap_prestaged.pop(channel, None)
+        if record is not None:
+            if self._parked_swap_at_head(cur_lane, cur_extruder, record):
+                return self._load_follow(conn, cur_lane, cur_extruder, channel, record)
+            if record["engaged"]:
+                # The rest is fed as any load: the channel is taken back from the follower.
+                with contextlib.suppress(BMCUError):
+                    conn.mark_unloaded(channel)
         has_sensor = self._has_toolhead_sensor(cur_lane)
-        if (has_sensor
+        # This refusal reads any sensor the head has, a U1 head's own included, so a lane
+        # another load or a forgotten parked swap left at the head is never fed against.
+        if (cur_extruder.has_toolhead_sensor
             and cur_lane.get_toolhead_pre_sensor_state()):
             message = (f"Toolhead sensor detects filament before the BMCU feed for "
                        f"{cur_lane.name}.\nFilament may be stuck from a previous load, clear "
                        "the toolhead before loading.\nTo resolve, manually retract filament "
-                       f"from the toolhead or run AFC_RESET for {cur_lane.name}.")
+                       f"from the toolhead or run AFC_RESET for {cur_lane.name}.\nA parked "
+                       "lane swap that fed a lane to this toolhead before a restart also "
+                       "leaves this: pull that lane back by hand or with LANE_MOVE "
+                       "LANE=<lane> DISTANCE=-<mm>, after retracting the extruder if the swap "
+                       "had drawn the lane into its gears.")
             if afc.function.in_print():
                 message += "\nOnce cleared, click resume to continue printing"
             afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print())
             return False
+        if not self._require_exclusive_route(conn, cur_lane, cur_extruder, channel):
+            return False
 
         hub = cur_lane.hub_obj
         bowden = float(getattr(hub, "afc_bowden_length", 0.0)) if hub is not None else 0.0
-        budget = bowden if cur_lane.loaded_to_hub else bowden + cur_lane.dist_hub
+        budget = bowden if self._is_staged(cur_lane) else bowden + cur_lane.dist_hub
         budget += self.bowden_overshoot
         buffer_obj = cur_lane.buffer_obj
         if (buffer_obj is not None
@@ -2497,18 +2860,45 @@ class afcBMCU(afcUnit):
             afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print())
             return False
         self._log_delta(f"BMCU load: fed {fed:.0f}mm to the toolhead")
+        return self._load_follow(conn, cur_lane, cur_extruder, channel)
 
-        cur_lane.loaded_to_hub = True
-        try:
-            conn.mark_loaded(channel)
-            conn.set_motion(channel, MOTION_ON_USE)
-        except BMCUError as e:
-            afc.error.handle_lane_failure(cur_lane, f"BMCU could not start following the "
-                                          f"extruder for {cur_lane.name}: {e}",
-                                          pause=afc.function.in_print())
-            return False
+    def _load_follow(self, conn: BMCUConnection, cur_lane: AFCLane, cur_extruder: AFCExtruder,
+                     channel: int, prestage: Optional[Dict[str, Any]] = None) -> bool:
+        """
+        The end of a load, with the filament at the toolhead: mark the channel loaded, set
+        the BMCU following the extruder and advance tool_stn into the nozzle. A lane a
+        parked swap engaged and drew into the gears is not engaged a second time while the
+        BMCU still follows it, and advances tool_stn less what the gears already took.
 
-        tool_stn = cur_extruder.tool_stn or 0
+        :param conn: the link
+        :param cur_lane: lane being loaded
+        :param cur_extruder: extruder the lane loads into
+        :param channel: the lane's channel
+        :param prestage: the lane's parked swap prestage record, None for a plain load
+        :return bool: True once the filament is in the toolhead; False on failure (reported
+            through handle_lane_failure)
+        """
+        afc = self.afc
+        self._set_ready(cur_lane, True)
+        gripped = 0.0
+        following = False
+        if prestage is not None:
+            gripped = prestage["gripped_mm"]
+            following = self._parked_swap_still_followed(conn, channel, prestage)
+        if not following:
+            try:
+                conn.mark_loaded(channel)
+                conn.set_motion(channel, MOTION_ON_USE)
+            except BMCUError as e:
+                afc.error.handle_lane_failure(cur_lane, f"BMCU could not start following the "
+                                              f"extruder for {cur_lane.name}: {e}",
+                                              pause=afc.function.in_print())
+                return False
+
+        tool_stn = max((cur_extruder.tool_stn or 0) - gripped, 0)
+        if gripped > 0:
+            self.logger.info(f"BMCU load: {cur_lane.name} is already {gripped:.0f}mm into the "
+                             "gears from a parked lane swap, advancing that much less")
         if tool_stn > 0:
             self.logger.info(f"BMCU load: advancing tool_stn {tool_stn:.0f}mm to nozzle for "
                              f"{cur_lane.name}")
@@ -2518,6 +2908,48 @@ class afcBMCU(afcUnit):
         self._set_hub_state(cur_lane, True)
         self._log_delta("BMCU load transport complete")
         return True
+
+    def _require_exclusive_route(self, conn: BMCUConnection, cur_lane: AFCLane,
+                                 cur_extruder: AFCExtruder, channel: int) -> bool:
+        """
+        Refuse a load while another channel's route to the same head reads LOADED, as
+        BMCU-Klipper's _require_exclusive_endpoint_route does with
+        _loaded_devices_for_endpoint (manager.py:7563-7572, 7601-7611): the lanes of this
+        unit that feed the same extruder, the channel being loaded left out, ROUTE_LOADED
+        only, read from the last status. Their filament may still fill the shared tube, and
+        a feed meeting it would read as contact. Nothing is sent to the BMCU.
+
+        :param conn: the link
+        :param cur_lane: lane about to load
+        :param cur_extruder: extruder it loads into
+        :param channel: its channel
+        :return bool: True when no other route to the head reads LOADED; False on a refusal
+            (reported through handle_lane_failure)
+        """
+        occupied: List[Tuple[AFCLane, int]] = []
+        for other in self.lanes.values():
+            other_channel = self._slot_map.get(other.name)
+            if (other_channel is None
+                or other_channel == channel
+                or other.extruder_obj is not cur_extruder):
+                continue
+            if conn.channel_route(other_channel) == ROUTE_LOADED:
+                occupied.append((other, other_channel))
+        if not occupied:
+            return True
+        afc = self.afc
+        summary = ", ".join(f"{other.name} (BMCU channel {other_channel + 1} reads LOADED)"
+                            for other, other_channel in occupied)
+        message = (f"{cur_extruder.name} is already occupied by {summary}; unload that route "
+                   f"before loading another lane.\nIts filament may still be in the tube from "
+                   "a parked lane swap or an unload whose pull-back did not end.")
+        for other, _other_channel in occupied:
+            message += (f"\nTo resolve, load {other.name} with its own tool change (it feeds "
+                        f"from where it is), or eject it with LANE_UNLOAD LANE={other.name}.")
+        if afc.function.in_print():
+            message += "\nOnce cleared, click resume to continue printing"
+        afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print())
+        return False
 
     def unit_unload_lane(self, cur_lane: AFCLane, cur_extruder: AFCExtruder) -> bool:
         """
@@ -2532,6 +2964,7 @@ class afcBMCU(afcUnit):
         :return bool: True on success, False on failure
         """
         afc = self.afc
+        self._parked_swap_wait_ended(self._channel(cur_lane))
         cur_lane.status = AFCLaneState.TOOL_UNLOADING
         with self._operation():
             afc.move_e_pos(-2, cur_extruder.tool_unload_speed, "Quick Pull", wait_tool=False)
@@ -2587,6 +3020,8 @@ class afcBMCU(afcUnit):
                                           pause=afc.function.in_print())
             return False
         channel = self._channel(cur_lane)
+        # An unload ends whatever a parked swap had left of this lane at the head.
+        self._parked_swap_prestaged.pop(channel, None)
         tail_present = conn.channel_present(channel)
         if not tail_present:
             self.logger.warning(f"BMCU {self.name}: channel {channel + 1} reports no filament at "
@@ -2665,7 +3100,8 @@ class afcBMCU(afcUnit):
             self.logger.warning(f"BMCU {self.name}: could not mark channel {channel + 1} "
                                 f"unloaded: {e}")
 
-        cur_lane.loaded_to_hub = False
+        # The tip is back behind the hub and the lane can be loaded again.
+        self._set_ready(cur_lane, False)
         self._set_hub_state(cur_lane, False)
         self.lane_tool_unloaded(cur_lane)
         return True
@@ -2698,6 +3134,969 @@ class afcBMCU(afcUnit):
             self.afc.move_e_pos(cur_lane.short_move_dis * -1, cur_extruder.tool_unload_speed,
                                 "BMCU STN unload retry", wait_tool=True)
         return True
+
+    # Parked lane swap: the unit methods AFC_parked_swap looks up by name. They run with
+    # the lane's head docked and another head printing, so they report with (ok, reason)
+    # and never pause the print, run gcode, move the toolhead or write AFC's lane state.
+    def _parked_swap_hold(self, channel: int) -> None:
+        """
+        Hold the status-driven lane sync for a parked swap on a channel. Asking again for a
+        channel that already holds it changes nothing.
+
+        :param channel: 0-based channel
+        """
+        if channel not in self._parked_swap_held:
+            self._parked_swap_held.add(channel)
+            self._hold_status_sync()
+
+    def _parked_swap_release(self, channel: int) -> None:
+        """
+        Give back a channel's parked swap hold, if it has one.
+
+        :param channel: 0-based channel
+        """
+        if channel in self._parked_swap_held:
+            self._parked_swap_held.discard(channel)
+            self._release_status_sync()
+
+    def _parked_swap_wait_ended(self, channel: int) -> None:
+        """
+        Before a stock load or unload: a parked swap method still running on the channel
+        is told to stop and waited for, so its stop and its restore of the pull-back
+        length cannot land inside the stock operation. The wait is bounded like
+        BMCU-Klipper's channel stop (manager.py:8997-8998, 10 s).
+
+        :param channel: 0-based channel
+        """
+        if channel not in self._parked_swap_running:
+            return
+        self._parked_swap_aborted.add(channel)
+        reactor = self.afc.reactor
+        deadline = reactor.monotonic() + PARKED_SWAP_STOP_WAIT_S
+        while channel in self._parked_swap_running:
+            if reactor.monotonic() >= deadline:
+                self.logger.error(f"BMCU {self.name}: the parked swap on channel {channel + 1} "
+                                  f"did not stop in {PARKED_SWAP_STOP_WAIT_S:.0f}s")
+                return
+            reactor.pause(reactor.monotonic() + FEED_POLL_S)
+
+    def _parked_swap_cleanup(self, conn: Optional[BMCUConnection], channel: int) -> None:
+        """
+        Undo what the pull-back's preparation left: restore the configured pull-back length
+        when it was changed (as _unload_inner does), release the channel's hold, and set the
+        lane's virtual hub signal from AFC's state again, as each status frame does
+        (_sync_channel_states). The frames that came during the hold were skipped, and the
+        BMCU sends the next one only on a change or every 30 s at rest
+        (bmcu_protocol.cpp:1766-1803), so AFC's own load would read a stale signal until
+        then.
+
+        :param conn: the link, None when it is down
+        :param channel: 0-based channel
+        """
+        prepared = channel in self._parked_swap_tail
+        self._parked_swap_tail.pop(channel, None)
+        if (prepared
+            and conn is not None):
+            with contextlib.suppress(BMCUError):
+                conn.runtime_sync()
+        self._parked_swap_release(channel)
+        for lane in self.lanes.values():
+            if self._slot_map.get(lane.name) == channel:
+                self._set_hub_state(lane)
+
+    def _parked_swap_stop_channel(self, conn: BMCUConnection, channel: int) -> None:
+        """
+        Stop one channel after a parked swap failure, and every channel when that one does
+        not come to rest, as BMCU-Klipper's _stop_channel_motion does (manager.py:8990-9042).
+        The print is never paused here.
+
+        :param conn: the link
+        :param channel: 0-based channel
+        """
+        try:
+            conn.stop_channel(channel)
+        except BMCUError as e:
+            self.logger.error(f"BMCU {self.name}: could not stop channel {channel + 1} ({e}), "
+                              "stopping every channel")
+            with contextlib.suppress(BMCUError):
+                conn.stop_all()
+
+    def _parked_swap_stop_check(self, channel: int,
+                                should_stop: Callable[[], bool]) -> Callable[[], bool]:
+        """
+        The stop test a parked swap method polls: the caller's own, or a stop this unit was
+        told about (parked_swap_abort, AFC_BMCU_STOP) while the method waited.
+
+        :param channel: 0-based channel
+        :param should_stop: the caller's stop test
+        :return Callable: the combined test
+        """
+        def stop() -> bool:
+            """
+            :return bool: True when the unit or the caller asked for a stop
+            """
+            if channel in self._parked_swap_aborted:
+                return True
+            return bool(should_stop())
+        return stop
+
+    def _parked_swap_stopped(self, conn: BMCUConnection, channel: int) -> Tuple[bool, str]:
+        """
+        End a parked swap method that was asked to stop: the channel is stopped first.
+
+        :param conn: the link
+        :param channel: 0-based channel
+        :return tuple: (False, "stopped")
+        """
+        self._parked_swap_stop_channel(conn, channel)
+        return False, "stopped"
+
+    def _parked_swap_prepare(self, conn: BMCUConnection, cur_lane: AFCLane, channel: int,
+                             pause: bool = True) -> Tuple[bool, str]:
+        """
+        Put a channel in its state before the tip is formed: the sync held, the pull-back
+        length of this unload set on the BMCU, the buffer easing toward its pre-unload
+        target, and 0.2 s for that to start.
+
+        :param conn: the link
+        :param cur_lane: lane about to be unloaded
+        :param channel: the lane's channel
+        :param pause: wait the 0.2 s here; False when the caller's first move starts no
+            earlier than that anyway
+        :return tuple: (True, "") or (False, reason)
+        """
+        self._parked_swap_hold(channel)
+        # From _unload_inner (the tail check and the length) and _unload_steps (the
+        # temporary length, BEFORE_PULL_BACK and the 0.2 s), which follow BMCU-Klipper's
+        # _start_delegated_u1_pullback_locked (manager.py:12966-12976).
+        tail_present = conn.channel_present(channel)
+        if not tail_present:
+            self.logger.warning(f"BMCU {self.name}: channel {channel + 1} reports no filament at "
+                                f"its switch, the tail of {cur_lane.name} has passed the BMCU "
+                                "(runout). The pull-back cannot be verified; check the "
+                                "filament path by hand afterwards.")
+        retract_mm = self._unload_length(cur_lane)
+        self._parked_swap_tail[channel] = tail_present
+        try:
+            conn.runtime_sync(self._runtime_payload((channel, retract_mm)))
+            conn.set_motion(channel, MOTION_BEFORE_PULL_BACK)
+        except BMCUError as e:
+            return False, f"BMCU could not prepare the unload for {cur_lane.name}: {e}"
+        if pause:
+            reactor = self.afc.reactor
+            reactor.pause(reactor.monotonic() + 0.2)
+        return True, ""
+
+    def parked_swap_pre_tip(self, cur_lane: AFCLane,
+                            cur_extruder: AFCExtruder) -> Tuple[bool, str]:
+        """
+        Parked swap, foreground, before the tip is formed: set the pull-back length for this
+        unload, start easing the buffer (BEFORE_PULL_BACK) and hold the status-driven lane
+        sync. The hold lasts until parked_swap_pull_back ends or parked_swap_abort runs.
+
+        :param cur_lane: lane about to be unloaded
+        :param cur_extruder: extruder the lane is loaded in
+        :return tuple: (True, "") or (False, reason)
+        """
+        return self._parked_swap_pre_tip_steps(cur_lane, True)
+
+    def parked_swap_pre_tip_docked(self, cur_lane: AFCLane,
+                                   cur_extruder: AFCExtruder) -> Tuple[bool, str]:
+        """
+        Parked swap, foreground, before a tip formed on the docked head: as
+        parked_swap_pre_tip without its 0.2 s pause, since the module's first move (the
+        retract riding on the move to the dock) starts no earlier than the toolhead's lead
+        after it. The module then forms the tip and retracts tool_stn_unload on the docked
+        head while the channel is in BEFORE_PULL_BACK, as the foreground tip and retract of
+        _unload_steps run: the firmware follows the buffer and counts what it retracted
+        toward the pull-back length (Motion_control.cpp:2803-2821, 2771-2795), so
+        parked_swap_pull_back starts from it as from a foreground tip.
+
+        :param cur_lane: lane about to be unloaded
+        :param cur_extruder: extruder the lane is loaded in
+        :return tuple: (True, "") or (False, reason)
+        """
+        return self._parked_swap_pre_tip_steps(cur_lane, False)
+
+    def _parked_swap_pre_tip_steps(self, cur_lane: AFCLane, pause: bool) -> Tuple[bool, str]:
+        """
+        The pre-tip of both parked_swap_pre_tip methods, undone again when it fails.
+
+        :param cur_lane: lane about to be unloaded
+        :param pause: wait the 0.2 s for the buffer to start easing
+        :return tuple: (True, "") or (False, reason)
+        """
+        conn = self._connected()
+        if conn is None:
+            return False, f"BMCU not connected ({self.serial_port})"
+        channel = self._channel(cur_lane)
+        self._parked_swap_aborted.discard(channel)
+        # An unload ends whatever a parked swap had left of this lane at the head.
+        self._parked_swap_prestaged.pop(channel, None)
+        ok, reason = self._parked_swap_prepare(conn, cur_lane, channel, pause)
+        if not ok:
+            self._parked_swap_cleanup(conn, channel)
+        return ok, reason
+
+    def parked_swap_pull_back(self, cur_lane: AFCLane, cur_extruder: AFCExtruder,
+                              should_stop: Callable[[], bool]) -> Tuple[bool, str]:
+        """
+        Parked swap, background: pull a lane back to its park point with its head docked.
+        The tip is formed and the filament is out of the gears when this starts. The
+        pull-back length is restored and the sync hold released on every way out.
+
+        :param cur_lane: lane to pull back
+        :param cur_extruder: extruder the lane was loaded in
+        :param should_stop: polled between steps and inside the waits; True stops the channel
+        :return tuple: (True, "") or (False, reason); the reason is "stopped" after a stop
+        """
+        channel = self._channel(cur_lane)
+        conn = self._connected()
+        if conn is None:
+            self._parked_swap_aborted.discard(channel)
+            self._parked_swap_cleanup(None, channel)
+            return False, f"BMCU not connected ({self.serial_port})"
+        self._parked_swap_hold(channel)
+        self._parked_swap_running.add(channel)
+        stop = self._parked_swap_stop_check(channel, should_stop)
+        try:
+            return self._parked_swap_pull_back_steps(conn, cur_lane, cur_extruder, channel,
+                                                     stop)
+        finally:
+            self._parked_swap_running.discard(channel)
+            self._parked_swap_aborted.discard(channel)
+            self._parked_swap_cleanup(conn, channel)
+
+    def _parked_swap_pull_back_steps(self, conn: BMCUConnection, cur_lane: AFCLane,
+                                     cur_extruder: AFCExtruder, channel: int,
+                                     stop: Callable[[], bool]) -> Tuple[bool, str]:
+        """
+        The docked pull-back's steps: _unload_steps from its buffer check on, in the order
+        of BMCU-Klipper's background worker.
+
+        :param conn: the link
+        :param cur_lane: lane to pull back
+        :param cur_extruder: extruder the lane was loaded in
+        :param channel: the lane's channel
+        :param stop: the combined stop test
+        :return tuple: (True, "") or (False, reason)
+        """
+        name = cur_lane.name
+        # Cancel before start (manager.py:12932-12933).
+        if stop():
+            return self._parked_swap_stopped(conn, channel)
+        if channel not in self._parked_swap_tail:
+            # parked_swap_pre_tip did not run: prepare here, as the reference does when
+            # before_pullback_started is not set (manager.py:12966-12982).
+            ok, reason = self._parked_swap_prepare(conn, cur_lane, channel)
+            if not ok:
+                self._parked_swap_stop_channel(conn, channel)
+                return False, reason
+            if stop():
+                return self._parked_swap_stopped(conn, channel)
+        tail_present = self._parked_swap_tail.get(channel, True)
+        # _unload_steps' buffer check and pull-back (AFC_BMCU.py, _unload_steps), with the
+        # refresh and the cancel checks of manager.py:12983-13003 and the U1 pull-back
+        # wait of manager.py:13240-13248.
+        try:
+            conn.refresh()
+            self._wait_unload_buffer_ready(conn, channel, stop)
+            if stop():
+                return self._parked_swap_stopped(conn, channel)
+            pulled = self._pull_back(conn, channel, self.unload_timeout, stop, True)
+        except BMCUStoppedError:
+            return False, "stopped"
+        except BMCUError as e:
+            self._parked_swap_stop_channel(conn, channel)
+            return False, f"BMCU pull-back failed for {name}: {e}"
+        # Cancel before commit (manager.py:13258-13264).
+        if stop():
+            return self._parked_swap_stopped(conn, channel)
+        try:
+            conn.refresh()
+            # _unload_steps: the filament must be back at the channel switch.
+            if (tail_present
+                and not conn.channel_present(channel)):
+                return False, (f"filament of {name} did not return to BMCU channel "
+                               f"{channel + 1} after a {pulled['encoder_mm']:.0f}mm pull-back, "
+                               "check whether it is stuck in the tube or has left the BMCU")
+            # The head's sensor must read clear after the pull-back, as BMCU-Klipper's
+            # reconcile_entry_sensor_empty_after_pullback requires (manager.py:13304-13328,
+            # endpoints.py:2089-2122).
+            if (cur_extruder.has_toolhead_sensor
+                and cur_lane.get_toolhead_pre_sensor_state()):
+                return False, (f"filament of {name} is still detected at the toolhead sensor "
+                               f"after a {pulled['encoder_mm']:.0f}mm pull-back")
+            # Cancel before the EMPTY commit, then the commit and its check
+            # (manager.py:13334-13346, 10342-10347).
+            if stop():
+                return self._parked_swap_stopped(conn, channel)
+            conn.mark_unloaded(channel)
+            conn.refresh()
+        except BMCUError as e:
+            self._parked_swap_stop_channel(conn, channel)
+            return False, f"BMCU could not confirm the pull-back of {name}: {e}"
+        if conn.channel_route(channel) != ROUTE_EMPTY:
+            return False, (f"BMCU did not mark channel {channel + 1} empty after the pull-back "
+                           f"of {name}")
+        self._set_ready(cur_lane, False)
+        self._set_hub_state(cur_lane, False)
+        self.logger.info(f"BMCU parked swap: pulled {name} back {pulled['encoder_mm']:.0f}mm")
+        return True, ""
+
+    def parked_swap_feed(self, cur_lane: AFCLane, cur_extruder: AFCExtruder,
+                         should_stop: Callable[[], bool]) -> Tuple[bool, str]:
+        """
+        Parked swap: feed a lane to its head's sensor with the BMCU alone, the head docked
+        (background) or in front of its dock (foreground). The head's extruder is not
+        turned. The channel is left as BMCU-Klipper leaves a prestaged one: route EMPTY,
+        motor idle, the filament waiting at the head, and the prestage remembered for
+        parked_swap_engage. The sync hold is released on every way out.
+
+        :param cur_lane: lane to feed
+        :param cur_extruder: extruder the lane feeds
+        :param should_stop: polled between steps and inside the feed; True stops the channel
+        :return tuple: (True, "") or (False, reason); the reason is "stopped" after a stop
+        """
+        conn = self._connected()
+        if conn is None:
+            return False, f"BMCU not connected ({self.serial_port})"
+        channel = self._channel(cur_lane)
+        self._parked_swap_hold(channel)
+        self._parked_swap_running.add(channel)
+        stop = self._parked_swap_stop_check(channel, should_stop)
+        try:
+            return self._parked_swap_feed_steps(conn, cur_lane, cur_extruder, channel, stop)
+        finally:
+            self._parked_swap_running.discard(channel)
+            self._parked_swap_aborted.discard(channel)
+            self._parked_swap_release(channel)
+
+    def _parked_swap_budget(self, cur_lane: AFCLane) -> float:
+        """
+        The longest a feed to the head may run, as _load_inner works it out.
+
+        :param cur_lane: lane to feed
+        :return float: mm
+        """
+        hub = cur_lane.hub_obj
+        bowden = float(getattr(hub, "afc_bowden_length", 0.0)) if hub is not None else 0.0
+        budget = bowden if self._is_staged(cur_lane) else bowden + cur_lane.dist_hub
+        return budget + self.bowden_overshoot
+
+    def _parked_swap_feed_op(self, conn: BMCUConnection, channel: int, millimeters: float,
+                             contact_pct: int, interrupt: Callable[[], bool]) -> Dict[str, Any]:
+        """
+        _feed_to_contact with the contact threshold given by the caller.
+
+        :param conn: the link
+        :param channel: 0-based channel
+        :param millimeters: distance limit (clamped to the firmware's 5..5000)
+        :param contact_pct: buffer percentage that ends the feed
+        :param interrupt: see BMCUConnection.wait_for_op
+        :return dict: the operation result
+        """
+        distance = min(max(millimeters, 5.0), 5000.0)
+        op_id = conn.start_feed(MSG_FEED_TO_CONTACT, channel, distance, contact_pct,
+                                int(self.feed_timeout * 1000.0))
+        return conn.wait_for_op(op_id, self.feed_timeout + 5.0, interrupt)
+
+    def _parked_swap_feed_steps(self, conn: BMCUConnection, cur_lane: AFCLane,
+                                cur_extruder: AFCExtruder, channel: int,
+                                stop: Callable[[], bool]) -> Tuple[bool, str]:
+        """
+        The docked feed's steps: _load_inner up to the end of its feed, ended as
+        BMCU-Klipper's _prestage_u1_to_entry_locked ends a prestage.
+
+        :param conn: the link
+        :param cur_lane: lane to feed
+        :param cur_extruder: extruder the lane feeds
+        :param channel: the lane's channel
+        :param stop: the combined stop test
+        :return tuple: (True, "") or (False, reason)
+        """
+        name = cur_lane.name
+        # Cancel before motion (manager.py:9947-9948).
+        if stop():
+            return self._parked_swap_stopped(conn, channel)
+        # _load_inner's checks before the feed.
+        if not conn.channel_calibrated(channel):
+            return False, (f"BMCU channel {channel + 1} buffer is not calibrated, run "
+                           f"AFC_BMCU_CALIBRATE_BUFFER UNIT={self.name} LANE={name} first")
+        if not conn.channel_present(channel):
+            return False, f"no filament in BMCU channel {channel + 1}"
+        # The route must be EMPTY before a background feed (manager.py:9960-9963).
+        if conn.channel_route(channel) != ROUTE_EMPTY:
+            return False, f"BMCU channel {channel + 1} is not empty before the feed of {name}"
+        has_sensor = bool(cur_extruder.has_toolhead_sensor)
+        if (has_sensor
+            and cur_lane.get_toolhead_pre_sensor_state()):
+            return False, f"Toolhead sensor detects filament before the BMCU feed for {name}"
+
+        # _load_inner's distance budget and buffer latch.
+        budget = self._parked_swap_budget(cur_lane)
+        buffer_obj = cur_lane.buffer_obj
+        if (buffer_obj is not None
+            and hasattr(buffer_obj, "enable_advance_latch")):
+            buffer_obj.enable_advance_latch()
+        # A parked head with a sensor is fed with a gentler contact threshold
+        # (manager.py:10015-10021).
+        parked = False
+        contact_pct = self.load_contact_pct
+        if (has_sensor
+            and not cur_extruder.on_shuttle()):
+            parked = True
+            contact_pct = max(PARKED_CONTACT_MIN_PCT, min(contact_pct, PARKED_CONTACT_PCT))
+
+        stop_seen: List[bool] = []
+
+        def interrupt() -> bool:
+            """
+            :return bool: True to end the feed: a stop, or the head's sensor triggered
+            """
+            if stop():
+                stop_seen.append(True)
+                return True
+            if has_sensor:
+                return bool(cur_lane.get_toolhead_pre_sensor_state())
+            return False
+        try:
+            result = self._parked_swap_feed_op(conn, channel, budget, contact_pct, interrupt)
+        except (BMCUError, ValueError) as e:
+            self._parked_swap_stop_channel(conn, channel)
+            return False, f"BMCU feed failed for {name}: {e}"
+        # Cancel before commit (manager.py:10062-10073).
+        if (stop_seen
+            or stop()):
+            return self._parked_swap_stopped(conn, channel)
+
+        fed = result["measured_mm"]
+        # The firmware ends a feed whose channel ran empty with no_filament; the reference
+        # leaves the runout to that result.
+        if result["reason"] == "no_filament":
+            return False, self._parked_swap_runout(cur_lane, channel, fed)
+        at_entry = True
+        if has_sensor:
+            at_entry = bool(cur_lane.get_toolhead_pre_sensor_state())
+            # Contact at the gentle threshold before the sensor is a partial prestage the
+            # pick completes (manager.py:8367-8372, 10094-10105); anything else fails as in
+            # _load_inner.
+            partial = (parked
+                       and result["ok"]
+                       and result["reason"] == "contact")
+            if (not at_entry
+                and not partial):
+                if result["reason"] == "contact":
+                    return False, (f"BMCU feed for {name} met resistance after {fed:.0f}mm "
+                                   "before reaching the toolhead sensor, check the filament "
+                                   "path between the BMCU and the toolhead")
+                if result["reason"] == "distance_limit":
+                    return False, (f"Filament did not reach the toolhead sensor after "
+                                   f"{fed:.0f}mm for {name}, check the filament path and the "
+                                   "hub's afc_bowden_length")
+                return False, f"BMCU feed for {name} stopped: {result['reason']} after {fed:.0f}mm"
+        elif not result["ok"]:
+            return False, (f"BMCU feed for {name} stopped: {result['reason']} after {fed:.0f}mm "
+                           "without meeting the extruder")
+
+        # The prestaged channel rests idle (manager.py:8379-8380).
+        try:
+            conn.set_motion(channel, MOTION_IDLE)
+            status = conn.refresh()
+        except BMCUError as e:
+            self._parked_swap_stop_channel(conn, channel)
+            return False, f"BMCU could not rest channel {channel + 1} after the feed of {name}: {e}"
+        if not status["present"][channel]:
+            return False, self._parked_swap_runout(cur_lane, channel, fed)
+        if not at_entry:
+            reason = self._parked_swap_partial_refusal(status, channel, fed, budget)
+            if reason:
+                self._parked_swap_stop_channel(conn, channel)
+                return False, (f"BMCU feed for {name} met resistance after {fed:.0f}mm and "
+                               f"cannot be left for the pick: {reason}")
+        # The prestage record (manager.py:10116-10132). The route stays EMPTY.
+        self._set_ready(cur_lane, True)
+        self._parked_swap_prestaged[channel] = {
+            "lane": name, "extruder": cur_extruder.name, "at_entry": at_entry,
+            "distance_mm": max(0.0, fed), "buffer_pct": conn.channel_buffer_pct(channel),
+            "engaged": False, "gripped_mm": 0.0}
+        if at_entry:
+            self.logger.info(f"BMCU parked swap: fed {name} {fed:.0f}mm to the toolhead")
+        else:
+            # manager.py:10142-10148
+            self.logger.info(f"BMCU parked swap: {name} met resistance after {fed:.0f}mm at "
+                             f"{conn.channel_buffer_pct(channel)}% buffer, the pick finishes "
+                             "the feed to the toolhead sensor")
+        return True, ""
+
+    def _parked_swap_runout(self, cur_lane: AFCLane, channel: int, fed: float) -> str:
+        """
+        The failure text of a feed whose channel ran out of filament.
+
+        :param cur_lane: lane being fed
+        :param channel: the lane's channel
+        :param fed: mm the feed measured
+        :return str: the reason
+        """
+        return (f"runout: BMCU channel {channel + 1} ran out of filament after {fed:.0f}mm "
+                f"while feeding {cur_lane.name}")
+
+    def _parked_swap_partial_refusal(self, status: Dict[str, Any], channel: int, fed: float,
+                                     budget: float) -> str:
+        """
+        Whether a feed that met resistance before the head's sensor may be left as a
+        partial prestage: BMCU-Klipper's boundary checks (manager.py:8381-8401,
+        10100-10105).
+
+        :param status: the status read after the channel was set idle
+        :param channel: 0-based channel
+        :param fed: mm the feed measured
+        :param budget: the feed's distance limit
+        :return str: why it may not, empty when it may
+        """
+        bit = 1 << channel
+        present = bool(status["present"][channel])
+        connected = bool(status["connected_mask"] & bit)
+        encoder_ok = bool(status["encoder_io_mask"] & bit)
+        motion = status["motion"][channel]
+        route = status["route_state"][channel]
+        buffer_pct = status["buffer_pct"][channel]
+        if (present
+            and connected
+            and encoder_ok
+            and motion == MOTION_IDLE
+            and route in (ROUTE_EMPTY, ROUTE_UNCERTAIN)
+            and 2 < buffer_pct < 100
+            and math.isfinite(fed)
+            and 0.0 <= fed <= budget + 5.0):
+            return ""
+        return (f"present={int(present)} connected={int(connected)} encoder={int(encoder_ok)} "
+                f"motion={motion} buffer={buffer_pct} route={route} fed={fed:.0f}mm")
+
+    def parked_swap_engage(self, cur_lane: AFCLane,
+                           cur_extruder: AFCExtruder) -> Tuple[bool, str]:
+        """
+        Parked swap: finish a partial prestage to the head's sensor, then mark the channel
+        loaded and set the BMCU following the extruder. Called at the finish, after the head
+        is picked and before the lane is synced and tool_stn is moved, or earlier from the
+        background job so the head's gears can draw the filament in. It runs no gcode,
+        touches no toolhead, no LED and none of AFC's single-operation state. A second call
+        for a lane already engaged does nothing. Refused for a lane that parked_swap_feed
+        did not prestage. The prestage record is kept, marked engaged, until the lane is
+        loaded by a stock load, unloaded or removed. A failed engage keeps it too, not
+        engaged: nothing moved the filament back, so a stock load continues from it or
+        pulls it back.
+
+        :param cur_lane: the prestaged lane
+        :param cur_extruder: extruder the lane feeds
+        :return tuple: (True, "") or (False, reason)
+        """
+        channel = self._channel(cur_lane)
+        record = self._parked_swap_prestaged.get(channel)
+        if record is None:
+            return False, f"{cur_lane.name} was not fed to the toolhead by a parked swap"
+        if record["engaged"]:
+            # Engaged once already, by the background job: at the finish only the hub's
+            # signal can still change.
+            self._parked_swap_hub_after_engage(cur_lane, cur_extruder)
+            return True, ""
+        conn = self._connected()
+        if conn is None:
+            return False, f"BMCU not connected ({self.serial_port})"
+        self._parked_swap_hold(channel)
+        self._parked_swap_running.add(channel)
+        ok = False
+        try:
+            ok, reason = self._parked_swap_engage_steps(conn, cur_lane, cur_extruder, channel,
+                                                        record)
+            return ok, reason
+        finally:
+            # A failed engage moved nothing back: the filament may still be at the head, so
+            # the record stays, not engaged, for the stock load to continue from or clear.
+            record["engaged"] = ok
+            self._parked_swap_running.discard(channel)
+            self._parked_swap_aborted.discard(channel)
+            self._parked_swap_release(channel)
+
+    def parked_swap_gripped(self, cur_lane: AFCLane, cur_extruder: AFCExtruder,
+                            fed_mm: float) -> None:
+        """
+        Parked swap: the head's extruder has drawn an engaged, prestaged lane into its gears.
+        The length is kept on the lane's prestage record, so a stock load of the lane moves
+        that much less and a stock load of another lane backs it out first. The lane is
+        still not loaded.
+
+        :param cur_lane: the engaged lane
+        :param cur_extruder: extruder whose gears hold it
+        :param fed_mm: mm the extruder turned, also when the move was cut short
+        """
+        record = self._parked_swap_prestaged.get(self._channel(cur_lane))
+        if (record is None
+            or not record["engaged"]):
+            self.logger.warning(f"BMCU {self.name}: {cur_lane.name} is not engaged by a parked "
+                                f"swap, {fed_mm:.0f}mm into the gears of {cur_extruder.name} "
+                                "is not recorded")
+            return
+        record["gripped_mm"] = max(0.0, fed_mm)
+
+    def _parked_swap_engage_steps(self, conn: BMCUConnection, cur_lane: AFCLane,
+                                  cur_extruder: AFCExtruder, channel: int,
+                                  record: Dict[str, Any]) -> Tuple[bool, str]:
+        """
+        The engage's steps, from BMCU-Klipper's load of a prestaged channel on a selected
+        head (manager.py:12181-12360) and _load_inner's follower hand-over.
+
+        :param conn: the link
+        :param cur_lane: the prestaged lane
+        :param cur_extruder: extruder the lane feeds
+        :param channel: the lane's channel
+        :param record: the prestage record parked_swap_feed left
+        :return tuple: (True, "") or (False, reason)
+        """
+        name = cur_lane.name
+        # The sensor read at the pick decides whether the prestage is at the head
+        # (manager.py:12184-12189).
+        has_sensor = bool(cur_extruder.has_toolhead_sensor)
+        at_entry = bool(record["at_entry"])
+        if has_sensor:
+            at_entry = bool(cur_lane.get_toolhead_pre_sensor_state())
+        if not at_entry:
+            reason = self._parked_swap_finish_partial(conn, cur_lane, channel, record)
+            if reason:
+                return False, reason
+        # _load_inner's follower hand-over (AFC_BMCU.py, _load_inner; the reference ends
+        # its load with ON_USE and the LOADED route, manager.py:12692-12697).
+        try:
+            conn.mark_loaded(channel)
+            conn.set_motion(channel, MOTION_ON_USE)
+        except BMCUError as e:
+            self._parked_swap_stop_channel(conn, channel)
+            return False, f"BMCU could not start following the extruder for {name}: {e}"
+        self._set_ready(cur_lane, True)
+        self._parked_swap_hub_after_engage(cur_lane, cur_extruder)
+        self.logger.info(f"BMCU parked swap: {name} engaged, the BMCU follows the extruder")
+        return True, ""
+
+    def _parked_swap_hub_after_engage(self, cur_lane: AFCLane, cur_extruder: AFCExtruder) -> None:
+        """
+        The virtual hub's signal after an engage. It follows the lane being loaded in a
+        head, not the engage: with the head picked up (the finish) the lane is being
+        loaded, as _load_follow sets it; with the head docked (the background job) AFC
+        still has the head empty, so the signal keeps what a prestaged lane reads
+        (tool_loaded, False). A raised signal there would make AFC's own load refuse every
+        lane of the hub (AFC.py:1764-1770, AFC_hub.py:159-167). The head is told picked by
+        on_shuttle(), as the docked feed and the prestage clear tell it.
+
+        :param cur_lane: the engaged lane
+        :param cur_extruder: extruder it feeds
+        """
+        if cur_extruder.on_shuttle():
+            self._set_hub_state(cur_lane, True)
+        else:
+            self._set_hub_state(cur_lane)
+
+    def _parked_swap_finish_partial(self, conn: BMCUConnection, cur_lane: AFCLane, channel: int,
+                                    record: Dict[str, Any]) -> str:
+        """
+        Finish a partial prestage with the head picked: the channel idle, then a feed over
+        the remaining distance to the head's sensor (manager.py:12201-12214, 12277-12360).
+
+        :param conn: the link
+        :param cur_lane: the prestaged lane
+        :param channel: the lane's channel
+        :param record: the prestage record
+        :return str: why it failed, empty when the filament is at the head's sensor
+        """
+        name = cur_lane.name
+        # No caller's stop test in the foreground: only a stop this unit was told about.
+        stop = self._parked_swap_stop_check(channel, bool)
+        # manager.py:12202-12214
+        max_route = self._parked_swap_budget(cur_lane)
+        remaining = max(PRESTAGE_REMAINING_MIN_MM, max_route - record["distance_mm"])
+        maximum_mm = min(max_route, max(PRESTAGE_FINAL_SEARCH_MM, remaining))
+        self.logger.info(f"BMCU parked swap: continuing the partial feed of {name}, already "
+                         f"{record['distance_mm']:.0f}mm, searching {maximum_mm:.0f}mm more")
+        stop_seen: List[bool] = []
+
+        def interrupt() -> bool:
+            """
+            :return bool: True to end the feed: a stop, or the head's sensor triggered
+            """
+            if stop():
+                stop_seen.append(True)
+                return True
+            return bool(cur_lane.get_toolhead_pre_sensor_state())
+        try:
+            # manager.py:12279-12285
+            conn.set_motion(channel, MOTION_IDLE)
+            conn.refresh()
+            if conn.channel_motion(channel) != MOTION_IDLE:
+                return f"BMCU channel {channel + 1} is not idle before finishing the feed of {name}"
+            result = self._parked_swap_feed_op(conn, channel, maximum_mm, self.load_contact_pct,
+                                               interrupt)
+        except (BMCUError, ValueError) as e:
+            self._parked_swap_stop_channel(conn, channel)
+            return f"BMCU feed failed for {name}: {e}"
+        if stop_seen:
+            self._parked_swap_stop_channel(conn, channel)
+            return "stopped"
+        if result["reason"] == "no_filament":
+            return self._parked_swap_runout(cur_lane, channel, result["measured_mm"])
+        # manager.py:12349-12360
+        if not cur_lane.get_toolhead_pre_sensor_state():
+            self._parked_swap_stop_channel(conn, channel)
+            return (f"BMCU feed for {name} stopped: {result['reason']} after "
+                    f"{result['measured_mm']:.0f}mm more without reaching the toolhead sensor")
+        return ""
+
+    def parked_swap_clear_advice(self, cur_lane: AFCLane) -> str:
+        """
+        How to clear a lane a parked swap left part way, for the module's failure text
+        ("To clear it, <advice>."). On a BMCU the eject marks the channel empty and its own
+        tool change feeds it from where it is; AFC_RESET refuses a lane whose virtual hub
+        reads clear, and LANE_MOVE leaves the route LOADED. The same two ways as the
+        refusal of _require_exclusive_route.
+
+        :param cur_lane: the lane left part way
+        :return str: the advice, starting in lower case and without a final period
+        """
+        return (f"eject it with LANE_UNLOAD LANE={cur_lane.name}, or load it again with its "
+                "own tool change, which feeds it from where it is")
+
+    def parked_swap_time_budget(self) -> float:
+        """
+        The longest this unit's docked pull-back and feed can take while still healthy,
+        for the caller's own time budget. Built as BMCU-Klipper's
+        _u1_background_wait_timeout is (manager.py:9897-9915): the buffer wait, the
+        pull-back's and the feed's own timeouts, and a margin for the commands around them.
+
+        :return float: seconds
+        """
+        return (UNLOAD_BUFFER_READY_S + self.unload_timeout + self.feed_timeout + 5.0
+                + PARKED_SWAP_MARGIN_S)
+
+    def parked_swap_abort(self, cur_lane: AFCLane) -> None:
+        """
+        Parked swap: stop this lane's channel and undo what parked_swap_pre_tip left (the
+        temporary pull-back length, the sync hold). A method still running on the lane is
+        only told to stop and undoes its own work as it ends. Safe at any time, twice and
+        with the link down. A lane this unit holds nothing for is left as
+        it is, so a lane that is loaded and followed keeps its follower.
+
+        A completed prestage is kept, filament and record: the channel idle with its route
+        EMPTY, the filament in the tube up to the head, so a stock load of that lane can
+        continue from it and a stock load of another lane can pull it back. Only a method
+        still running on the lane is only told to stop. A lane already engaged is left as it
+        is too: the channel LOADED and following, the filament as far into the gears as the
+        record says, AFC still showing the head empty. The same two stock loads cope with
+        that: the lane's own continues without a second engage and moves tool_stn less the
+        gripped length, another lane's backs it out of the gears first.
+
+        :param cur_lane: the lane
+        """
+        channel = self._channel(cur_lane)
+        if channel in self._parked_swap_running:
+            # The method waiting on this channel ends itself with "stopped": its own way
+            # out stops the channel, restores the length and gives the hold back, once. A
+            # prestage it was finishing stays: the filament may be at the head.
+            self._parked_swap_aborted.add(channel)
+            return
+        self._parked_swap_aborted.discard(channel)
+        if (channel not in self._parked_swap_held
+            and channel not in self._parked_swap_tail):
+            return
+        conn = self._connected()
+        if conn is not None:
+            self._parked_swap_stop_channel(conn, channel)
+        self._parked_swap_cleanup(conn, channel)
+
+    # Stock loads on a head a parked swap prestaged
+    def _parked_swap_clear_prestage(self, conn: BMCUConnection, channel: int) -> str:
+        """
+        Pull a prestaged lane back out of the head's tube so another lane can load, as
+        BMCU-Klipper's _clear_prestage_locked does (manager.py:13534-13552): pull back,
+        the head's sensor must read clear, mark the channel unloaded, the route must read
+        EMPTY. The pull-back runs over the lane's unload length.
+
+        :param conn: the link
+        :param channel: the prestaged channel
+        :return str: why it failed, empty when the prestage is cleared and forgotten
+        """
+        record = self._parked_swap_prestaged[channel]
+        lane = self.lanes.get(record["lane"])
+        if lane is None:
+            del self._parked_swap_prestaged[channel]
+            return f"lane {record['lane']} is no longer on unit {self.name}"
+        extruder = lane.extruder_obj
+        gripped = record["gripped_mm"]
+        back_out = self._parked_swap_back_out_mm(lane, record)
+        if (back_out > 0
+            and not extruder.on_shuttle()):
+            if gripped > 0:
+                return (f"it is {gripped:.0f}mm into the gears of {extruder.name} and that head "
+                        "is not picked up")
+            return (f"the BMCU took it up at {extruder.name}, so it may be in the gears, and "
+                    "that head is not picked up")
+        try:
+            conn.runtime_sync(self._runtime_payload((channel, self._unload_length(lane))))
+            try:
+                if back_out > 0:
+                    self._parked_swap_back_out(conn, lane, channel, record, back_out)
+                self._pull_back(conn, channel, self.unload_timeout, None, True)
+            finally:
+                with contextlib.suppress(BMCUError):
+                    conn.runtime_sync()
+            if (lane.extruder_obj.has_toolhead_sensor
+                and lane.get_toolhead_pre_sensor_state()):
+                return "the toolhead sensor still detects filament after the pull-back"
+            conn.mark_unloaded(channel)
+            conn.refresh()
+        except BMCUError as e:
+            self._parked_swap_stop_channel(conn, channel)
+            return str(e)
+        if conn.channel_route(channel) != ROUTE_EMPTY:
+            return f"BMCU did not mark channel {channel + 1} empty"
+        del self._parked_swap_prestaged[channel]
+        self._set_ready(lane, False)
+        self._set_hub_state(lane, False)
+        self.logger.info(f"BMCU {self.name}: pulled back {lane.name}, which a parked swap had "
+                         "fed to the toolhead")
+        return ""
+
+    def _parked_swap_back_out_mm(self, lane: AFCLane, record: Dict[str, Any]) -> float:
+        """
+        How far a prestaged lane must be backed out of the gears before it is pulled back.
+        Nothing for a lane the BMCU never took up. A lane it took up (engaged) may have been
+        turned by the head's extruder since, by the stage 3 grip (gripped_mm) and, once the
+        head was picked, by AFC up to the nozzle: the finish's tool_stn move, as
+        load_sequence's (AFC.py:1999-2001). The unit cannot tell a pick for the load in
+        progress from an earlier one, so an engaged lane is backed out by the longer of the
+        gripped length and the unit's own unload retract from the nozzle (tool_stn_unload,
+        _unload_steps), plus one short_move_dis, the step _clear_toolhead_sensor adds when an
+        unload has not left the gears. Past the gears the extruder turns free, as at the end
+        of any unload's retract.
+
+        :param lane: the prestaged lane
+        :param record: its prestage record
+        :return float: mm to reverse the extruder, 0 for none
+        """
+        gripped = float(record["gripped_mm"])
+        if (not record["engaged"]
+            and gripped <= 0):
+            return 0.0
+        unload = float(lane.extruder_obj.tool_stn_unload)
+        return max(gripped, unload) + float(lane.short_move_dis)
+
+    def _parked_swap_back_out(self, conn: BMCUConnection, lane: AFCLane, channel: int,
+                              record: Dict[str, Any], distance: float) -> None:
+        """
+        Back a lane a parked swap left at the head out of the gears, in the foreground with
+        the head picked up: the steps the unit's own unload uses to leave the gears
+        (_unload_steps: the buffer eased with BEFORE_PULL_BACK, 0.2 s, the extruder
+        retract, the buffer check).
+
+        :param conn: the link
+        :param lane: the lane
+        :param channel: its channel
+        :param record: its prestage record
+        :param distance: mm to reverse, from _parked_swap_back_out_mm
+        :raises BMCUError: when the BMCU refuses or its buffer does not come off its stops
+        """
+        afc = self.afc
+        extruder = lane.extruder_obj
+        conn.set_motion(channel, MOTION_BEFORE_PULL_BACK)
+        afc.reactor.pause(afc.reactor.monotonic() + 0.2)
+        self.logger.info(f"BMCU {self.name}: backing {lane.name} {distance:.0f}mm out of the "
+                         f"gears of {extruder.name}, where a parked swap had left it")
+        lane.activate_toolhead_extruder()
+        afc.move_e_pos(distance * -1, extruder.tool_unload_speed, "BMCU parked swap back out",
+                       wait_tool=True)
+        record["gripped_mm"] = 0.0
+        self._wait_unload_buffer_ready(conn, channel)
+
+    def _parked_swap_still_followed(self, conn: BMCUConnection, channel: int,
+                                    record: Dict[str, Any]) -> bool:
+        """
+        Whether a lane parked_swap_engage engaged is still marked loaded and followed, so a
+        load need not engage it again. A stop or a reconnect in between ends that.
+
+        :param conn: the link
+        :param channel: the lane's channel
+        :param record: its prestage record
+        :return bool: True when the channel reads LOADED and ON_USE in a fresh status
+        """
+        if not record["engaged"]:
+            return False
+        try:
+            conn.refresh()
+        except BMCUError:
+            return False
+        return (conn.channel_route(channel) == ROUTE_LOADED
+                and conn.channel_motion(channel) == MOTION_ON_USE)
+
+    def _parked_swap_clear_others(self, conn: BMCUConnection, cur_lane: AFCLane,
+                                  cur_extruder: AFCExtruder, channel: int) -> bool:
+        """
+        Before a stock load: clear every prestage another lane of this unit holds at the
+        same head. A prestage that cannot be cleared fails the load.
+
+        :param conn: the link
+        :param cur_lane: lane about to load
+        :param cur_extruder: extruder it loads into
+        :param channel: its channel
+        :return bool: True when the head is free of other prestages; False on failure
+            (reported through handle_lane_failure)
+        """
+        for other, record in list(self._parked_swap_prestaged.items()):
+            if (other == channel
+                or record["extruder"] != cur_extruder.name):
+                continue
+            reason = self._parked_swap_clear_prestage(conn, other)
+            if reason:
+                afc = self.afc
+                message = (f"{record['lane']} was fed to the toolhead of {cur_extruder.name} by "
+                           f"a parked lane swap and could not be pulled back before loading "
+                           f"{cur_lane.name}: {reason}.\nTo resolve, pull {record['lane']} back "
+                           f"by hand or with LANE_MOVE LANE={record['lane']} DISTANCE=-<mm>, "
+                           "after retracting the extruder if the lane is in its gears, then "
+                           f"run AFC_BMCU_STOP UNIT={self.name} to forget the parked swap's "
+                           "feed.")
+                afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print())
+                return False
+        return True
+
+    def _parked_swap_at_head(self, cur_lane: AFCLane, cur_extruder: AFCExtruder,
+                             record: Dict[str, Any]) -> bool:
+        """
+        A stock load of a lane this unit prestaged: whether its filament is at the head, so
+        the load can skip its feed. The head's sensor decides, and without one the record,
+        where filament drawn into the gears counts as at the head. A lane the record has in
+        the gears whose sensor reads clear has been taken out since: it is fed as any load.
+
+        :param cur_lane: lane about to load
+        :param cur_extruder: extruder it loads into
+        :param record: the lane's prestage record
+        :return bool: True when the prestaged filament is at the head
+        """
+        gripped = record["gripped_mm"]
+        if cur_extruder.has_toolhead_sensor:
+            at_head = bool(cur_lane.get_toolhead_pre_sensor_state())
+            if (gripped > 0
+                and not at_head):
+                self.logger.info(f"BMCU load: a parked lane swap drew {cur_lane.name} "
+                                 f"{gripped:.0f}mm into the gears, but the toolhead sensor reads "
+                                 "clear, so it was taken out since: feeding it as any load")
+                return False
+        else:
+            at_head = (bool(record["at_entry"])
+                       or gripped > 0)
+        if at_head:
+            self.logger.info(f"BMCU load: {cur_lane.name} was already fed to the toolhead by a "
+                             "parked lane swap, continuing from there")
+        else:
+            self.logger.info(f"BMCU load: {cur_lane.name} was fed part of the way by a parked "
+                             "lane swap, feeding the rest")
+        return at_head
 
     # Calibration
     def calibration_lane_message(self) -> str:
@@ -2802,12 +4201,12 @@ class afcBMCU(afcUnit):
         # The feed started at the channel switch, dist_hub short of the hub, unless the lane
         # was staged at the hub.
         distance = measured
-        if (not cur_lane.loaded_to_hub
+        if (not self._is_staged(cur_lane)
             and cur_lane.dist_hub > 0):
             self.logger.info(f"BMCU calibrate: filament started in the BMCU, taking dist_hub="
                              f"{cur_lane.dist_hub:.0f}mm off the measured {measured:.1f}mm")
             distance = max(measured - cur_lane.dist_hub, 0.0)
-        cur_lane.loaded_to_hub = False
+        self._set_ready(cur_lane, False)
         self._set_hub_state(cur_lane)
         bowden_dist = round(distance, 2)
         unload_distance = bowden_dist + 100
@@ -2968,6 +4367,10 @@ class afcBMCU(afcUnit):
             gcmd.respond_info(f"BMCU {self.name} not connected")
             return
         reset = gcmd.get_int("RESET", 1)
+        # A parked swap waiting on one of these channels must not read the stop as its end,
+        # and what a parked swap fed to a head is no longer vouched for.
+        self._parked_swap_aborted.update(self._parked_swap_held)
+        self._parked_swap_prestaged.clear()
         try:
             conn.stop_all()
             if reset:

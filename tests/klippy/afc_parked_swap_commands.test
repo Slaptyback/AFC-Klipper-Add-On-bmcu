@@ -1,0 +1,46 @@
+# AFC parked lane swap integration test
+#
+# Loads [AFC_parked_swap] beside a BMCU unit inside a real Klipper process and
+# runs its four commands. The simulated printer is not a Snapmaker U1 and no
+# BMCU is attached, so no swap can start: the test proves the section parses,
+# the commands are registered and answer, a refused swap raises no error, the
+# finish command of a swap that never started does nothing, and the module's
+# status reaches Klipper's template engine. The section asks for the tip to be
+# formed docked, which the start-up check refuses with form_tip off: the
+# status map reads attached.
+#
+# Prerequisites:
+#   - test/dict/stm32h723.dict must exist
+#   - KLIPPER_PATH must point to a Klipper clone with chelper built
+
+DICTIONARY stm32h723.dict
+CONFIG afc_parked_swap.cfg
+
+# --- Status, before anything was asked for ---
+CHECK_PARKED_SWAP_STATUS
+AFC_PARKED_SWAP_STATUS
+AFC_PARKED_SWAP_STATUS EXTRUDER=extruder
+
+# --- Cancel with no job running ---
+AFC_PARKED_SWAP_CANCEL
+AFC_PARKED_SWAP_CANCEL EXTRUDER=extruder
+
+# --- The release: refused each time (logged, no error) ---
+# By lane name, by tool number (no T commands are mapped without PREP), and
+# with neither.
+CHANGE_TOOL_PARKED LANE=lane2
+CHANGE_TOOL_PARKED TOOL=1
+CHANGE_TOOL_PARKED
+
+# --- The finish of a swap that never started: nothing to do ---
+CHANGE_TOOL_PARKED_FINISH LANE=lane2 PURGE_LENGTH=40
+CHANGE_TOOL_PARKED_FINISH TOOL=1
+CHANGE_TOOL_PARKED_FINISH
+
+# --- The module is still there and enabled ---
+AFC_PARKED_SWAP_STATUS
+CHECK_PARKED_SWAP_STILL_ENABLED
+
+# The stock T<n> that follows a refused swap is not run here: its load needs
+# PREP and a connected unit. The unit tests cover the module and the BMCU's
+# parked_swap_* methods.

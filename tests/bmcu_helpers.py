@@ -89,6 +89,39 @@ class Recorder:
         return self.calls[-1][0]
 
 
+class StopScript:
+    """
+    A should_stop stand-in: answers the scripted values in order, then `then` for every
+    later call, and counts its calls.
+    """
+
+    def __init__(self, *values: bool, then: bool = False) -> None:
+        """
+        :param values: answers of the first calls, in order
+        :param then: answer once the script has run out
+        """
+        self.values = list(values)
+        self.then = then
+        self.calls = 0
+
+    def __call__(self) -> bool:
+        """
+        :return bool: the next answer
+        """
+        self.calls += 1
+        if self.values:
+            return self.values.pop(0)
+        return self.then
+
+
+def stop_at(call: int) -> StopScript:
+    """
+    :param call: 1-based call from which the answer is True
+    :return StopScript: False for the calls before it, True from it on
+    """
+    return StopScript(*([False] * (call - 1)), then=True)
+
+
 # Payload builders
 
 def hello_payload(uid: bytes = UID, firmware: Tuple[int, int, int] = (1, 0, 4), proto: int = 1,
@@ -803,6 +836,9 @@ class FakeHub:
         self.afc_bowden_length = bowden
         self.afc_unload_bowden_length = bowden + 100
         self._virtual = virtual
+        # What the real AFC_hub.state reads: its switch, and for a virtual hub its lanes.
+        self._state = False
+        self.lanes: Dict[str, Any] = {}
         # A hub type without is_virtual_pin() at all, as the driver must cope with.
         if virtual is not None:
             self.is_virtual_pin = self._is_virtual_pin
@@ -834,9 +870,28 @@ class FakeExtruder:
         self.tool_load_speed = 25.0
         self.tool_unload_speed = 25.0
         self.lane_loaded = lane_loaded
+        # A U1 head's own motion sensor (u1_filament_sensor_name), None without one.
+        self.fila_tool_start: Any = None
+        # Whether the head is picked up; False is docked.
+        self.picked = False
         self.prep_on_shuttle_check = Recorder(result="")
         self.clear_stale_sensor_state = Recorder()
         self.set_status_led = Recorder()
+
+    @property
+    def has_toolhead_sensor(self) -> bool:
+        """
+        :return bool: as AFCExtruder.has_toolhead_sensor: a pin, a buffer or a U1 sensor
+        """
+        if self.tool_start == "virtual":
+            return False
+        return bool(self.tool_start) or self.fila_tool_start is not None
+
+    def on_shuttle(self) -> bool:
+        """
+        :return bool: whether the head is picked up
+        """
+        return self.picked
 
 
 class FakeBuffer:
@@ -1087,6 +1142,7 @@ def make_unit(monkeypatch: pytest.MonkeyPatch, lanes: Iterable[Tuple[str, int]] 
         lane = FakeLane(name, index, extruder, hub)
         lane.unit_obj = unit
         unit.lanes[name] = lane  # type: ignore[assignment]
+        hub.lanes[name] = lane
     module: Optional[FakeSerialModule] = None
     if connect_handler:
         unit.handle_connect()
