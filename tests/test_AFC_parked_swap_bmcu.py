@@ -29,6 +29,7 @@ import pytest
 from extras.AFC import State
 from extras.AFC_BMCU import (
     MOTION_BEFORE_PULL_BACK, MOTION_IDLE, MOTION_ON_USE, MOTION_PULL_BACK, MSG_ABORT_OP,
+    MSG_CHANNEL_RETRACT,
     MSG_FEED_DISTANCE, MSG_FEED_TO_CONTACT, MSG_MARK_LOADED,
     MSG_MARK_UNLOADED, MSG_RESET_ERROR, MSG_RUNTIME_SYNC, MSG_SET_MOTION, MSG_SET_SLOT_INFO,
     MSG_STOP_ALL, OP_STATE_DONE, ROUTE_EMPTY, ROUTE_LOADED, afcBMCU, pack_runtime_sync,
@@ -36,6 +37,7 @@ from extras.AFC_BMCU import (
 from extras.AFC_hub import afc_hub
 from extras.AFC_lane import AFCLane, AFCLaneState
 from extras.AFC_parked_swap import AFCParkedSwap, ParkedSwapJob
+from tests.bmcu_helpers import FakeGcmd as BmcuGcmd
 from tests.bmcu_helpers import (
     BmcuReactor, BmcuWire, FakeGcmd as BmcuGcmd, FakeHub, FakeSerialModule, Recorder,
     install_serial,
@@ -130,13 +132,19 @@ class WorldWire(BmcuWire):
     def _start_op(self, msg_type: int, cmd_id: int, channel: int, op_type: int,
                   target_mm: float) -> List[bytes]:
         """
-        A feed to contact that reaches the head trips the head's sensor.
+        A feed to contact that reaches the head trips the head's sensor. An eject pulls the
+        channel's filament back until its switch releases (`start_channel_retract`): off the
+        head's sensor and out of the channel.
 
         :return list: frames to send
         """
         if (msg_type == MSG_FEED_TO_CONTACT
             and self.feed_reaches):
             self.head_channel = channel
+        if msg_type == MSG_CHANNEL_RETRACT:
+            if self.head_channel == channel:
+                self.head_channel = None
+            self.present[channel] = 0
         return super()._start_op(msg_type, cmd_id, channel, op_type, target_mm)
 
     def _advance_pullback(self) -> None:
@@ -1145,6 +1153,89 @@ class TestTheChutePurge:
         assert purge == ["AFC_PARKED_SWAP_PURGE EXTRUDER=extruder2"]
         lines = _render(_macro(MODULE_TEMPLATE, "AFC_PARKED_SWAP_PURGE"), purge[0])
         assert [line for line in lines if line.startswith("G1 E")] == ["G1 E60.0 F360"]
+
+
+class TestABmcuStopBeforeTheFinish:
+    """
+    `AFC_BMCU_STOP` between the docked feed and the finish: the unit forgets what the swap
+    fed (`parked_swap_holds` False), so the finish loads nothing and says where the filament
+    is, and the advice it gives is what then clears it.
+    """
+
+    def stop_the_unit(self, world: World) -> None:
+        world.gcode.mux[("AFC_BMCU_STOP", "BMCU_1")](BmcuGcmd(UNIT="BMCU_1"))
+        world.run_background()
+        assert world.unit.parked_swap_holds(world.new) is False
+
+    def test_the_finish_loads_nothing_and_the_eject_clears_it(
+            self, make_world: Callable[..., World]) -> None:
+        world = make_world()
+        prestaged(world)
+        self.stop_the_unit(world)
+        world.clear()
+        world.cmd("CHANGE_TOOL_PARKED_FINISH", TOOL="5", PURGE_LENGTH="0.0")
+        lost = "BMCU_1 no longer holds the record of the parked swap feed of lane5"
+        assert (world.status()["result"], world.status()["error"]) == ("failed", lost)
+        assert world.trace() == [("gcode", "SELECT_TOOL T=2"),
+                                 ("error.handle_lane_failure", "lane5", True),
+                                 ("pause",)]
+        assert world.afc.error.lane_failures == [(
+            "lane5",
+            f"parked swap finish failed: {lost}\n"
+            "lane5 is not set as loaded in extruder2. Its filament is at the toolhead sensor "
+            "of extruder2, where the parked swap fed it, but BMCU_1 no longer holds the record "
+            "of that feed, so the tool change cannot take lane5 over and its load stops at the "
+            "toolhead sensor. To clear it, eject it with LANE_UNLOAD LANE=lane5 and load its "
+            "spool again. Then the tool change for lane5 loads it.",
+            True)]
+        assert world.extruder.lane_loaded is None
+        assert world.new.tool_loaded is False
+        # The stock load stops at the sensor, as the text says
+        world.clear()
+        assert world.stock_tool_load(world.new) == "unit_load_lane failed"
+        assert world.wire.sent(MSG_FEED_TO_CONTACT) == []
+        # The advice: eject it and load its spool again, then the stock load takes lane5
+        world.wire.op_script.append({"state": OP_STATE_DONE, "reason": 1,
+                                     "measured_mm": 900.0})
+        world.unit.eject_lane(world.new)  # type: ignore[arg-type]
+        world.run_background()
+        assert world.wire.head_channel is None
+        assert world.channel(1)[0] == ROUTE_EMPTY
+        assert world.new.load_state is False
+        # The spool loaded again: PREP stages it at the hub, as at the start of the world
+        world.wire.present[1] = 1
+        world.new.status = AFCLaneState.LOADED
+        world.wire.op_script.append({"state": OP_STATE_DONE, "reason": 1,
+                                     "measured_mm": 60.0})
+        world.unit.prep_post_load(world.new)  # type: ignore[arg-type]
+        world.run_background()
+        assert world.new.load_state is True
+        world.clear()
+        world.wire.op_script.append({"state": OP_STATE_DONE, "reason": 10,
+                                     "measured_mm": 870.0})
+        assert world.stock_tool_load(world.new) == "", world.afc.error.lane_failures
+        assert world.extruder.lane_loaded == "lane5"
+        assert world.wire.sent(MSG_FEED_TO_CONTACT) != []
+
+    def test_a_lane_in_the_gears_is_not_loaded_with_the_channel_stopped(
+            self, make_world: Callable[..., World]) -> None:
+        world = make_world({"gear_feed_distance": 4.0}, mover=True)
+        released(world)
+        world.run_background()
+        assert world.status()["gear_fed"] == 4.0
+        self.stop_the_unit(world)
+        world.clear()
+        world.cmd("CHANGE_TOOL_PARKED_FINISH", TOOL="5", PURGE_LENGTH="0.0")
+        # Before this fix the engaged job loaded tool_stn less the 4 mm here
+        assert [event for event in world.trace() if event[0] == "afc.move_e_pos"] == []
+        assert world.extruder.lane_loaded is None
+        failure = world.afc.error.lane_failures[-1][1]
+        assert ("Its filament is at the toolhead sensor of extruder2 and 4mm into its gears"
+                in failure)
+        assert ("To clear it, retract it out of the gears with the extruder first, then eject "
+                "it with LANE_UNLOAD LANE=lane5 and load its spool again. Then the tool change "
+                "for lane5 loads it."
+                in failure)
 
 
 class TestIntoTheGears:

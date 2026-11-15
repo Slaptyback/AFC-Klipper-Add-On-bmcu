@@ -13,19 +13,24 @@ that a ViViD or the U1's Klipper behaves that way.
 from __future__ import annotations
 
 import hashlib
+import sys
+import types
 from typing import Any, Callable, List
 
 import pytest
 
 from extras.AFC_lane import AFCLaneState, AFCMoveWarning, AssistActive, SpeedMode
+import extras.AFC_parked_swap as swap_module
 from extras.AFC_parked_swap import (
     BUILTIN_ADAPTERS, CUT_SHORT, ENABLE_LEAD, GUARD_RETRIES, HUB_ATTEMPTS, LARGE_TIME_OFFSET,
     MOVE_SETTLE, MOVE_WAIT_POLL_S, PRINT_TIME_LEAD, SCHEDULE_DELAY, SCHEDULE_EPS,
-    UNSELECT_DISTANCE, AFCParkedSwap, ParkedStepperMover,
+    UNSELECT_DISTANCE, AFCParkedSwap, ParkedStepperMover, ParkedSwapJob, SensorStop,
+    mcu_endstop_class,
 )
 from tests.parked_swap_helpers import (
-    FakeGcmd, FakeTip, MoverToolhead, VividRig, forbidden_events, klipper_calc_move_time,
-    make_vivid, switch_off_in_move,
+    FakeExtruder, FakeGcmd, FakeMcuEndstop, FakeTip, MoverToolhead, VividRig, add_mcu_endstops,
+    forbidden_events, install_mcu_module, klipper_calc_move_time, make_vivid,
+    switch_off_in_move,
 )
 
 RELEASE_LOG = ("info", "Parked swap lane1 -> lane2 on extruder3: release")
@@ -913,15 +918,18 @@ class TestVividLegs:
 class TestVividLeg:
     def test_moves_the_lanes_drive_over_the_leg(self, monkeypatch: Any) -> None:
         rig = make_vivid(monkeypatch)
-        result = rig.swap._vivid_leg(rig.old, (30.0, 50.0, 400.0, 10.0), -1.0, never, None)
+        legs = {"park": (30.0, 50.0, 400.0, 10.0)}
+        result = rig.swap._vivid_leg(rig.old, rig.extruder, legs,  # type: ignore[arg-type]
+                                     "park", -1.0, never, None)
         assert result == (30.0, "")
         assert rig.moves(rig.unit.drive) == [-10.0, -10.0, -10.0]
         assert rig.moves(rig.unit.selector) == []
 
     def test_stops_at_the_sensor(self, monkeypatch: Any) -> None:
         rig = make_vivid(monkeypatch)
-        result = rig.swap._vivid_leg(rig.old, (30.0, 50.0, 400.0, 10.0), 1.0, never,
-                                     lambda: rig.old.tip >= 400.0)
+        legs = {"head": (30.0, 50.0, 400.0, 10.0)}
+        result = rig.swap._vivid_leg(rig.old, rig.extruder, legs,  # type: ignore[arg-type]
+                                     "head", 1.0, never, lambda: rig.old.tip >= 400.0)
         assert result == (10.0, "")
 
 
@@ -1866,30 +1874,6 @@ class TestParkedStepperMoverQueueAt:
         assert rig.events == []
 
 
-class TestVividGearFeed:
-    def test_a_vivid_lane_is_not_fed_into_the_gears(self, monkeypatch: Any) -> None:
-        # Its load switch is the hub (AFC_hub.py `state`): a lane past it keeps the hub
-        # occupied, and a stock load could not take a gripped lane over from there
-        rig = released(monkeypatch, {"gear_feed_distance": 4.0})
-        rig.reactor.run_callbacks()
-        assert rig.logger.messages == [
-            ("info", "Parked swap on extruder3: lane2 is not fed into the gears, the hub of "
-                     "lane2 reads occupied"),
-            READY_LOG]
-        assert (job(rig).engaged, job(rig).gear_fed) == (False, 0.0)
-        assert rig.moves(rig.extruder.toolhead_extruder.stepper) == []
-        assert rig.swap.get_status()["jobs"]["extruder3"]["gear_fed"] == 0.0
-
-    def test_the_finish_then_moves_the_whole_tool_stn(self, monkeypatch: Any) -> None:
-        rig = released(monkeypatch, {"gear_feed_distance": 4.0})
-        rig.reactor.run_callbacks()
-        rig.clear()
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
-        assert job(rig).result == "ok"
-        assert ("afc.move_e_pos", 50.0, 25.0, "tool stn", False) in rig.events
-        assert rig.heater_writes() == []
-
-
 class TestFarChunk:
     def test_the_hubs_own_move_length_by_default(self, monkeypatch: Any) -> None:
         rig = make_vivid(monkeypatch)
@@ -2025,23 +2009,82 @@ class TestVividAttachedGolden:
                                        ("info", "Parked swap finish - lane2 on extruder3")]
 
 
-def docked_vivid(monkeypatch: Any, values: Any = None) -> VividRig:
+def docked_vivid(monkeypatch: Any, values: Any = None, ramming: bool = False) -> VividRig:
     """
-    A ViViD rig whose extruder3 forms its tip docked: a head with a sensor of its own (the
-    rig's ViViD head is a ramming one), an `[AFC_form_tip]` and the start-up check run.
+    A ViViD rig whose extruder3 forms its tip docked: an `[AFC_form_tip]` and the start-up
+    check run. The rig's ViViD head is a ramming one; without `ramming` it gets a sensor of
+    its own.
 
     :param monkeypatch: pytest's monkeypatch
     :param values: more `[AFC_parked_swap]` options
+    :param ramming: keep the ramming toolhead (tool_start: buffer)
     :return VividRig: the rig, its events cleared
     """
     options = {"tip_form": "docked"}
     options.update(values or {})
     rig = make_vivid(monkeypatch, options)
-    rig.extruder.tool_start = None
+    if not ramming:
+        rig.extruder.tool_start = None
     rig.printer._objects["AFC_form_tip"] = FakeTip(0.0)
     rig.swap._handle_ready()
     rig.clear()
     return rig
+
+
+def pick_another_head(rig: VividRig, after: int) -> List[int]:
+    """
+    Have another head picked up once the reactor has paused `after` times, as the
+    engine's next `T<n>` does after the release: the activate event with extruder3 docked.
+
+    :param rig: the rig
+    :param after: pauses before the pick
+    :return list: one entry per pause seen
+    """
+    other = FakeExtruder(rig.events, "extruder9")
+    rig.afc.tools["extruder9"] = other
+    pauses: List[int] = []
+
+    def hook() -> None:
+        pauses.append(1)
+        if len(pauses) == after:
+            rig.afc.function.toolhead_extruder = "extruder9"
+            rig.printer.send_event("extruder:activate_extruder")
+
+    rig.reactor.on_pause = hook
+    return pauses
+
+
+# A docked ViViD release of lane1 for lane2: no docked pre-tip, the drive synced for the
+# opening retract (AFC.py:2285) and unsynced before the dock
+VIVID_DOCKED_RELEASE_EVENTS: List[Any] = [
+    ("delta.set_start_time",),
+    ("afc.save_pos",),
+    ("afc.save_vars", {"extruder3": "lane1"}, {"lane1": "Tool Unloading", "lane2": "Loaded"}, []),
+    ("afc._set_display_status", "retraction", True),
+    ("function.check_absolute_mode", "CHANGE_TOOL_PARKED"),
+    ("unit.lane_unloading", "lane1"),
+    ("afc.move_e_pos", -2, 26.0, "Quick Pull", False),
+    ("function.log_toolhead_pos", "TOOL_UNLOAD quick pull: "),
+    ("lane.disable_buffer", "lane1"),
+    ("lane.sync_to_extruder", "lane1"),
+    ("lane.select_lane", "lane1"),
+    ("gcode", "SET_VELOCITY_LIMIT ACCEL=5000.000"),
+    ("toolhead.manual_move", [137.496667, 150.0, 5.5, 285.0], 200.0),
+    ("toolhead.manual_move", [208.0, 150.0, 5.5, 285.0], 200.0),
+    ("gcode", "SET_VELOCITY_LIMIT ACCEL=8000.000"),
+    ("function.log_toolhead_pos", "Parked swap move to the dock: "),
+    ("lane.unsync_to_extruder", "lane1"),
+    ("gcode", "PARK_EXTRUDER3"),
+    ("gcode", "M400"),
+    ("function.handle_activate_extruder",),
+    ("spool.set_active_spool", ""),
+    ("afc.save_vars", {"extruder3": None}, {"lane1": "Tool Unloading", "lane2": "Loaded"}, []),
+    ("afc._set_display_status", "retraction", False),
+    ("delta.log_with_time", "Parked swap: head docked, background job starts"),
+    ("register_callback",),
+]
+# The docked tip form with FakeTip's values, then tool_stn_unload 60
+VIVID_TIP_MOVES: List[float] = [-16.1, -4.6, -2.3, 8.0, -8.0, 8.0, -8.0, 8.0, -8.0, 8.0, -8.0]
 
 
 class TestVividGearFollower:
@@ -2051,54 +2094,186 @@ class TestVividGearFollower:
         assert follower is not None
         assert follower(rig.old) is rig.unit.drive
 
-    def test_the_gear_feed_of_a_vivid_still_stops_before_it(self, monkeypatch: Any) -> None:
-        rig = make_vivid(monkeypatch, {"gear_feed_distance": 4.0})
-        rig.extruder.tool_start = None
-        rig.swap.release(rig.new)
-        rig.reactor.run_callbacks()
-        assert rig.job("extruder3").gear_fed == 0.0
-        assert rig.logger.messages == [
-            RELEASE_LOG,
-            ("info", "Parked swap on extruder3: lane2 is not fed into the gears, the hub of "
-                     "lane2 reads occupied"),
-            READY_LOG]
-
-
-VIVID_IN_STEP = ("unit Vivid_1 moves lane1 with a stepper of its own, which AFC switches off at "
-                 "the next head's pick while the docked tip form runs")
-
 
 class TestVividDockedTipForm:
-    def test_a_vivid_head_forms_its_tip_attached(self, monkeypatch: Any) -> None:
+    def test_a_vivid_head_forms_its_tip_docked(self, monkeypatch: Any) -> None:
         rig = docked_vivid(monkeypatch)
-        assert rig.swap.tip_form_status == {"extruder3": "attached"}
+        assert rig.swap.tip_form_status == {"extruder3": "docked"}
         rig.swap._handle_ready()
-        assert rig.logger.messages == [
-            ("warning", "AFC_parked_swap: tip_form docked for extruder3 falls back to "
-                        f"attached, {VIVID_IN_STEP}")]
+        assert rig.logger.messages == []
 
     def test_a_ramming_vivid_head_too(self, monkeypatch: Any) -> None:
-        rig = make_vivid(monkeypatch, {"tip_form": "docked"})
-        rig.printer._objects["AFC_form_tip"] = FakeTip(0.0)
-        rig.swap._handle_ready()
-        assert rig.swap.tip_form_status == {"extruder3": "attached"}
-        assert rig.logger.messages == [
-            ("warning", "AFC_parked_swap: tip_form docked for extruder3 falls back to "
-                        "attached, extruder3 is a ramming toolhead (tool_start: buffer), whose "
-                        "buffer AFC takes back with the lane's own moves")]
+        rig = docked_vivid(monkeypatch, ramming=True)
+        assert rig.swap.tip_form_status == {"extruder3": "docked"}
 
-    def test_its_release_is_the_attached_one(self, monkeypatch: Any) -> None:
+    def test_the_release_without_a_docked_pre_tip(self, monkeypatch: Any) -> None:
         rig = docked_vivid(monkeypatch)
-        rig.clear()
         rig.swap.release(rig.new)
-        job = rig.job("extruder3")
-        assert (job.tip_form, job.tip_form_time) == ("attached", 0.0)
-        assert "toolhead.manual_move" not in rig.names()
-        assert ("afc.do_tool_cut_tip_form", "lane1", "extruder3") in rig.events
-        assert rig.logger.messages == [
-            RELEASE_LOG,
-            ("info", "Parked swap on extruder3: the tip is formed with the head picked up, not "
-                     f"docked, {VIVID_IN_STEP}")]
+        assert rig.events == VIVID_DOCKED_RELEASE_EVENTS
+        assert job(rig).tip_form == "docked"
+        assert rig.extruder.lane_loaded is None
+
+    def test_in_a_print_the_tip_waits_for_the_next_heads_pick(self, monkeypatch: Any) -> None:
+        rig = docked_vivid(monkeypatch)
+        rig.swap.release(rig.new)
+        rig.clear()
+        pauses = pick_another_head(rig, 3)
+        rig.reactor.run_callbacks()
+        assert job(rig).phase == "ready", rig.logger.messages
+        assert job(rig).other_head_picked is True
+        assert rig.reactor.pauses[:3] == [0.25, 0.25, 0.25]
+        assert len(pauses) > 3
+        # Every tip move and tool_stn_unload with the extruder and the drive in step
+        assert rig.moves(rig.extruder.toolhead_extruder.stepper) == VIVID_TIP_MOVES + [-60.0]
+        assert rig.moves(rig.unit.drive)[:12] == VIVID_TIP_MOVES + [-60.0]
+        starts = [event[1] for event in rig.events if event[0] == "trapq_append"]
+        assert starts[:24:2] == starts[1:24:2]
+        assert rig.forbidden() == []
+
+    def test_not_in_a_print_it_starts_at_once(self, monkeypatch: Any) -> None:
+        rig = docked_vivid(monkeypatch)
+        rig.afc.function.printing = False
+        rig.print_stats.state = "standby"
+        rig.swap.release(rig.new)
+        assert job(rig).started_in_print is False
+        rig.clear()
+        rig.reactor.run_callbacks()
+        assert job(rig).phase == "ready", rig.logger.messages
+        assert job(rig).other_head_picked is False
+        assert 0.25 not in rig.reactor.pauses
+        assert rig.moves(rig.unit.drive)[:12] == VIVID_TIP_MOVES + [-60.0]
+
+    def test_a_tip_move_cut_by_a_later_pick_fails_the_job(self, monkeypatch: Any) -> None:
+        rig = docked_vivid(monkeypatch)
+        rig.swap.release(rig.new)
+        rig.clear()
+        pick_another_head(rig, 1)
+        drive = rig.unit.drive
+        drive.after_move = switch_off_in_move(rig, drive, times=1)
+        rig.reactor.run_callbacks()
+        assert job(rig).phase == "failed"
+        assert job(rig).error == (f"{DRIVE} was switched off during the tip form on the docked "
+                                  "head, the tip is not formed as it should be")
+        assert (rig.old.status, rig.extruder.lane_loaded) == (AFCLaneState.TOOL_UNLOADING, None)
+
+    def test_a_ramming_head_takes_its_buffer_back_with_the_drive_alone(
+            self, monkeypatch: Any) -> None:
+        rig = docked_vivid(monkeypatch, ramming=True)
+        rig.swap.release(rig.new)
+        rig.clear()
+        pick_another_head(rig, 1)
+        rig.old.trailing_readings = [False, False, True]
+        rig.reactor.run_callbacks()
+        assert job(rig).phase == "ready", rig.logger.messages
+        extruder = rig.moves(rig.extruder.toolhead_extruder.stepper)
+        assert extruder == VIVID_TIP_MOVES + [-60.0]
+        # The drive's short moves alone, then tool_stn_unload in step
+        assert rig.moves(rig.unit.drive)[:14] == VIVID_TIP_MOVES + [-10.0, -10.0, -60.0]
+        assert rig.logger.messages[:2] == [
+            ("info", "Parked swap: retracting the buffer of extruder3 on the docked head, try "
+                     "1"),
+            ("info", "Parked swap: retracting the buffer of extruder3 on the docked head, try "
+                     "2")]
+
+    def test_a_buffer_that_does_not_come_back_fails_at_the_attempt_limit(
+            self, monkeypatch: Any) -> None:
+        rig = docked_vivid(monkeypatch, ramming=True)
+        rig.swap.release(rig.new)
+        rig.clear()
+        pick_another_head(rig, 1)
+        rig.old.trailing = False
+        rig.reactor.run_callbacks()
+        assert job(rig).phase == "failed"
+        assert job(rig).error == (
+            "Buffer did not become compressed after 2 short moves on the docked head.\n"
+            "Setting and increasing 'tool_max_unload_attempts' in AFC.cfg may improve unloading "
+            "reliability")
+        assert rig.moves(rig.unit.drive) == VIVID_TIP_MOVES + [-10.0, -10.0, -10.0]
+
+    def test_a_drive_alone_move_cut_by_a_pick_is_made_again(self, monkeypatch: Any) -> None:
+        rig = docked_vivid(monkeypatch, ramming=True)
+        rig.swap.release(rig.new)
+        rig.clear()
+        pick_another_head(rig, 1)
+        rig.old.trailing_readings = [False, False, True]
+        drive = rig.unit.drive
+        moved: List[int] = []
+
+        def cut_the_first_lone_move() -> None:
+            moved.append(1)
+            if len(moved) == len(VIVID_TIP_MOVES) + 1:
+                switch_off_in_move(rig, drive, times=1)()
+
+        drive.after_move = cut_the_first_lone_move
+        rig.reactor.run_callbacks()
+        assert job(rig).phase == "ready", rig.logger.messages
+        assert rig.moves(drive)[:14] == VIVID_TIP_MOVES + [-10.0, -10.0, -60.0]
+        assert rig.logger.messages[0] == (
+            "info", "Parked swap: retracting the buffer of extruder3 on the docked head, try 1")
+
+
+class TestVividGearFeedIntoTheGears:
+    def test_the_drive_feeds_in_step_with_the_extruder(self, monkeypatch: Any) -> None:
+        rig = ready(monkeypatch, {"gear_feed_distance": 4.0})
+        assert (job(rig).gear_fed, job(rig).engaged) == (4.0, False)
+        assert rig.swap.get_status()["jobs"]["extruder3"]["gear_fed"] == 4.0
+
+    def test_the_finish_moves_tool_stn_less_what_was_fed(self, monkeypatch: Any) -> None:
+        rig = ready(monkeypatch, {"gear_feed_distance": 4.0})
+        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        assert job(rig).result == "ok"
+        moves = [event for event in rig.events if event[0] == "afc.move_e_pos"]
+        assert moves == [("afc.move_e_pos", 46.0, 25.0, "tool stn", False)]
+        assert rig.heater_writes() == []
+
+
+def backed_out_then_pulled_back(rig: VividRig) -> None:
+    """
+    The fed lane was backed out of the gears with the extruder and the drive in step, by
+    the longer of the 4 mm in the gears and tool_stn_unload 60, plus short_move_dis 10,
+    then pulled back behind its load switch.
+
+    :param rig: a rig whose job fed lane2 4 mm into the gears
+    """
+    assert rig.moves(rig.extruder.toolhead_extruder.stepper) == [-70.0]
+    drive = rig.moves(rig.unit.drive)
+    assert drive[0] == -70.0
+    assert sum(drive[1:]) < 0.0
+    assert job(rig).gear_fed == 0.0
+    assert rig.vhub.state is False
+    assert rig.new.raw_load_state is False
+
+
+class TestVividBackOutBeforeThePullBack:
+    def test_a_pick_with_no_finish(self, monkeypatch: Any) -> None:
+        rig = ready(monkeypatch, {"gear_feed_distance": 4.0})
+        rig.pick(rig.extruder)
+        assert job(rig).result == "cancelled"
+        backed_out_then_pulled_back(rig)
+        assert rig.forbidden() == []
+
+    def test_the_finish_asked_for_another_lane(self, monkeypatch: Any) -> None:
+        rig = ready(monkeypatch, {"gear_feed_distance": 4.0})
+        rig.swap.finish(rig.old, 0.0)  # type: ignore[arg-type]
+        assert job(rig).running is True
+        rig.reactor.run_callbacks()
+        assert job(rig).result == "cancelled"
+        backed_out_then_pulled_back(rig)
+
+    def test_a_failed_finish(self, monkeypatch: Any) -> None:
+        rig = ready(monkeypatch, {"gear_feed_distance": 4.0})
+        rig.extruder.heater._target = 0.0
+        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        assert job(rig).result == "failed"
+        assert "lane2 was pulled back to its unit" in rig.afc.error.lane_failures[0][1]
+        backed_out_then_pulled_back(rig)
+
+    def test_the_cancel_command(self, monkeypatch: Any) -> None:
+        rig = ready(monkeypatch, {"gear_feed_distance": 4.0})
+        rig.swap.cmd_AFC_PARKED_SWAP_CANCEL(FakeGcmd())  # type: ignore[arg-type]
+        rig.reactor.run_callbacks()
+        assert job(rig).result == "cancelled"
+        backed_out_then_pulled_back(rig)
 
 
 class TestParkedStepperMoverWaitEnd:
@@ -2113,3 +2288,1030 @@ class TestParkedStepperMoverWaitEnd:
         rig = make_vivid(monkeypatch)
         rig.swap.mover.wait_end(NOW_PRINT_TIME)
         assert rig.reactor.pauses == []
+
+
+# A job stopped during its feed into the gears: lane2 is past the ViViD's hub, its load
+# switches, and 1 mm in the gears of the docked head
+
+STOPPED_IN_GEARS = ("Parked swap on extruder3: parked swap cancelled in the background: "
+                    "cancelled by AFC_PARKED_SWAP_CANCEL\nlane2 is fed past its hub, which "
+                    "reads occupied, and is 1mm in the gears of extruder3, so a tool change "
+                    "through that hub stops with AFC's hub error until it is back in its unit.")
+BACKING_OUT = ("info", "Parked swap on extruder3: backing lane2 70mm out of the gears of "
+                       "extruder3")
+CLOSED_IN_GEARS = ("info", "Parked swap on extruder3 closed: it cancelled with lane2 fed past "
+                           "its hub, lane2 was pulled back to its unit")
+
+
+def stopped_in_the_gears(monkeypatch: Any, stop: Callable[[VividRig], None]) -> VividRig:
+    """
+    A docked ViViD job feeding lane2 4 mm into the gears of extruder3, stopped once the
+    first 1 mm of the four moves has been stepped.
+
+    :param monkeypatch: pytest's monkeypatch
+    :param stop: what stops the job, given the rig
+    :return VividRig: the rig, its job ended, records cleared
+    """
+    rig = released(monkeypatch, {"gear_feed_distance": 4.0})
+    stepper = rig.extruder.toolhead_extruder.stepper
+    stepped: List[int] = []
+
+    def hook() -> None:
+        stepped.append(1)
+        if len(stepped) == 1:
+            stop(rig)
+
+    stepper.after_move = hook
+    rig.reactor.run_callbacks()
+    stepper.after_move = None
+    assert job(rig).running is False
+    assert job(rig).gear_fed == 1.0
+    assert rig.vhub.state is True
+    rig.clear()
+    return rig
+
+
+def cancel_command(rig: VividRig) -> None:
+    """
+    :param rig: the rig
+    """
+    rig.swap.cmd_AFC_PARKED_SWAP_CANCEL(FakeGcmd())  # type: ignore[arg-type]
+
+
+def cancel_print(rig: VividRig) -> None:
+    """
+    :param rig: the rig
+    """
+    rig.printer.send_event("pause_resume:cancel")
+
+
+def out_of_the_gears_and_back(rig: VividRig) -> None:
+    """
+    lane2 was backed out of the gears by the longer of the 1 mm in them and
+    tool_stn_unload 60, plus short_move_dis 10, then pulled back behind its load switch.
+
+    :param rig: the rig, its pull-back done
+    """
+    assert rig.moves(rig.extruder.toolhead_extruder.stepper) == [-70.0]
+    drive = rig.moves(rig.unit.drive)
+    assert drive[0] == -70.0
+    assert sum(drive[1:]) < 0.0
+    assert job(rig).gear_fed == 0.0
+    assert rig.vhub.state is False
+    assert rig.new.raw_load_state is False
+    assert (rig.new.status, rig.extruder.lane_loaded) == (AFCLaneState.LOADED, None)
+    assert rig.forbidden() == []
+    assert rig.heater_writes() == []
+
+
+class TestVividStoppedInTheGears:
+    def test_the_finish_backs_it_out_and_pulls_it_back(self, monkeypatch: Any) -> None:
+        rig = stopped_in_the_gears(monkeypatch, cancel_command)
+        assert job(rig).phase == "cancelled"
+        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        assert job(rig).running is True
+        assert rig.afc.error.lane_failures == []
+        assert rig.logger.messages == [
+            ("info", STOPPED_IN_GEARS + " The parked swap backs it out of the gears and pulls "
+                                        "it back to its unit in the background, a pick of "
+                                        "extruder3 waits for that, so the tool change for "
+                                        "lane2 can load it."),
+            ("info", "Parked swap on extruder3: it cancelled with lane2 fed past its hub, "
+                     "pulling lane2 back to its unit")]
+        rig.clear()
+        rig.reactor.run_callbacks()
+        assert rig.logger.messages == [BACKING_OUT, CLOSED_IN_GEARS]
+        assert (job(rig).running, job(rig).phase) == (False, "cancelled")
+        out_of_the_gears_and_back(rig)
+
+    def test_a_pick_with_no_finish_backs_it_out_in_the_pick(self, monkeypatch: Any) -> None:
+        rig = stopped_in_the_gears(monkeypatch, cancel_command)
+        rig.pick(rig.extruder)
+        assert rig.logger.messages == [
+            ("info", STOPPED_IN_GEARS + " The parked swap backs it out of the gears and pulls "
+                                        "it back to its unit now, so the tool change for "
+                                        "lane2 can load it."),
+            BACKING_OUT, CLOSED_IN_GEARS]
+        assert job(rig).picked is True
+        out_of_the_gears_and_back(rig)
+
+    def test_after_a_cancelled_print_it_is_only_logged(self, monkeypatch: Any) -> None:
+        rig = stopped_in_the_gears(monkeypatch, cancel_print)
+        assert job(rig).print_cancelled is True
+        rig.pick(rig.extruder)
+        assert rig.logger.messages == [
+            ("info", "Parked swap on extruder3: parked swap cancelled in the background: the "
+                     "print was cancelled\nlane2 is fed past its hub, which reads occupied, and "
+                     "is 1mm in the gears of extruder3, so a tool change through that hub "
+                     "stops with AFC's hub error until it is back in its unit. To clear it, "
+                     "retract it out of the gears with the extruder first, then pull it back "
+                     "with LANE_MOVE for lane2 until the toolhead sensor and the hub read "
+                     "clear, or run AFC_RESET and select lane2.")]
+        assert rig.moves(rig.extruder.toolhead_extruder.stepper) == []
+        assert job(rig).gear_fed == 1.0
+        assert rig.vhub.state is True
+        assert rig.heater_writes() == []
+
+
+
+# The sensor stop in the MCU (interfaces section 12)
+
+def armed(monkeypatch: Any, values: Any = None) -> VividRig:
+    """
+    A ViViD rig with AFC's MCU endstops, lane1 pulled back, the cam on lane2 and a job
+    record for extruder3, records cleared.
+
+    :param monkeypatch: pytest's monkeypatch
+    :param values: `[AFC_parked_swap]` options
+    :return VividRig: the rig
+    """
+    rig = make_vivid(monkeypatch, values)
+    add_mcu_endstops(rig, monkeypatch)
+    rig.swap.jobs["extruder3"] = ParkedSwapJob("extruder3", rig.extruder, rig.old, rig.new,
+                                               "docked")
+    rig.unit.cam = 100.0
+    rig.old.tip = -65.0
+    rig.clear()
+    return rig
+
+
+def endstop_events(rig: VividRig) -> List[Any]:
+    """
+    :param rig: the rig
+    :return list: every arm and disarm of an endstop
+    """
+    return [event for event in rig.events if event[0].startswith("endstop.")]
+
+
+# lane2's load switch armed for 100 mm at 50 mm/s and 400 mm/s^2: from 10.3, the move's
+# ramps 0.125 s each, its end at 12.425; the switch trips once the tip is past 0, 66 mm in
+LOAD_START = ("endstop.home_start", "lane2_load", 10.3, 1.5e-05, 4, 0.0002, True)
+LOAD_END = 12.425
+LOAD_TRIP = 10.3 + 2.125 * 0.66
+
+
+def load_move(rig: VividRig, should_stop: Callable[[], bool] = never) -> Any:
+    """
+    :param rig: an armed rig
+    :param should_stop: the stop poll
+    :return SensorMove: lane2 fed 100 mm toward its load switch, stopped in the MCU
+    """
+    return rig.swap.mover.sensor_move(rig.unit.drive, rig.endstops["lane2_load"], 100.0, 50.0,
+                                      400.0, True, should_stop)
+
+
+class TestMcuEndstopClass:
+    def test_none_without_klippys_mcu_module(self, monkeypatch: Any) -> None:
+        monkeypatch.delitem(sys.modules, "mcu", raising=False)
+        assert mcu_endstop_class() is None
+
+    def test_none_when_the_module_has_no_such_class(self, monkeypatch: Any) -> None:
+        module = types.ModuleType("mcu")
+        setattr(module, "MCU_endstop", "not a class")
+        monkeypatch.setitem(sys.modules, "mcu", module)
+        assert mcu_endstop_class() is None
+
+    def test_klippys_class(self, monkeypatch: Any) -> None:
+        install_mcu_module(monkeypatch)
+        assert mcu_endstop_class() is FakeMcuEndstop
+
+
+class TestParkedStepperMoverOffDuring:
+    def test_on_for_the_whole_move(self, monkeypatch: Any) -> None:
+        mover = make_vivid(monkeypatch).swap.mover
+        mover.line_events[DRIVE] = [(1.0, False), (1.5, True), (3.0, False)]
+        assert mover.off_during(DRIVE, 2.0, 3.0) is None
+        # Nothing is forgotten
+        assert mover.line_events[DRIVE] == [(1.0, False), (1.5, True), (3.0, False)]
+
+    def test_off_at_its_start(self, monkeypatch: Any) -> None:
+        mover = make_vivid(monkeypatch).swap.mover
+        mover.line_events[DRIVE] = [(1.0, False)]
+        assert mover.off_during(DRIVE, 2.0, 3.0) == 2.0
+
+    def test_switched_off_inside_it(self, monkeypatch: Any) -> None:
+        mover = make_vivid(monkeypatch).swap.mover
+        mover.line_events[DRIVE] = [(2.5, True), (2.6, False)]
+        assert mover.off_during(DRIVE, 2.0, 3.0) == 2.6
+
+    def test_a_stepper_never_seen(self, monkeypatch: Any) -> None:
+        mover = make_vivid(monkeypatch).swap.mover
+        assert mover.off_during(DRIVE, 2.0, 3.0) is None
+
+
+class TestParkedStepperMoverSensorMove:
+    def test_the_mcu_stops_the_move_on_the_trip(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        mover = rig.swap.mover
+        result = load_move(rig)
+        assert endstop_events(rig) == [LOAD_START, ("endstop.home_wait", "lane2_load", LOAD_END)]
+        assert result.trigger_time == pytest.approx(LOAD_TRIP)
+        assert (result.moved, result.to_trip, result.overshoot) == pytest.approx(
+            (66.0, 66.0, 0.0))
+        assert (result.ended, result.error) == ("", "")
+        assert rig.new.tip == pytest.approx(1.0)
+        # Queued as one move, its planned end kept for the next move of the drive
+        assert rig.lib.appended == [(10.3, 100.0)]
+        assert mover.last_end[DRIVE] == pytest.approx(LOAD_END)
+        assert mover.armed == set()
+        # Settled after the trip, with the reactor alone
+        assert rig.afc.toolhead.mcu.estimated_print_time(rig.reactor.now) >= LOAD_TRIP + 0.3
+        assert rig.forbidden() == []
+
+    def test_the_overshoot_past_the_trip(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.endstops["lane2_load"].overshoot = 2.0
+        result = load_move(rig)
+        assert (result.moved, result.to_trip, result.overshoot) == pytest.approx(
+            (68.0, 66.0, 2.0))
+        assert rig.new.tip == pytest.approx(3.0)
+
+    def test_a_sensor_that_never_trips_ends_at_the_limit(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.endstops["lane2_load"].read = lambda: False
+        result = load_move(rig)
+        assert endstop_events(rig) == [LOAD_START, ("endstop.home_wait", "lane2_load", LOAD_END)]
+        assert (result.trigger_time, result.ended, result.error) == (0.0, "", "")
+        assert result.moved == pytest.approx(100.0)
+        assert rig.new.tip == pytest.approx(35.0)
+        assert rig.afc.toolhead.mcu.estimated_print_time(rig.reactor.now) >= LOAD_END + 0.3
+
+    def test_a_stop_ends_it_at_the_next_report(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        polls: List[int] = []
+
+        def stop() -> bool:
+            polls.append(1)
+            return len(polls) == 11
+
+        result = load_move(rig, stop)
+        # The eleventh poll is at 11.0, 32 mm into the move
+        assert endstop_events(rig) == [LOAD_START, ("endstop.home_wait", "lane2_load", 11.0)]
+        assert (result.ended, result.trigger_time) == ("stopped", 0.0)
+        assert result.moved == pytest.approx(32.0)
+        assert rig.new.tip == pytest.approx(-33.0)
+
+    @pytest.mark.parametrize("off_after, moved, tip", [
+        # Off 0.05 s ahead of the poll that sees it: the move ends at that poll, 14 mm in
+        (0.05, 14.0, -51.0),
+        # Off 0.05 s before that poll: counted to the switch-off, 11.76 mm in whole steps;
+        # the steps after it moved no filament
+        (-0.05, 11.76, -54.0),
+    ])
+    def test_a_motor_switched_off_under_it_ends_it(self, monkeypatch: Any, off_after: float,
+                                                   moved: float, tip: float) -> None:
+        rig = armed(monkeypatch)
+        drive = rig.unit.drive
+        pauses: List[int] = []
+
+        def pick() -> None:
+            pauses.append(1)
+            if len(pauses) == 6:
+                # AFC's handler of a pick switches the drive off, the poll at 10.6 sees it
+                est = rig.afc.toolhead.mcu.estimated_print_time(rig.reactor.now)
+                drive.enable.motor_disable(est + off_after)
+
+        rig.reactor.on_pause = pick
+        result = load_move(rig)
+        assert result.ended == "off"
+        assert result.off_at == pytest.approx(10.6 + off_after)
+        assert endstop_events(rig) == [LOAD_START, ("endstop.home_wait", "lane2_load", 10.6)]
+        assert result.moved == pytest.approx(moved, abs=0.011)
+        assert rig.new.tip == pytest.approx(tip)
+
+    def test_an_error_of_the_mcu_side_is_returned(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.endstops["lane2_load"].wait_raises = RuntimeError(
+            "Communication timeout during homing")
+        result = load_move(rig)
+        assert result.error == "Communication timeout during homing"
+        assert result.trigger_time == 0.0
+        assert result.moved == pytest.approx(66.0)
+        assert rig.swap.mover.armed == set()
+
+    def test_an_endstop_that_cannot_be_armed_moves_nothing(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.endstops["lane2_load"].start_raises = RuntimeError("no trsync")
+        result = load_move(rig)
+        assert result.error == "the sensor could not be armed: no trsync"
+        assert result.moved == 0.0
+        assert endstop_events(rig) == [LOAD_START]
+        assert rig.lib.appended == []
+
+    def test_a_move_that_cannot_be_queued_is_disarmed_at_once(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.unit.drive.generate_raises = RuntimeError("Internal error in stepcompress")
+        with pytest.raises(RuntimeError, match="Internal error in stepcompress"):
+            load_move(rig)
+        assert endstop_events(rig) == [LOAD_START, ("endstop.home_wait", "lane2_load", 10.0)]
+        assert rig.swap.mover.armed == set()
+
+    def test_a_stepper_on_an_armed_move_cannot_be_armed_again(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.swap.mover.armed.add(DRIVE)
+        with pytest.raises(ValueError) as exc_info:
+            load_move(rig)
+        assert str(exc_info.value) == ("AFC_stepper Vivid_1_drive is already on a move armed on "
+                                       "a sensor")
+        assert endstop_events(rig) == []
+
+    def test_no_other_move_is_queued_on_an_armed_stepper(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.swap.mover.armed.add(DRIVE)
+        with pytest.raises(ValueError) as exc_info:
+            rig.swap.mover.queue_move(rig.unit.drive, 10.0, 50.0, 400.0)
+        assert str(exc_info.value) == ("a move of AFC_stepper Vivid_1_drive was queued while it "
+                                       "is armed on a sensor")
+
+
+class TestParkedStepperMoverWaitHandedBack:
+    def test_until_every_planned_end_has_passed_and_settled(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        mover = rig.swap.mover
+        mover.last_end = {DRIVE: 12.0, SELECTOR: 13.0}
+        mover.wait_handed_back([rig.unit.drive, rig.unit.selector])
+        est = rig.afc.toolhead.mcu.estimated_print_time(rig.reactor.now)
+        assert 13.3 <= est < 13.3 + MOVE_WAIT_POLL_S + 1e-9
+
+
+def hub_leg(rig: VividRig, arrived: Any = None, should_stop: Callable[[], bool] = never) -> Any:
+    """
+    :param rig: an armed rig
+    :param arrived: the sensor poll, the hub by default
+    :param should_stop: the stop poll
+    :return tuple: lane2 moved toward the hub, as `_vivid_leg` returns it
+    """
+    if arrived is None:
+        arrived = lambda: bool(rig.vhub.state)  # noqa: E731
+    legs = rig.swap._vivid_legs(rig.new, rig.extruder)  # type: ignore[arg-type]
+    return rig.swap._vivid_leg(rig.new, rig.extruder, legs,  # type: ignore[arg-type]
+                               "hub", 1.0, should_stop, arrived)
+
+
+HUB_TRIP_LOG = ("debug", "Parked swap: lane2 hub stopped in the MCU 66.00mm after its start, "
+                         "0.00mm past the trip")
+
+
+class TestSensorLeg:
+    def test_the_move_to_the_hub_stops_on_the_lanes_load_switch(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        assert hub_leg(rig) == (pytest.approx(66.0), "")
+        assert rig.vhub.state is True
+        # One move_dis armed: 75 mm
+        assert rig.lib.appended == [(10.3, 75.0)]
+        assert job(rig).sensor_stops == {"lane2 hub": "mcu"}
+        assert job(rig).extra_time == 0.0
+        assert rig.logger.messages == [HUB_TRIP_LOG]
+
+    def test_a_lane_further_back_is_armed_again_for_the_next_move(
+            self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.new.tip = -100.0
+        assert hub_leg(rig) == (pytest.approx(101.0), "")
+        assert [event[1] for event in endstop_events(rig)] == ["lane2_load"] * 4
+        assert [move[1] for move in rig.lib.appended] == [75.0, 75.0]
+        assert rig.logger.messages == [
+            ("debug", "Parked swap: lane2 hub stopped in the MCU 26.00mm after its start, "
+                      "0.00mm past the trip")]
+
+    def test_a_leg_already_at_its_sensor_is_not_moved(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.new.tip = 5.0
+        assert hub_leg(rig) == (0.0, "")
+        assert rig.events == []
+        assert job(rig).sensor_stops == {}
+
+    def test_a_sensor_that_never_trips_runs_the_whole_leg(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.swap.options["extruder3"]["sensor_stop"] = "mcu"
+        rig.endstops["lane2_load"].read = lambda: False
+        sensor = rig.swap._vivid_sensor(rig.new, rig.extruder, "stage")  # type: ignore[arg-type]
+        rig.new.tip = -1000.0
+        moved, reason = rig.swap._background_move(rig.unit.drive, 100.0, 50.0, 400.0, 10.0,
+                                                  never, lambda: False, sensor)
+        assert (moved, reason) == (pytest.approx(100.0), "")
+        assert [move[1] for move in rig.lib.appended] == [100.0]
+        assert job(rig).sensor_stops == {"lane2 stage": "mcu"}
+
+    def test_a_stop_before_the_leg(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        assert hub_leg(rig, should_stop=lambda: True) == (0.0, "stopped")
+        assert rig.events == []
+
+    def test_a_stop_during_the_armed_move(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        polls: List[int] = []
+
+        def stop() -> bool:
+            polls.append(1)
+            return len(polls) == 6
+
+        moved, reason = hub_leg(rig, should_stop=stop)
+        assert reason == "stopped"
+        assert moved == pytest.approx(rig.new.tip + 65.0)
+        assert job(rig).sensor_stops == {"lane2 hub": "mcu"}
+
+    def test_a_drive_synced_to_an_extruder_moves_in_chunks(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.unit.drive_stepper_obj._synced_to_extruder = True
+        assert hub_leg(rig) == (75.0, "")
+        assert endstop_events(rig) == []
+        assert job(rig).sensor_stops == {
+            "lane2 hub": "chunks: Vivid_1_drive is synced to an extruder"}
+        # Budgeted for the MCU, the leg's chunks are added to the job's budget
+        assert job(rig).extra_time == pytest.approx(chunks_seconds(75.0 * 21, 50.0, 400.0,
+                                                                   75.0))
+
+    def test_an_endstop_whose_switch_already_reads_the_stop(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.endstops["lane2_load"].read = lambda: True
+        sensor = rig.swap._vivid_sensor(rig.new, rig.extruder, "hub")  # type: ignore[arg-type]
+        sensor.read = lambda: True
+        moved, reason = rig.swap._background_move(rig.unit.drive, 75.0, 50.0, 400.0, 75.0,
+                                                  never, lambda: bool(rig.vhub.state), sensor)
+        assert (moved, reason) == (75.0, "")
+        assert endstop_events(rig) == []
+        assert job(rig).sensor_stops == {
+            "lane2 hub": "chunks: its endstop's switch already reads the state the leg stops "
+                         "on"}
+
+    def test_a_communication_timeout_across_two_mcus_goes_on_in_chunks(
+            self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.endstops["lane2_load"].wait_raises = RuntimeError(
+            "Communication timeout during homing")
+        rig.new.tip = -100.0
+        moved, reason = hub_leg(rig)
+        # 75 mm armed, then chunks of 75 from where it stopped to the switch
+        assert reason == ""
+        assert moved == pytest.approx(150.0)
+        assert rig.new.tip == pytest.approx(50.0)
+        assert [move[1] for move in rig.lib.appended] == [75.0, 75.0]
+        assert job(rig).sensor_stops == {
+            "lane2 hub": "chunks: two MCUs, Communication timeout during homing"}
+        assert job(rig).extra_time == pytest.approx(chunks_seconds(75.0 * 21 - 75.0, 50.0,
+                                                                   400.0, 75.0))
+        assert rig.logger.messages == [
+            ("info", "Parked swap: the stop in the MCU of lane2 hub ended with an error, the "
+                     "rest of it runs in chunks: Communication timeout during homing")]
+
+    def test_a_timeout_on_one_mcu_says_so_without_the_two(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.endstops["lane2_load"].mcu = rig.unit.drive.mcu
+        rig.endstops["lane2_load"].wait_raises = RuntimeError(
+            "Communication timeout during homing")
+        hub_leg(rig)
+        assert job(rig).sensor_stops == {
+            "lane2 hub": "chunks: Communication timeout during homing"}
+
+    def test_a_trip_the_host_does_not_read_goes_on_in_chunks(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        reads = [False, False]
+        moved, reason = hub_leg(rig, arrived=lambda: reads.pop(0) if reads else True)
+        assert (moved, reason) == (pytest.approx(66.0), "")
+        assert job(rig).sensor_stops == {
+            "lane2 hub": "chunks: the MCU stopped on the sensor and the host does not read it "
+                         "there"}
+        assert job(rig).extra_time == pytest.approx(chunks_seconds(75.0 * 21 - 66.0, 50.0,
+                                                                   400.0, 75.0))
+
+    def test_a_motor_switched_off_under_it_is_armed_again(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        drive = rig.unit.drive
+        pauses: List[int] = []
+
+        def pick() -> None:
+            pauses.append(1)
+            if len(pauses) == 6:
+                est = rig.afc.toolhead.mcu.estimated_print_time(rig.reactor.now)
+                drive.enable.motor_disable(est + 0.05)
+
+        rig.reactor.on_pause = pick
+        assert hub_leg(rig) == (pytest.approx(66.0), "")
+        # Armed again after the cut move's planned end, the motor switched back on first
+        starts = [event for event in endstop_events(rig) if event[0] == "endstop.home_start"]
+        assert len(starts) == 2
+        assert starts[1][2] >= 11.95
+        assert rig.vhub.state is True
+
+    def test_switched_off_too_often(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        monkeypatch.setattr(swap_module, "GUARD_RETRIES", 1)
+        drive = rig.unit.drive
+
+        def pick() -> None:
+            est = rig.afc.toolhead.mcu.estimated_print_time(rig.reactor.now)
+            if drive.enable.enabled:
+                drive.enable.motor_disable(max(est, drive.enable.line or 0.0) + 0.05)
+
+        rig.reactor.on_pause = pick
+        moved, reason = hub_leg(rig)
+        assert reason == ("AFC_stepper Vivid_1_drive was switched off 2 times during a "
+                          "background move")
+
+
+class TestVividSensor:
+    def test_the_pull_back_stops_on_the_load_switch_clearing(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        sensor = rig.swap._vivid_sensor(rig.old, rig.extruder, "back")  # type: ignore[arg-type]
+        assert (sensor.name, sensor.endstop, sensor.triggered, sensor.owner, sensor.refusal,
+                sensor.span) == ("lane1 back", rig.endstops["lane1_load"], False,
+                                 rig.unit.drive_stepper_obj, "", 0.0)
+        assert sensor.job is job(rig)
+        assert sensor.read() is False
+        rig.old.tip = 5.0
+        assert sensor.read() is True
+
+    def test_a_lane_not_staged_stops_on_its_load_switch(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        sensor = rig.swap._vivid_sensor(rig.new, rig.extruder, "stage")  # type: ignore[arg-type]
+        assert (sensor.endstop, sensor.triggered, sensor.span) == (
+            rig.endstops["lane2_load"], True, 0.0)
+
+    @pytest.mark.parametrize("leg", ["tube", "head"])
+    def test_the_head_is_the_buffers_advance_switch(self, monkeypatch: Any, leg: str) -> None:
+        rig = armed(monkeypatch)
+        sensor = rig.swap._vivid_sensor(rig.new, rig.extruder, leg)  # type: ignore[arg-type]
+        assert (sensor.endstop, sensor.triggered, sensor.refusal) == (
+            rig.endstops["buffer_advance"], True, "")
+        assert sensor.read() is False
+        rig.new.tip = 400.0
+        assert sensor.read() is True
+
+    def test_the_virtual_hub_is_the_moving_lanes_load_switch(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        sensor = rig.swap._vivid_sensor(rig.new, rig.extruder, "hub")  # type: ignore[arg-type]
+        assert (sensor.endstop, sensor.triggered, sensor.span, sensor.refusal) == (
+            rig.endstops["lane2_load"], True, 75.0, "")
+        assert sensor.read() is False
+
+    def test_the_virtual_hubs_clear_is_left_to_the_host(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        sensor = rig.swap._vivid_sensor(rig.old, rig.extruder,  # type: ignore[arg-type]
+                                        "hub_clear")
+        assert (sensor.endstop, sensor.triggered, sensor.refusal) == (
+            None, False, "the hub reads occupied from another lane's load switch")
+        assert sensor.job is job(rig)
+        assert sensor.read() is False
+
+    @pytest.mark.parametrize("leg, triggered, span", [("hub", True, 75.0),
+                                                       ("hub_clear", False, 0.0)])
+    def test_a_hub_with_a_switch_of_its_own(self, monkeypatch: Any, leg: str, triggered: bool,
+                                            span: float) -> None:
+        rig = armed(monkeypatch)
+        rig.vhub.switch_pin = "PA1"
+        rig.vhub.forced_state = True
+        hub = FakeMcuEndstop(rig, "hub", lambda: bool(rig.vhub.state), "Vivid_1_buffer")
+        hub.add_stepper(rig.unit.drive)
+        rig.unit.drive_stepper_obj._endstops["hub"] = (hub, "hub")
+        sensor = rig.swap._vivid_sensor(rig.new, rig.extruder, leg)  # type: ignore[arg-type]
+        assert (sensor.endstop, sensor.triggered, sensor.span, sensor.refusal) == (
+            hub, triggered, span, "")
+        assert sensor.read() is True
+
+    def test_the_cam_stops_on_the_lanes_selector_switch(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        sensor = rig.swap._vivid_cam_sensor(rig.unit, rig.new)
+        assert (sensor.name, sensor.endstop, sensor.triggered, sensor.owner, sensor.refusal) == (
+            "lane2 cam", rig.endstops["lane2_selector"], True, rig.unit.selector_stepper_obj,
+            "")
+        assert sensor.read() is True
+        rig.unit.cam = 0.0
+        assert sensor.read() is False
+
+
+class TestSensorRefusal:
+    def test_an_extruder_without_a_parked_swap(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        other = FakeExtruder(rig.events, "extruder9")
+        sensor = rig.swap._vivid_sensor(rig.new, other, "stage")  # type: ignore[arg-type]
+        assert sensor.refusal == "its extruder has no parked swap"
+        assert sensor.job is None
+
+    def test_sensor_stop_chunks(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch, {"sensor_stop": "chunks"})
+        sensor = rig.swap._vivid_sensor(rig.new, rig.extruder, "stage")  # type: ignore[arg-type]
+        assert sensor.refusal == "sensor_stop is chunks"
+
+    def test_a_sensor_that_is_not_an_mcu_endstop(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        install_mcu_module(monkeypatch)
+        sensor = rig.swap._vivid_sensor(rig.new, rig.extruder, "stage")  # type: ignore[arg-type]
+        assert sensor.refusal == "its sensor is not an MCU endstop"
+
+    def test_an_endstop_that_stops_another_stepper_too(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.endstops["lane2_load"].add_stepper(rig.unit.selector)
+        sensor = rig.swap._vivid_sensor(rig.new, rig.extruder, "stage")  # type: ignore[arg-type]
+        assert sensor.refusal == "its endstop stops other steppers too"
+
+    def test_an_endstop_of_another_stepper(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        load = rig.endstops["lane2_load"]
+        load.steppers = [rig.unit.selector]
+        sensor = rig.swap._vivid_sensor(rig.new, rig.extruder, "stage")  # type: ignore[arg-type]
+        assert sensor.refusal == "its endstop stops other steppers too"
+
+    def test_a_leg_with_no_job_keeps_no_record(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        del rig.swap.jobs["extruder3"]
+        sensor = rig.swap._vivid_sensor(rig.new, rig.extruder, "hub")  # type: ignore[arg-type]
+        assert sensor.job is None
+        rig.unit.drive_stepper_obj._synced_to_extruder = True
+        assert hub_leg(rig) == (75.0, "")
+
+
+def armed_ready(monkeypatch: Any, values: Any = None) -> VividRig:
+    """
+    :param monkeypatch: pytest's monkeypatch
+    :param values: `[AFC_parked_swap]` options
+    :return VividRig: a rig with AFC's MCU endstops whose background job has run to ready,
+        records cleared
+    """
+    rig = make_vivid(monkeypatch, values)
+    add_mcu_endstops(rig, monkeypatch)
+    rig.swap.release(rig.new)  # type: ignore[arg-type]
+    rig.clear()
+    rig.reactor.run_callbacks()
+    assert job(rig).phase == "ready", rig.logger.messages
+    return rig
+
+
+IN_THE_MCU = {"lane1 back": "mcu", "lane2 cam": "mcu", "lane2 hub": "mcu", "lane2 tube": "mcu",
+              "lane2 head": "mcu"}
+
+
+class TestVividSwapInTheMcu:
+    def test_every_sensor_leg_stops_in_the_mcu(self, monkeypatch: Any) -> None:
+        rig = armed_ready(monkeypatch)
+        assert job(rig).sensor_stops == IN_THE_MCU
+        assert rig.swap.get_status()["sensor_stops"] == {"extruder3": IN_THE_MCU}
+        assert rig.old.tip == pytest.approx(-65.0)
+        assert rig.new.tip == pytest.approx(400.0)
+        assert rig.logger.messages == [
+            ("debug", "Parked swap: lane1 back stopped in the MCU 395.00mm after its start, "
+                      "0.00mm past the trip"),
+            ("debug", "Parked swap: lane2 cam stopped in the MCU 100.00mm after its start, "
+                      "0.00mm past the trip"),
+            HUB_TRIP_LOG,
+            ("debug", "Parked swap: lane2 head stopped in the MCU 19.00mm after its start, "
+                      "0.00mm past the trip"),
+            READY_LOG]
+        assert rig.forbidden() == []
+        assert rig.heater_writes() == []
+
+    def test_the_drive_and_the_cam_are_handed_back_after_their_planned_ends(
+            self, monkeypatch: Any) -> None:
+        rig = armed_ready(monkeypatch)
+        mover = rig.swap.mover
+        est = rig.afc.toolhead.mcu.estimated_print_time(rig.reactor.now)
+        assert est >= mover.last_end[DRIVE] + MOVE_SETTLE
+        assert est >= mover.last_end[SELECTOR] + MOVE_SETTLE
+
+    def test_the_status_command_prints_how_each_leg_stopped(self, monkeypatch: Any) -> None:
+        rig = armed_ready(monkeypatch)
+        gcmd = FakeGcmd()
+        rig.swap.cmd_AFC_PARKED_SWAP_STATUS(gcmd)  # type: ignore[arg-type]
+        assert gcmd.responses == [
+            "AFC_parked_swap enabled: True\n"
+            "extruder3: phase=ready outgoing=lane1 incoming=lane2 result= "
+            "feed_position=docked error=\n"
+            "extruder3 sensor stops: lane1 back=mcu, lane2 cam=mcu, lane2 hub=mcu, "
+            "lane2 tube=mcu, lane2 head=mcu"]
+
+    def test_a_timeout_falls_back_to_chunks_and_the_job_still_ends_ready(
+            self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        add_mcu_endstops(rig, monkeypatch)
+        rig.endstops["buffer_advance"].wait_raises = RuntimeError(
+            "Communication timeout during homing")
+        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.reactor.run_callbacks()
+        assert job(rig).phase == "ready", rig.logger.messages
+        assert job(rig).sensor_stops["lane2 tube"] == (
+            "chunks: two MCUs, Communication timeout during homing")
+        assert job(rig).extra_time > 0.0
+        assert rig.new.get_toolhead_pre_sensor_state() is True
+
+    def test_the_finish_waits_on_the_jobs_current_budget(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        add_mcu_endstops(rig, monkeypatch)
+        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        base = rig.swap._job_budget(job(rig))
+        job(rig).running = True
+        started = rig.reactor.now
+
+        def fall_back() -> None:
+            # A leg falls back to chunks once the wait has begun
+            job(rig).extra_time = 30.0
+
+        rig.reactor.on_pause = fall_back
+        rig.swap._wait_for_job(job(rig))
+        assert job(rig).stop_reason == (f"the background job did not end within "
+                                        f"{base + 30.0:.0f}s")
+        assert rig.reactor.now >= started + base + 30.0
+
+    def test_the_golden_with_chunks_is_todays(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch, {"sensor_stop": "chunks"})
+        add_mcu_endstops(rig, monkeypatch)
+        rig.clear()
+        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.reactor.run_callbacks()
+        rig.swap.finish(rig.new, 12.0)  # type: ignore[arg-type]
+        digest = hashlib.sha256(repr(rig.events).encode()).hexdigest()
+        assert (len(rig.events), digest) == VIVID_ATTACHED_GOLDEN
+        assert job(rig).sensor_stops == {name: "chunks: sensor_stop is chunks"
+                                         for name in IN_THE_MCU}
+
+    def test_the_golden_in_the_mcu(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        add_mcu_endstops(rig, monkeypatch)
+        rig.clear()
+        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.reactor.run_callbacks()
+        rig.swap.finish(rig.new, 12.0)  # type: ignore[arg-type]
+        digest = hashlib.sha256(repr(rig.events).encode()).hexdigest()
+        assert (len(rig.events), digest) == VIVID_MCU_GOLDEN
+        assert job(rig).result == "ok"
+
+
+# The whole attached ViViD swap with every sensor leg stopped in the MCU, as recorded from
+# the module when the stop in the MCU was added: its 108 events by the SHA-256 of their repr
+VIVID_MCU_GOLDEN = (108, "dc71e6d3db70789697b91f7d7bf487e877aff49d58f36cf1e213ff7a5893dd24")
+
+
+class TestVividTimeBudgetInTheMcu:
+    def test_each_leg_that_stops_in_the_mcu_is_one_armed_move(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        add_mcu_endstops(rig, monkeypatch)
+        # The cam in one 800 mm move
+        selector = chunk_seconds(800.0, 150.0, 150.0)
+        # The load switch's clear in one move; the virtual hub's clear left to the host
+        pull_back = (chunk_seconds(450.0, 120.0, 50.0)
+                     + chunks_seconds(400.0, 120.0, 50.0, 75.0)
+                     + chunks_seconds(65.0, 50.0, 400.0, 65.0))
+        # The load switch in one move, the hub one move_dis a move, the head's sensor in one
+        # move for each of the two legs
+        feed = (chunk_seconds(625.0, 120.0, 50.0)
+                + chunks_seconds(75.0 * 21, 50.0, 400.0, 75.0)
+                + chunk_seconds(380.0, 120.0, 50.0)
+                + chunk_seconds(270.0, 50.0, 400.0))
+        # A repeat after a pick waits for the planned end of the move it repeats: the
+        # longest is the load switch's 625 mm at 120 mm/s, 50 mm/s^2
+        guard = 20 * chunk_seconds(625.0, 120.0, 50.0)
+        assert rig.swap._vivid_time_budget(rig.unit) == pytest.approx(
+            selector + pull_back + feed + guard)
+
+    def test_a_lane_whose_cam_cannot_stop_in_the_mcu_keeps_the_chunks(
+            self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        add_mcu_endstops(rig, monkeypatch)
+        before = rig.swap._vivid_time_budget(rig.unit)
+        rig.new.endstops["selector"]["endstop"] = None
+        after = rig.swap._vivid_time_budget(rig.unit)
+        assert after - before == pytest.approx(chunks_seconds(800.0, 150.0, 150.0, 5.0)
+                                               - chunk_seconds(800.0, 150.0, 150.0))
+
+
+def docked_in_the_mcu(monkeypatch: Any, values: Any = None,
+                      trailing_at: float = 360.0) -> VividRig:
+    """
+    A docked ViViD rig on a ramming toolhead with AFC's MCU endstops, released, another
+    head picked at the first pause. The buffer's trailing switch closes once lane1's tip is
+    back at `trailing_at` (372 after the tip form).
+
+    :param monkeypatch: pytest's monkeypatch
+    :param values: `[AFC_parked_swap]` options
+    :param trailing_at: tip position of the trailing switch
+    :return VividRig: the rig, its job not yet run, records cleared
+    """
+    rig = docked_vivid(monkeypatch, values, ramming=True)
+    add_mcu_endstops(rig, monkeypatch)
+    monkeypatch.setattr(rig.old, "get_trailing", lambda: rig.old.tip <= trailing_at)
+    rig.endstops["buffer_trailing"].read = lambda: rig.old.tip <= trailing_at
+    rig.swap.release(rig.new)  # type: ignore[arg-type]
+    rig.clear()
+    pick_another_head(rig, 1)
+    return rig
+
+
+BUFFER_LOG = ("info", "Parked swap: retracting the buffer of extruder3 on the docked head to "
+                      "its trailing switch, up to 30mm")
+
+
+class TestDockedBufferInTheMcu:
+    def test_the_drive_alone_stops_on_the_trailing_switch(self, monkeypatch: Any) -> None:
+        rig = docked_in_the_mcu(monkeypatch)
+        rig.reactor.run_callbacks()
+        assert job(rig).phase == "ready", rig.logger.messages
+        # One move as long as the three short ones AFC may make, then tool_stn_unload
+        assert rig.moves(rig.unit.drive)[:13] == VIVID_TIP_MOVES + [-30.0, -60.0]
+        assert endstop_events(rig)[:2] == [
+            ("endstop.home_start", "buffer_trailing", 16.45, 1.5e-05, 4, 0.0002, True),
+            ("endstop.home_wait", "buffer_trailing", 17.175)]
+        assert rig.logger.messages[:2] == [
+            BUFFER_LOG,
+            ("debug", "Parked swap: lane1 buffer stopped in the MCU 12.00mm after its start, "
+                      "0.00mm past the trip")]
+        assert job(rig).sensor_stops["lane1 buffer"] == "mcu"
+        assert rig.old.tip == pytest.approx(-65.0)
+
+    def test_a_buffer_that_does_not_come_back_within_that_length(self, monkeypatch: Any) -> None:
+        rig = docked_in_the_mcu(monkeypatch, trailing_at=0.0)
+        rig.reactor.run_callbacks()
+        assert job(rig).phase == "failed"
+        assert job(rig).error == (
+            "Buffer did not become compressed after 2 short moves on the docked head.\n"
+            "Setting and increasing 'tool_max_unload_attempts' in AFC.cfg may improve unloading "
+            "reliability")
+        assert rig.moves(rig.unit.drive) == VIVID_TIP_MOVES + [-30.0]
+        assert rig.old.tip == pytest.approx(342.0)
+
+    def test_a_buffer_already_back_is_not_moved(self, monkeypatch: Any) -> None:
+        rig = docked_in_the_mcu(monkeypatch, trailing_at=400.0)
+        rig.reactor.run_callbacks()
+        assert job(rig).phase == "ready", rig.logger.messages
+        assert rig.moves(rig.unit.drive)[:12] == VIVID_TIP_MOVES + [-60.0]
+        assert BUFFER_LOG not in rig.logger.messages
+        assert "lane1 buffer" not in job(rig).sensor_stops
+
+    def test_an_endstop_that_cannot_be_armed_leaves_it_to_the_short_moves(
+            self, monkeypatch: Any) -> None:
+        rig = docked_in_the_mcu(monkeypatch)
+        rig.endstops["buffer_trailing"].start_raises = RuntimeError("no trsync")
+        rig.reactor.run_callbacks()
+        assert job(rig).phase == "ready", rig.logger.messages
+        assert rig.moves(rig.unit.drive)[:14] == VIVID_TIP_MOVES + [-10.0, -10.0, -60.0]
+        assert job(rig).sensor_stops["lane1 buffer"] == (
+            "chunks: two MCUs, the sensor could not be armed: no trsync")
+        assert rig.logger.messages[:4] == [
+            BUFFER_LOG,
+            ("info", "Parked swap: the stop in the MCU of lane1 buffer ended with an error, the "
+                     "rest of it runs in chunks: the sensor could not be armed: no trsync"),
+            ("info", "Parked swap: retracting the buffer of extruder3 on the docked head, try "
+                     "1"),
+            ("info", "Parked swap: retracting the buffer of extruder3 on the docked head, try "
+                     "2")]
+
+    def test_a_timeout_after_part_of_it_counts_the_short_moves_made(
+            self, monkeypatch: Any) -> None:
+        rig = docked_in_the_mcu(monkeypatch, trailing_at=355.0)
+        # The MCU sees its switch 10 mm in, the host only 7 mm later
+        rig.endstops["buffer_trailing"].read = lambda: rig.old.tip <= 362.0
+        rig.endstops["buffer_trailing"].wait_raises = RuntimeError(
+            "Communication timeout during homing")
+        rig.reactor.run_callbacks()
+        # The 10 mm made in the MCU count as the first of the three short moves AFC may make
+        assert job(rig).phase == "ready", rig.logger.messages
+        assert rig.moves(rig.unit.drive)[:14] == VIVID_TIP_MOVES + [-30.0, -10.0, -60.0]
+        assert rig.logger.messages[1:3] == [
+            ("info", "Parked swap: the stop in the MCU of lane1 buffer ended with an error, the "
+                     "rest of it runs in chunks: Communication timeout during homing"),
+            ("info", "Parked swap: retracting the buffer of extruder3 on the docked head, try "
+                     "2")]
+        assert job(rig).sensor_stops["lane1 buffer"] == (
+            "chunks: two MCUs, Communication timeout during homing")
+
+    def test_a_stop_while_it_moves(self, monkeypatch: Any) -> None:
+        rig = docked_in_the_mcu(monkeypatch, trailing_at=0.0)
+        trailing = rig.endstops["buffer_trailing"]
+        other_head = rig.reactor.on_pause
+
+        def cancel() -> None:
+            if other_head is not None:
+                other_head()
+            if trailing.stepper is not None:
+                rig.swap.cmd_AFC_PARKED_SWAP_CANCEL(FakeGcmd())  # type: ignore[arg-type]
+
+        rig.reactor.on_pause = cancel
+        rig.reactor.run_callbacks()
+        assert job(rig).phase == "cancelled"
+        assert job(rig).error == "cancelled by AFC_PARKED_SWAP_CANCEL"
+
+    def test_sensor_stop_chunks_keeps_the_short_moves(self, monkeypatch: Any) -> None:
+        rig = docked_in_the_mcu(monkeypatch, {"sensor_stop": "chunks"})
+        rig.reactor.run_callbacks()
+        assert job(rig).phase == "ready", rig.logger.messages
+        assert rig.moves(rig.unit.drive)[:14] == VIVID_TIP_MOVES + [-10.0, -10.0, -60.0]
+        assert job(rig).sensor_stops["lane1 buffer"] == "chunks: sensor_stop is chunks"
+
+    def test_no_attempts_no_move(self, monkeypatch: Any) -> None:
+        rig = docked_in_the_mcu(monkeypatch, trailing_at=0.0)
+        rig.old.tool_max_unload_attempts = 0
+        rig.reactor.run_callbacks()
+        assert job(rig).phase == "ready", rig.logger.messages
+        assert rig.moves(rig.unit.drive)[:12] == VIVID_TIP_MOVES + [-60.0]
+        assert "lane1 buffer" not in job(rig).sensor_stops
+
+
+# Review findings 1, 2 and 6: AFC's own homing of the ViViD, the docked tip's wait, the hand-back
+
+class TestArmedOnlyWhilePrinting:
+    @pytest.mark.parametrize("state", ["paused", "standby"])
+    def test_outside_a_running_print_the_leg_runs_in_chunks(self, monkeypatch: Any,
+                                                            state: str) -> None:
+        rig = armed(monkeypatch)
+        rig.print_stats.state = state
+        assert hub_leg(rig) == (75.0, "")
+        assert endstop_events(rig) == []
+        assert job(rig).sensor_stops == {
+            "lane2 hub": f"chunks: the printer is {state}, not printing, so AFC may home the "
+                         "unit itself"}
+        assert job(rig).extra_time == pytest.approx(chunks_seconds(75.0 * 21, 50.0, 400.0,
+                                                                   75.0))
+
+    def test_a_pause_ends_the_armed_move_and_the_rest_runs_in_chunks(
+            self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.new.tip = -100.0
+        pauses: List[int] = []
+
+        def pause_the_print() -> None:
+            pauses.append(1)
+            if len(pauses) == 6:
+                rig.print_stats.state = "paused"
+                rig.printer.send_event("pause_resume:pause")
+
+        rig.reactor.on_pause = pause_the_print
+        moved, reason = hub_leg(rig)
+        assert reason == ""
+        assert rig.swap.mover.pauses == 1
+        # Ended at the poll at 10.6, 13 mm into the 75 mm move, then chunks of 75 mm
+        assert endstop_events(rig) == [
+            ("endstop.home_start", "lane2_load", 10.3, 1.5e-05, 4, 0.0002, True),
+            ("endstop.home_wait", "lane2_load", 10.6)]
+        assert [move[1] for move in rig.lib.appended] == [75.0, 75.0, 75.0]
+        assert moved == pytest.approx(163.0)
+        assert job(rig).sensor_stops == {"lane2 hub": "chunks: the print was paused"}
+        assert job(rig).extra_time == pytest.approx(chunks_seconds(75.0 * 21 - 13.0, 50.0,
+                                                                   400.0, 75.0))
+        assert rig.vhub.state is True
+
+
+class TestVividFeedingTwoHeads:
+    def test_a_vivid_whose_lanes_feed_two_heads_is_refused(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        rig.old.extruder_obj = FakeExtruder(rig.events, "extruder1")
+        assert rig.swap._vivid_refusal(rig.unit, rig.new, rig.extruder) == (
+            "Vivid_1 feeds more than one head (extruder1, extruder3), and AFC's pick of one of "
+            "them selects and homes it for that head's lane")
+
+    def test_the_start_up_check_warns(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        rig.old.extruder_obj = FakeExtruder(rig.events, "extruder1")
+        rig.swap._handle_ready()
+        assert ("warning", "AFC_parked_swap: Vivid_1 feeds more than one head (extruder1, "
+                           "extruder3), and AFC's pick of one of them selects and homes it for "
+                           "that head's lane. No parked swap runs on its lanes.") \
+            in rig.logger.messages
+
+    def test_a_vivid_feeding_one_head_is_not_warned_about(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        rig.swap._handle_ready()
+        assert [message for message in rig.logger.messages if "Vivid_1" in message[1]] == []
+        assert rig.swap._vivid_heads_refusal(rig.unit) == ""
+
+
+class TestDockedTipStopsWaitingForAnotherPick:
+    @pytest.mark.parametrize("flag", ["own_head_picked", "awaited"])
+    def test_its_own_heads_pick_or_a_wait_for_the_job_ends_the_wait(
+            self, monkeypatch: Any, flag: str) -> None:
+        rig = docked_vivid(monkeypatch)
+        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.clear()
+        pauses: List[int] = []
+
+        def note() -> None:
+            pauses.append(1)
+            if len(pauses) == 2:
+                setattr(job(rig), flag, True)
+
+        rig.reactor.on_pause = note
+        rig.reactor.run_callbacks()
+        assert job(rig).phase == "ready", rig.logger.messages
+        assert job(rig).other_head_picked is False
+        # Two polls of the wait, then the tip
+        assert rig.reactor.pauses[:2] == [0.25, 0.25]
+        assert rig.moves(rig.extruder.toolhead_extruder.stepper) == VIVID_TIP_MOVES + [-60.0]
+
+
+class TestDockedBufferHandedBackOnAnError:
+    def test_an_error_after_the_armed_move_waits_for_its_planned_end(
+            self, monkeypatch: Any) -> None:
+        rig = docked_in_the_mcu(monkeypatch)
+        trailing = rig.old.get_trailing
+        reads: List[int] = []
+
+        def read() -> bool:
+            reads.append(1)
+            if len(reads) == 3:
+                raise RuntimeError("sensor gone")
+            return trailing()
+
+        monkeypatch.setattr(rig.old, "get_trailing", read)
+        rig.reactor.run_callbacks()
+        assert job(rig).phase == "failed"
+        assert job(rig).error == "unexpected error: sensor gone"
+        mover = rig.swap.mover
+        est = rig.afc.toolhead.mcu.estimated_print_time(rig.reactor.now)
+        assert est >= mover.last_end[DRIVE] + MOVE_SETTLE

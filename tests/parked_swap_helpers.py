@@ -15,6 +15,8 @@ the finish waits.
 from __future__ import annotations
 
 import contextlib
+import sys
+import types
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from extras.AFC_lane import AFCLaneState
@@ -504,6 +506,31 @@ class AbleUnit(TwoMethodUnit):
             raise self.abort_raises
 
 
+class HoldingUnit(AbleUnit):
+    """
+    An able unit that says whether it still holds the record of a lane a parked swap fed to
+    the head (`parked_swap_holds`), as the BMCU's prestage and grip record, which
+    AFC_BMCU_STOP and a restart forget.
+    """
+
+    def __init__(self, events: List[Event]) -> None:
+        """
+        :param events: the rig's event list
+        """
+        super().__init__(events)
+        self.holds_record = True
+        # Every lane it was asked about
+        self.asked: List[str] = []
+
+    def parked_swap_holds(self, cur_lane: Any) -> bool:
+        """
+        :param cur_lane: the lane fed to the head
+        :return bool: True while the unit holds the record of that feed
+        """
+        self.asked.append(cur_lane.name)
+        return self.holds_record
+
+
 class FakeEspooler:
     """Lane espooler stand-in."""
 
@@ -553,6 +580,7 @@ class FakeLane:
         self.load_state = True
         self.direct = False
         self.short_move_dis = 10.0
+        self.short_moves: Tuple[float, float] = (25.0, 400.0)
         self.tool_max_unload_attempts: Optional[int] = 2
         self.assisted_unload = True
         self.spool_id = 7
@@ -630,6 +658,13 @@ class FakeLane:
             self.events.append(("lane.sync_to_extruder", self.name))
         else:
             self.events.append(("lane.sync_to_extruder", self.name, False))
+
+    def get_speed_accel(self, mode: Any) -> Tuple[float, float]:
+        """
+        :param mode: AFC speed mode
+        :return tuple: the lane's short move speed and acceleration
+        """
+        return self.short_moves
 
     def get_trailing(self) -> bool:
         """
@@ -1467,7 +1502,8 @@ class FakeFfiLib:
                               if move[1] > print_time]
         self.events.append(("trapq_finalize_moves", trapq))
 
-    def generate(self, trapq: Any, kinematics: Any, flush_time: float) -> List[float]:
+    def generate(self, trapq: Any, kinematics: Any,
+                 flush_time: float) -> List[Tuple[float, float, float]]:
         """
         itersolve_generate_steps: the kinematics object's last flush time moves to
         `flush_time`, and every move on the queue that ended by the previous flush time
@@ -1476,11 +1512,11 @@ class FakeFfiLib:
         :param trapq: the queue the stepper is on
         :param kinematics: the stepper kinematics the stepper is on
         :param flush_time: print time up to which steps are generated
-        :return list: the signed distance of every move steps were generated for
+        :return list: start, end and signed distance of every move steps were generated for
         """
         last = self.flushed.get(kinematics, 0.0)
         self.flushed[kinematics] = flush_time
-        return [move[2] for move in self.queued.get(trapq, [])
+        return [move for move in self.queued.get(trapq, [])
                 if move[1] > last]
 
 
@@ -1522,6 +1558,8 @@ class FakeEnable:
         self.callbacks: List[Callable[[float, bool], None]] = []
         # Print time of the last change on the pin
         self.line: Optional[float] = None
+        # Every change on the pin, as (print time, on)
+        self.history: List[Tuple[float, bool]] = []
 
     def register_state_callback(self, callback: Callable[[float, bool], None]) -> None:
         """
@@ -1540,10 +1578,22 @@ class FakeEnable:
         :param print_time: when to switch on
         """
         self._change(print_time)
+        self.history.append((print_time, True))
         self.events.append(("motor_enable", self.name, round(print_time, 6)))
         for callback in self.callbacks:
             callback(print_time, True)
         self.enabled = True
+
+    def on_at(self, print_time: float) -> bool:
+        """
+        :param print_time: a print time
+        :return bool: whether the pin had the motor on then, on before any change
+        """
+        state = True
+        for when, on in self.history:
+            if when <= print_time:
+                state = on
+        return state
 
     def _change(self, print_time: float) -> None:
         """
@@ -1570,6 +1620,7 @@ class FakeEnable:
         if not self.enabled:
             return
         self._change(print_time)
+        self.history.append((print_time, False))
         self.events.append(("motor_disable", self.name, round(print_time, 6)))
         for callback in self.callbacks:
             callback(print_time, False)
@@ -1624,6 +1675,14 @@ class FakeMcuStepper:
         self.positions: List[Any] = []
         # The signed distance of every move steps were really generated for
         self.stepped: List[float] = []
+        # The MCU it is on, its step length and its position in steps as the host knows it
+        self.mcu = FakeChip("Vivid_1")
+        self.step_dist = 0.01
+        self.mcu_pos = 0
+        # The endstop a move of this stepper is armed on, which then makes the move
+        self.armed_by: Optional[FakeMcuEndstop] = None
+        # The last armed move as (start, end, start position, signed distance)
+        self.armed_move: Optional[Tuple[float, float, int, float]] = None
         # Called with the signed distance of every move the motor really makes
         self.on_move: Optional[Callable[[float], None]] = None
         # Called after the steps of every move were generated, moved or not
@@ -1668,7 +1727,9 @@ class FakeMcuStepper:
     def generate_steps(self, flush_time: float) -> None:
         """
         Steps are generated for the moves on the queue the stepper is on, as itersolve
-        would for the kinematics it is on; the motor makes a move when it is enabled.
+        would for the kinematics it is on; the motor makes a move when it is enabled. A
+        move armed on an endstop is made by the endstop over time instead, as the MCU
+        steps it and stops it on the trip.
 
         :param flush_time: print time up to which steps are generated
         """
@@ -1676,13 +1737,241 @@ class FakeMcuStepper:
                             self.trapq, self.kinematics))
         if self.generate_raises is not None:
             raise self.generate_raises
-        for distance in self.lib.generate(self.trapq, self.kinematics, flush_time):
+        for start, end, distance in self.lib.generate(self.trapq, self.kinematics, flush_time):
             self.stepped.append(distance)
-            if (self.enable.enabled
-                and self.on_move is not None):
+            if self.armed_by is not None:
+                self.armed_move = (start, end, self.mcu_pos, distance)
+                self.armed_by.take_move(self)
+            elif (self.enable.enabled
+                  and self.on_move is not None):
                 self.on_move(distance)
+            self.mcu_pos += round(distance / self.step_dist)
         if self.after_move is not None:
             self.after_move()
+
+    def get_mcu(self) -> FakeChip:
+        """
+        :return FakeChip: the MCU the stepper is on
+        """
+        return self.mcu
+
+    def get_step_dist(self) -> float:
+        """
+        :return float: mm per step
+        """
+        return self.step_dist
+
+    def get_mcu_position(self) -> int:
+        """
+        :return int: the position in steps as the host knows it
+        """
+        return self.mcu_pos
+
+    def get_past_mcu_position(self, print_time: float) -> int:
+        """
+        The position the steps generated for the last armed move put the stepper at, at a
+        print time (stepcompress_find_past_position).
+
+        :param print_time: a print time
+        :return int: the position in steps
+        """
+        assert self.armed_move is not None
+        start, end, start_pos, distance = self.armed_move
+        share = min(max((print_time - start) / (end - start), 0.0), 1.0)
+        return start_pos + round(distance * share / self.step_dist)
+
+
+class FakeChip:
+    """An MCU by name, as a stepper and an endstop name the one they are on."""
+
+    def __init__(self, name: str) -> None:
+        """
+        :param name: the MCU's name
+        """
+        self.name = name
+
+
+class FakeCompletion:
+    """The reactor completion of an armed endstop: done once the fake MCU has tripped."""
+
+    def __init__(self, endstop: FakeMcuEndstop) -> None:
+        """
+        :param endstop: the armed endstop
+        """
+        self.endstop = endstop
+
+    def test(self) -> bool:
+        """
+        :return bool: whether the switch has tripped by the MCU's time now
+        """
+        endstop = self.endstop
+        endstop.advance(endstop.now())
+        return endstop.trip_time is not None
+
+    def wait(self, waketime: float) -> bool:
+        """
+        :param waketime: when to wake at the latest
+        :return bool: whether it has tripped by then
+        """
+        self.endstop.rig.reactor.pause(waketime)
+        return self.test()
+
+
+class FakeMcuEndstop:
+    """
+    One of AFC's MCU endstops (mcu.py:288-349) on a switch the rig reads. Armed, it makes
+    its stepper's move over print time in 1 mm steps, the motor's enable line read at
+    each, and stops it where the switch reaches the armed state, as the MCU does.
+    """
+
+    STEP = 1.0
+
+    def __init__(self, rig: Any, name: str, read: Callable[[], bool],
+                 mcu: str = "Vivid_1") -> None:
+        """
+        :param rig: the rig
+        :param name: the endstop's name
+        :param read: the switch
+        :param mcu: the name of the MCU it is on
+        """
+        self.rig = rig
+        self.name = name
+        self.read = read
+        self.mcu = FakeChip(mcu)
+        self.steppers: List[FakeMcuStepper] = []
+        self.triggered = True
+        self.stepper: Optional[FakeMcuStepper] = None
+        # mm made of the armed move so far, and when the switch tripped
+        self.made = 0.0
+        self.trip_time: Optional[float] = None
+        # mm the stepper runs on past the trip before it stops
+        self.overshoot = 0.0
+        # Raised by home_start or home_wait, for an error of the MCU side
+        self.start_raises: Optional[BaseException] = None
+        self.wait_raises: Optional[BaseException] = None
+
+    def get_mcu(self) -> FakeChip:
+        """
+        :return FakeChip: the MCU it is on
+        """
+        return self.mcu
+
+    def add_stepper(self, stepper: FakeMcuStepper) -> None:
+        """
+        :param stepper: a stepper it stops
+        """
+        self.steppers.append(stepper)
+
+    def get_steppers(self) -> List[FakeMcuStepper]:
+        """
+        :return list: the steppers it stops
+        """
+        return list(self.steppers)
+
+    def now(self) -> float:
+        """
+        :return float: the MCU's print time now
+        """
+        return float(self.rig.afc.toolhead.mcu.estimated_print_time(self.rig.reactor.monotonic()))
+
+    def home_start(self, print_time: float, sample_time: float, sample_count: int,
+                   rest_time: float, triggered: bool = True) -> FakeCompletion:
+        """
+        Arm: the next move of each of its steppers is made by this endstop.
+
+        :param print_time: when sampling starts
+        :param sample_time: seconds between the samples of a trip
+        :param sample_count: samples of a trip
+        :param rest_time: seconds between two looks at the switch
+        :param triggered: True to stop on the trip, False on the clear
+        :return FakeCompletion: done on the trip
+        """
+        self.rig.events.append(("endstop.home_start", self.name, round(print_time, 6),
+                                sample_time, sample_count, round(rest_time, 9), triggered))
+        if self.start_raises is not None:
+            raise self.start_raises
+        self.triggered = triggered
+        self.made = 0.0
+        self.trip_time = None
+        for stepper in self.steppers:
+            stepper.armed_by = self
+        return FakeCompletion(self)
+
+    def take_move(self, stepper: FakeMcuStepper) -> None:
+        """
+        :param stepper: the stepper whose armed move was just generated
+        """
+        self.stepper = stepper
+
+    def advance(self, until: float) -> None:
+        """
+        Make the armed move up to a print time, stopping on the trip.
+
+        :param until: print time
+        """
+        stepper = self.stepper
+        if (stepper is None
+            or stepper.armed_move is None
+            or self.trip_time is not None):
+            return
+        start, end, _, distance = stepper.armed_move
+        total = abs(distance)
+        sign = 1.0
+        if distance < 0:
+            sign = -1.0
+        while self.made < total:
+            step = min(self.STEP, total - self.made)
+            when = start + (end - start) * (self.made + step) / total
+            if when > until:
+                return
+            self.made += step
+            if (stepper.enable.on_at(when)
+                and stepper.on_move is not None):
+                stepper.on_move(sign * step)
+            if self.read() == self.triggered:
+                self.trip_time = when
+                self.made = min(self.made + self.overshoot, total)
+                if stepper.on_move is not None:
+                    stepper.on_move(sign * self.overshoot)
+                return
+
+    def home_wait(self, home_end_time: float) -> float:
+        """
+        Disarm: the move ends at `home_end_time` unless it tripped, and the stepper's
+        position is the one the MCU reached (note_homing_end).
+
+        :param home_end_time: print time the move ends at
+        :return float: print time of the trip, 0 when it did not trip
+        """
+        self.rig.events.append(("endstop.home_wait", self.name, round(home_end_time, 6)))
+        stepper = self.stepper
+        if stepper is not None:
+            assert stepper.armed_move is not None
+            self.advance(home_end_time)
+            _, _, start_pos, distance = stepper.armed_move
+            sign = 1.0
+            if distance < 0:
+                sign = -1.0
+            stepper.mcu_pos = start_pos + round(sign * self.made / stepper.step_dist)
+        for each in self.steppers:
+            each.armed_by = None
+        self.stepper = None
+        if self.wait_raises is not None:
+            raise self.wait_raises
+        if self.trip_time is None:
+            return 0.0
+        return self.trip_time
+
+
+def install_mcu_module(monkeypatch: Any) -> None:
+    """
+    Put klippy's `mcu` module in place with FakeMcuEndstop as its MCU_endstop class.
+
+    :param monkeypatch: pytest's monkeypatch
+    """
+    module = types.ModuleType("mcu")
+    setattr(module, "MCU_endstop", FakeMcuEndstop)
+    monkeypatch.setitem(sys.modules, "mcu", module)
 
 
 class FakeMcu:
@@ -1783,6 +2072,9 @@ class FakeAfcStepper:
         self.extruder_stepper = self
         self.stepper = stepper
         self.rev_long_moves_speed_factor = 1.0
+        # AFC's endstops of the stepper by name (AFC_stepper.py:709) and its sync state
+        self._endstops: Dict[str, Tuple[Any, str]] = {}
+        self._synced_to_extruder = False
         self.xy_park_position: Optional[List[float]] = [200.0, 300.0]
         self.y_idle_position = 260.0
         self.grab_dir = True
@@ -1810,6 +2102,13 @@ class VividHub:
         self.hub_clear_move_dis = 65.0
         self.cut = False
         self.forced_state: Optional[bool] = None
+        self.switch_pin = "virtual"
+
+    def is_virtual_pin(self) -> bool:
+        """
+        :return bool: whether the hub is its lanes' load switches (AFC_hub.py:100-108)
+        """
+        return self.switch_pin == "virtual"
 
     @property
     def state(self) -> bool:
@@ -1852,6 +2151,8 @@ class VividLane(FakeLane):
         self.speeds: Dict[Any, Tuple[float, float]] = {}
         self.move_to_results: List[Tuple[bool, float, Any]] = []
         self.move_to_calls: List[Tuple[Any, ...]] = []
+        # AFC's own endstops of the lane's switches (AFC_lane.py:585), none until given
+        self.endstops: Dict[str, Dict[str, Any]] = {}
         hub.lanes.append(self)
 
     @property
@@ -2120,6 +2421,8 @@ class VividRig(SwapRig):
         self.old.status = AFCLaneState.TOOLED
         self.old.tip = 395.0
         self.extruder.lane_loaded = "lane1"
+        # The MCU endstops `add_mcu_endstops` gives the rig, by name
+        self.endstops: Dict[str, FakeMcuEndstop] = {}
 
     def add_vivid_lane(self, name: str, tool: str, cam_at: float) -> VividLane:
         """
@@ -2149,6 +2452,46 @@ class VividRig(SwapRig):
         :return list: the signed distance of every move queued for it, in order
         """
         return stepper_moves(self, stepper)
+
+
+def add_mcu_endstops(rig: VividRig, monkeypatch: Any) -> None:
+    """
+    Give a ViViD rig AFC's MCU endstops as the owner's ViViD has them (sensor-stop findings
+    4.3): each lane's load switch on Vivid_1_buffer and its selector switch on Vivid_1, the
+    head's sensor (the buffer's advance switch, tool_start: buffer) and the buffer's
+    trailing switch on Vivid_1_buffer; the drive on Vivid_1 stopped by all but the
+    selector switches, which stop the selector (AFC_lane.py:842-864, AFC_stepper.py:701-709).
+
+    :param rig: the rig
+    :param monkeypatch: pytest's monkeypatch, for klippy's `mcu` module
+    """
+    install_mcu_module(monkeypatch)
+    drive = rig.unit.drive
+    selector = rig.unit.selector
+    lanes = list(rig.unit.lanes.values())
+    for lane in lanes:
+        load = FakeMcuEndstop(rig, f"{lane.name}_load",
+                              lambda lane=lane: bool(lane.raw_load_state), "Vivid_1_buffer")
+        load.add_stepper(drive)
+        cam = FakeMcuEndstop(rig, f"{lane.name}_selector",
+                             lambda lane=lane: rig.unit._get_lane_selector_state(lane))
+        cam.add_stepper(selector)
+        lane.endstops = {"load": {"endstop": load, "endstop_name": f"{lane.name}_load"},
+                         "selector": {"endstop": cam, "endstop_name": f"{lane.name}_selector"}}
+        rig.endstops[f"{lane.name}_load"] = load
+        rig.endstops[f"{lane.name}_selector"] = cam
+    advance = FakeMcuEndstop(rig, "buffer_advance",
+                             lambda: any(lane.get_toolhead_pre_sensor_state() for lane in lanes),
+                             "Vivid_1_buffer")
+    advance.add_stepper(drive)
+    trailing = FakeMcuEndstop(rig, "buffer_trailing", lambda: rig.old.trailing,
+                              "Vivid_1_buffer")
+    trailing.add_stepper(drive)
+    rig.unit.drive_stepper_obj._endstops = {
+        "buffer_advance": (advance, "buffer_advance"),
+        "buffer_trailing": (trailing, "buffer_trailing")}
+    rig.endstops["buffer_advance"] = advance
+    rig.endstops["buffer_trailing"] = trailing
 
 
 def make_vivid(monkeypatch: Any, values: Optional[Dict[str, Any]] = None,

@@ -2806,11 +2806,11 @@ class afcBMCU(afcUnit):
             message = (f"Toolhead sensor detects filament before the BMCU feed for "
                        f"{cur_lane.name}.\nFilament may be stuck from a previous load, clear "
                        "the toolhead before loading.\nTo resolve, manually retract filament "
-                       f"from the toolhead or run AFC_RESET for {cur_lane.name}.\nA parked "
-                       "lane swap that fed a lane to this toolhead before a restart also "
-                       "leaves this: pull that lane back by hand or with LANE_MOVE "
-                       "LANE=<lane> DISTANCE=-<mm>, after retracting the extruder if the swap "
-                       "had drawn the lane into its gears.")
+                       f"from the toolhead or, if it is {cur_lane.name}'s, eject it with "
+                       f"LANE_UNLOAD LANE={cur_lane.name}.\nA parked lane swap that fed a lane "
+                       "to this toolhead before a restart also leaves this: pull that lane back "
+                       "by hand or with LANE_MOVE LANE=<lane> DISTANCE=-<mm>, after retracting "
+                       "the extruder if the swap had drawn the lane into its gears.")
             if afc.function.in_print():
                 message += "\nOnce cleared, click resume to continue printing"
             afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print())
@@ -3849,19 +3849,61 @@ class afcBMCU(afcUnit):
                     f"{result['measured_mm']:.0f}mm more without reaching the toolhead sensor")
         return ""
 
+    def parked_swap_holds(self, cur_lane: AFCLane) -> bool:
+        """
+        Whether this unit still holds a parked swap record for the lane (its prestage, and
+        its grip if any), so that a stock load of the lane would continue from it. Read
+        only: nothing is sent and nothing changes.
+
+        The record is written at the end of a good parked_swap_feed and is gone, so this
+        reads False, after:
+
+        - AFC_BMCU_STOP, which forgets every record (cmd_AFC_BMCU_STOP), unless the link was
+          down and the command did nothing;
+        - a Klipper restart: the records are not saved;
+        - a stock load of the lane (_load_inner takes the record);
+        - a stock unload of the lane (_unload_inner) or a new parked swap release of it
+          (_parked_swap_pre_tip_steps);
+        - the lane's filament removed, its eject, or no filament in its channel at PREP
+          (_set_not_ready);
+        - a stock load of another lane of that head that pulled it back
+          (_parked_swap_clear_prestage).
+
+        parked_swap_abort and a failed parked_swap_engage keep the record: the filament may
+        still be at the head.
+
+        :param cur_lane: the lane
+        :return bool: True while the record stands
+        """
+        channel = self._slot_map.get(cur_lane.name)
+        if channel is None:
+            return False
+        record = self._parked_swap_prestaged.get(channel)
+        return (record is not None
+                and record["lane"] == cur_lane.name)
+
     def parked_swap_clear_advice(self, cur_lane: AFCLane) -> str:
         """
         How to clear a lane a parked swap left part way, for the module's failure text
-        ("To clear it, <advice>."). On a BMCU the eject marks the channel empty and its own
-        tool change feeds it from where it is; AFC_RESET refuses a lane whose virtual hub
-        reads clear, and LANE_MOVE leaves the route LOADED. The same two ways as the
-        refusal of _require_exclusive_route.
+        ("To clear it, <advice>."). On a BMCU the eject marks the channel empty; AFC_RESET
+        is not offered for a lane whose virtual hub reads clear and refuses it
+        (AFC_functions.py:2496, 2567-2570), and LANE_MOVE leaves the route LOADED. The
+        lane's own tool change is offered too only when _load_inner would not stop at its
+        toolhead sensor test: when this unit still holds the lane's prestage (it continues
+        from it), or when the head's sensor does not see filament.
 
         :param cur_lane: the lane left part way
         :return str: the advice, starting in lower case and without a final period
         """
-        return (f"eject it with LANE_UNLOAD LANE={cur_lane.name}, or load it again with its "
-                "own tool change, which feeds it from where it is")
+        eject = f"eject it with LANE_UNLOAD LANE={cur_lane.name}"
+        if (not self.parked_swap_holds(cur_lane)
+            and cur_lane.extruder_obj.has_toolhead_sensor
+            and cur_lane.get_toolhead_pre_sensor_state()):
+            # The eject pulls the filament out of the channel's switch (eject_lane), so the
+            # lane is ready again only once its spool is loaded again.
+            return f"{eject} and load its spool again"
+        return (f"{eject}, or load it again with its own tool change, which feeds it from where "
+                "it is")
 
     def parked_swap_time_budget(self) -> float:
         """

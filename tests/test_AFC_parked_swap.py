@@ -34,7 +34,7 @@ from tests.conftest import MockConfig, MockLogger, MockPrinter
 from tests.parked_swap_helpers import (
     AbleUnit, DockedTipUnit, FakeDeltaTime, FakeEntangleDetect, FakeExtruder, FakeGcmd,
     FakeHeater, FakeHub, FakeMcuStepper, FakeTip, FakeUnit, FollowerUnit, FollowingUnit,
-    SwapConfig, SwapRig, TwoMethodUnit, add_mover, docked_rig, forbidden_events,
+    HoldingUnit, SwapConfig, SwapRig, TwoMethodUnit, add_mover, docked_rig, forbidden_events,
     klipper_calc_move_time, make_swap, ready, released, stepper_moves, switch_off_in_move,
 )
 
@@ -514,7 +514,8 @@ class TestAFCParkedSwapInit:
                                               "gear_feed_distance": 0.0,
                                               "far_chunk": 0.0,
                                               "tip_form": "attached",
-                                              "purge_cmd": ""}}
+                                              "purge_cmd": "",
+                                              "sensor_stop": "mcu"}}
         assert swap.tip_form_status == {"extruder2": "attached"}
         assert swap.purge_cmd_effective == {"extruder2": ""}
         assert swap.jobs == {}
@@ -545,7 +546,7 @@ class TestAFCParkedSwapInit:
         expected = {"feed_position": "forward", "forward_distance": 120.0,
                     "forward_speed": 250.0, "forward_accel": 9000.0,
                     "gear_feed_distance": 0.0, "far_chunk": 0.0, "tip_form": "attached",
-                    "purge_cmd": ""}
+                    "purge_cmd": "", "sensor_stop": "mcu"}
         assert swap.options == {"extruder2": expected, "extruder3": expected}
 
     def test_per_extruder_keys_override_the_section_for_that_extruder_only(self) -> None:
@@ -561,7 +562,8 @@ class TestAFCParkedSwapInit:
                                                  "gear_feed_distance": 0.0,
                                                  "far_chunk": 0.0,
                                                  "tip_form": "attached",
-                                                 "purge_cmd": ""}
+                                                 "purge_cmd": "",
+                                                 "sensor_stop": "mcu"}
         assert rig.swap.options["extruder3"] == {"feed_position": "forward",
                                                  "forward_distance": 80.0,
                                                  "forward_speed": 200.0,
@@ -569,7 +571,8 @@ class TestAFCParkedSwapInit:
                                                  "gear_feed_distance": 0.0,
                                                  "far_chunk": 0.0,
                                                  "tip_form": "attached",
-                                                 "purge_cmd": ""}
+                                                 "purge_cmd": "",
+                                                 "sensor_stop": "mcu"}
 
     def test_extruders_is_required(self) -> None:
         rig = SwapRig()
@@ -607,6 +610,7 @@ class TestAFCParkedSwapInit:
         assert handlers["klippy:ready"] == [swap._handle_ready]
         assert handlers["klippy:disconnect"] == [swap._handle_disconnect]
         assert handlers["extruder:activate_extruder"] == [swap._handle_activate_extruder]
+        assert handlers["pause_resume:pause"] == [swap._handle_print_pause]
 
 
 class TestReadOptions:
@@ -614,8 +618,22 @@ class TestReadOptions:
         rig = make_swap()
         defaults = {"feed_position": "forward", "forward_distance": 10.0, "forward_speed": 20.0,
                     "forward_accel": 30.0, "gear_feed_distance": 2.0, "far_chunk": 90.0,
-                    "tip_form": "docked", "purge_cmd": "AFC_PARKED_SWAP_PURGE"}
+                    "tip_form": "docked", "purge_cmd": "AFC_PARKED_SWAP_PURGE",
+                    "sensor_stop": "chunks"}
         assert rig.swap._read_options(rig.config, "extruder9", defaults) == defaults
+
+    def test_sensor_stop_for_the_section_and_for_one_extruder(self) -> None:
+        rig = make_swap({"extruders": "extruder2, extruder3", "sensor_stop": "chunks",
+                         "sensor_stop_extruder3": "mcu"})
+        assert rig.swap.options["extruder2"]["sensor_stop"] == "chunks"
+        assert rig.swap.options["extruder3"]["sensor_stop"] == "mcu"
+
+    def test_an_unknown_sensor_stop_is_a_config_error(self) -> None:
+        rig = SwapRig()
+        with pytest.raises(configparser.Error) as exc_info:
+            make_swap({"sensor_stop_extruder2": "host"}, rig)
+        assert str(exc_info.value) == ("[AFC_parked_swap] sensor_stop for extruder2 must be "
+                                       "mcu or chunks, not host")
 
     def test_an_unknown_feed_position_is_a_config_error(self) -> None:
         rig = SwapRig()
@@ -1703,6 +1721,7 @@ class TestGetStatus:
             "extruders": ["extruder2", "extruder3"],
             "tip_form": {"extruder2": "attached", "extruder3": "attached"},
             "purge_chute": {"extruder2": False, "extruder3": False},
+            "sensor_stops": {"extruder2": {}, "extruder3": {}},
             "jobs": {"extruder2": dict(idle, feed_position="docked"),
                      "extruder3": dict(idle, feed_position="forward")},
         }
@@ -1719,6 +1738,14 @@ class TestGetStatus:
         assert status["extruders"] is not rig.swap.extruders
         assert status["tip_form"] == {"extruder2": "attached"}
         assert status["tip_form"] is not rig.swap.tip_form_status
+        assert status["sensor_stops"] == {"extruder2": {}}
+
+    def test_the_sensor_stops_of_a_job_are_a_copy(self) -> None:
+        rig = ready()
+        rig.job().sensor_stops["lane5 hub"] = "mcu"
+        stops = rig.swap.get_status()["sensor_stops"]
+        assert stops == {"extruder2": {"lane5 hub": "mcu"}}
+        assert stops["extruder2"] is not rig.job().sensor_stops
 
 
 # The release
@@ -5169,8 +5196,11 @@ class PauseRecorder:
 
 
 class TestAttachedGolden:
-    def test_the_whole_attached_swap_is_what_it_was_before_stage_5(self) -> None:
-        rig = make_swap()
+    @pytest.mark.parametrize("sensor_stop", ["mcu", "chunks"])
+    def test_the_whole_attached_swap_is_what_it_was_before_stage_5(self,
+                                                                   sensor_stop: str) -> None:
+        # The BMCU moves no Klipper stepper: the stop in the MCU changes nothing for it
+        rig = make_swap({"sensor_stop": sensor_stop})
         rig.clear()
         rig.swap.release(rig.new)  # type: ignore[arg-type]
         rig.reactor.run_callbacks()
@@ -5271,8 +5301,8 @@ class TestStartupTipForm:
         assert rig.swap._startup_tip_form("extruder2") == "attached"
         assert rig.logger.messages == [
             ("warning", "AFC_parked_swap: tip_form docked for extruder2 falls back to "
-                        "attached, unit Plain_1 cannot follow the docked extruder: it has no "
-                        "parked_swap_pre_tip_docked")]
+                        "attached, unit Plain_1 cannot follow the docked extruder: it has "
+                        "neither parked_swap_pre_tip_docked nor parked_swap_gear_follower")]
 
     def test_a_lane_of_another_head_is_not(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = docked_rig(monkeypatch)
@@ -5389,12 +5419,10 @@ class TestDockedRefusal:
         assert self.refusal(rig) == ("tool_unload_speed of extruder2 is -1.0, the retracts out "
                                      "of the gears have no speed")
 
-    def test_a_lane_that_must_move_in_step(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_a_lane_moved_in_step_is_accepted(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = docked_rig(monkeypatch)
         rig.new.unit_obj = FollowingUnit(rig.events, lane_stepper(rig, "lane5_drive"))
-        assert self.refusal(rig) == ("unit Follow_2 moves lane5 with a stepper of its own, "
-                                     "which AFC switches off at the next head's pick while the "
-                                     "docked tip form runs")
+        assert self.refusal(rig) == ""
 
     def test_a_klipper_with_motion_queuing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = docked_rig(monkeypatch)
@@ -5408,11 +5436,22 @@ class TestDockedRefusal:
         rig.extruder.toolhead_extruder = None
         assert self.refusal(rig) == "extruder2 has no extruder stepper to drive"
 
-    def test_a_ramming_toolhead(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_a_ramming_toolhead_whose_unit_names_no_stepper(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = docked_rig(monkeypatch)
         rig.extruder.tool_start = "buffer"
         assert self.refusal(rig) == ("extruder2 is a ramming toolhead (tool_start: buffer), "
-                                     "whose buffer AFC takes back with the lane's own moves")
+                                     "whose buffer AFC takes back with the lane's own moves, "
+                                     "and unit BMCU_1 names no stepper to make them with")
+
+    def test_a_ramming_toolhead_whose_lanes_are_moved_in_step(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = docked_rig(monkeypatch)
+        rig.extruder.tool_start = "buffer"
+        unit = FollowingUnit(rig.events, lane_stepper(rig, "lane_drive"))
+        rig.old.unit_obj = unit
+        rig.new.unit_obj = unit
+        assert self.refusal(rig) == ""
 
     def test_a_dock_command_that_is_not_the_u1s_park(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5483,16 +5522,14 @@ class TestFollowRefusal:
             "unit BMCU_1 has parked_swap_pre_tip without parked_swap_pre_tip_docked, its pause "
             "would hold the move to the dock")
 
-    def test_a_unit_whose_lane_must_move_in_step(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_a_unit_whose_lane_is_moved_in_step(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = SwapRig()
         add_mover(rig, monkeypatch)
         make_swap(None, rig)
         stepper = lane_stepper(rig, "lane4_drive")
-        assert self.follow(rig, FollowingUnit(rig.events, stepper)) == (
-            "unit Follow_2 moves lane4 with a stepper of its own, which AFC switches off at the "
-            "next head's pick while the docked tip form runs")
+        assert self.follow(rig, FollowingUnit(rig.events, stepper)) == ""
 
-    def test_a_lane_stepper_is_refused_with_the_docked_pre_tip_too(
+    def test_a_lane_stepper_with_the_docked_pre_tip_too(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = SwapRig()
         add_mover(rig, monkeypatch)
@@ -5500,13 +5537,51 @@ class TestFollowRefusal:
         unit = DockedTipUnit(rig.events)
         stepper = lane_stepper(rig, "lane4_drive")
         unit.parked_swap_gear_follower = lambda lane: stepper  # type: ignore[attr-defined]
-        assert self.follow(rig, unit).startswith("unit BMCU_1 moves lane4 with a stepper")
+        assert self.follow(rig, unit) == ""
+
+    def test_a_ramming_toolhead_with_a_lane_stepper(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = SwapRig()
+        add_mover(rig, monkeypatch)
+        make_swap(None, rig)
+        rig.extruder.tool_start = "buffer"
+        stepper = lane_stepper(rig, "lane4_drive")
+        assert self.follow(rig, FollowingUnit(rig.events, stepper)) == ""
+
+    def test_a_ramming_toolhead_with_a_lane_stepper_but_no_short_speed(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = SwapRig()
+        add_mover(rig, monkeypatch)
+        make_swap(None, rig)
+        rig.extruder.tool_start = "buffer"
+        rig.old.short_moves = (0.0, 400.0)
+        stepper = lane_stepper(rig, "lane4_drive")
+        assert self.follow(rig, FollowingUnit(rig.events, stepper)) == (
+            "lane4 has no short move speed to take the buffer of extruder2 back with")
+
+    def test_a_ramming_toolhead_with_a_lane_stepper_but_no_short_accel(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = SwapRig()
+        add_mover(rig, monkeypatch)
+        make_swap(None, rig)
+        rig.extruder.tool_start = "buffer"
+        rig.old.short_moves = (25.0, 0.0)
+        stepper = lane_stepper(rig, "lane4_drive")
+        assert self.follow(rig, FollowingUnit(rig.events, stepper)) == (
+            "lane4 has no short move speed to take the buffer of extruder2 back with")
+
+    def test_a_ramming_toolhead_without_a_lane_stepper(self) -> None:
+        rig = make_swap()
+        rig.extruder.tool_start = "buffer"
+        assert self.follow(rig, DockedTipUnit(rig.events)) == (
+            "extruder2 is a ramming toolhead (tool_start: buffer), whose buffer AFC takes back "
+            "with the lane's own moves, and unit BMCU_1 names no stepper to make them with")
 
     def test_a_unit_with_neither(self) -> None:
         rig = make_swap()
         assert self.follow(rig, TwoMethodUnit(rig.events)) == (
-            "unit Plain_1 cannot follow the docked extruder: it has no "
-            "parked_swap_pre_tip_docked")
+            "unit Plain_1 cannot follow the docked extruder: it has neither "
+            "parked_swap_pre_tip_docked nor parked_swap_gear_follower")
 
 
 class TestTipFormMoves:
@@ -5575,9 +5650,30 @@ class TestDockedJobMoves:
     def test_the_tip_after_its_opening_retract_then_out_of_the_gears(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = docked_rig(monkeypatch)
-        moves = rig.swap._docked_job_moves(rig.extruder)  # type: ignore[arg-type]
+        extruder: Any = rig.extruder
+        lane: Any = rig.old
+        moves = rig.swap._docked_job_moves(extruder, lane)
         assert [(kind, round(distance, 6), round(value, 6)) for kind, distance, value in moves] \
             == [("move", distance, speed) for distance, speed in DOCKED_JOB_MOVES]
+
+    def test_a_ramming_toolhead_takes_its_buffer_back_before_the_retract(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = docked_rig(monkeypatch)
+        rig.extruder.tool_start = "buffer"
+        rig.old.tool_max_unload_attempts = 3
+        extruder: Any = rig.extruder
+        lane: Any = rig.old
+        moves = rig.swap._docked_job_moves(extruder, lane)
+        assert moves[-2:] == [("buffer", -10.0, 3.0), ("move", -60.0, 26.0)]
+        assert len(moves) == len(DOCKED_JOB_MOVES) + 1
+
+    def test_no_attempts_set(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = docked_rig(monkeypatch)
+        rig.extruder.tool_start = "buffer"
+        rig.old.tool_max_unload_attempts = None
+        extruder: Any = rig.extruder
+        lane: Any = rig.old
+        assert rig.swap._docked_job_moves(extruder, lane)[-2] == ("buffer", -10.0, 0.0)
 
 
 class TestExtrudeLimits:
@@ -5729,7 +5825,7 @@ class TestReleaseStepsDocked:
         assert rig.old.tool_loaded is True
         assert rig.job().phase == "failed"
 
-    def test_a_unit_whose_lane_moves_in_step_forms_its_tip_attached(
+    def test_a_unit_whose_lane_moves_in_step_has_no_pre_tip(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = SwapRig()
         add_mover(rig, monkeypatch)
@@ -5742,13 +5838,10 @@ class TestReleaseStepsDocked:
         make_swap({"tip_form": "docked"}, rig)
         rig.clear()
         rig.swap.release(rig.new)  # type: ignore[arg-type]
-        assert rig.job().tip_form == "attached"
-        assert "toolhead.manual_move" not in rig.names()
-        assert ("afc.do_tool_cut_tip_form", "lane4", "extruder2") in rig.events
-        assert rig.logger.messages[1] == (
-            "info", "Parked swap on extruder2: the tip is formed with the head picked up, not "
-                    "docked, unit Follow_2 moves lane4 with a stepper of its own, which AFC "
-                    "switches off at the next head's pick while the docked tip form runs")
+        assert rig.job().tip_form == "docked"
+        # The docked release without the unit's docked pre-tip
+        assert rig.events == [event for event in DOCKED_RELEASE_EVENTS
+                              if event[0] != "unit.pre_tip_docked"]
 
 
 class TestDockLeg:
@@ -6002,7 +6095,7 @@ class TestDockedTipForm:
         rig = docked_rig(monkeypatch)
         job = docked_job(rig)
         monkeypatch.setattr(rig.swap, "_docked_job_moves",
-                            lambda extruder: [("pause", 0.0, 2.5), ("move", -5.0, 10.0)])
+                            lambda extruder, lane: [("pause", 0.0, 2.5), ("move", -5.0, 10.0)])
         assert rig.swap._docked_tip_form(job) == ""
         assert rig.reactor.pauses[0] == 2.5
 
@@ -6594,3 +6687,967 @@ class TestFinishWithAPurgeCmd:
         assert rig.events[start + 1:start + 1 + len(PURGE_TAIL)] == PURGE_TAIL
         assert rig.events[start + 1 + len(PURGE_TAIL)] == ("lane.enable_fault_detection",
                                                            "lane5")
+
+
+# Section 11: a unit whose lane the module moves (the ViViD's form, on the shared methods)
+
+def follow_rig(monkeypatch: pytest.MonkeyPatch, values: Any = None) -> SwapRig:
+    """
+    A docked rig whose lanes belong to a unit that names its lane's stepper
+    (`parked_swap_gear_follower`), the stepper at `rig.drive`, the start-up check run.
+
+    :param monkeypatch: pytest's monkeypatch
+    :param values: more `[AFC_parked_swap]` options
+    :return SwapRig: the rig, records cleared
+    """
+    rig = docked_rig(monkeypatch, values)
+    drive = lane_stepper(rig, "lane_drive")
+    rig.steppers.append(drive)
+    rig.drive = drive  # type: ignore[attr-defined]
+    unit = FollowingUnit(rig.events, drive)
+    rig.unit = unit
+    rig.old.unit_obj = unit
+    rig.new.unit_obj = unit
+    rig.swap._handle_ready()
+    rig.clear()
+    return rig
+
+
+def drive_of(rig: SwapRig) -> FakeMcuStepper:
+    """
+    :param rig: a rig from follow_rig
+    :return FakeMcuStepper: the lane's stepper
+    """
+    drive: FakeMcuStepper = rig.drive  # type: ignore[attr-defined]
+    return drive
+
+
+BUFFER_FAIL_TEXT = ("Buffer did not become compressed after 2 short moves on the docked head.\n"
+                    "Setting and increasing 'tool_max_unload_attempts' in AFC.cfg may improve "
+                    "unloading reliability")
+
+
+class TestHandleActivateExtruderOtherHead:
+    def test_a_running_jobs_docked_head_notes_another_heads_pick(self) -> None:
+        rig = released()
+        add_other_head(rig).park_detector_obj.state = "ACTIVATE"
+        rig.afc.function.toolhead_extruder = "extruder3"
+        rig.printer.send_event("extruder:activate_extruder")
+        assert rig.job().other_head_picked is True
+        assert rig.events == []
+
+    def test_a_job_that_is_not_running_does_not(self) -> None:
+        rig = ready()
+        add_other_head(rig).park_detector_obj.state = "ACTIVATE"
+        rig.afc.function.toolhead_extruder = "extruder3"
+        rig.printer.send_event("extruder:activate_extruder")
+        assert rig.job().other_head_picked is False
+
+    def test_the_jobs_own_head_is_not_another_head(self) -> None:
+        rig = released()
+        job = rig.job()
+        # A second event during the pick's own wait
+        job.picked = True
+        rig.pick(rig.extruder)
+        assert job.other_head_picked is False
+
+
+class TestWaitForOtherPick:
+    def test_a_pick_already_noted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        job = docked_job(rig)
+        job.other_head_picked = True
+        assert rig.swap._wait_for_other_pick(job) == ""
+        assert rig.reactor.pauses == []
+
+    def test_until_the_pick_is_noted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        job = docked_job(rig)
+        polls: List[int] = []
+
+        def note() -> None:
+            polls.append(1)
+            if len(polls) == 2:
+                job.other_head_picked = True
+
+        rig.reactor.on_pause = note
+        assert rig.swap._wait_for_other_pick(job) == ""
+        assert rig.reactor.pauses == [0.25, 0.25]
+        assert rig.events == []
+
+    def test_a_stop_ends_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        job = docked_job(rig)
+        job.started_in_print = True
+        rig.print_stats.state = "cancelled"
+        assert rig.swap._wait_for_other_pick(job) == "the print was cancelled"
+
+    def test_the_print_ending_ends_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        job = docked_job(rig)
+        rig.afc.function.printing = False
+        assert rig.swap._wait_for_other_pick(job) == ""
+        assert rig.reactor.pauses == []
+
+
+class TestDockedBufferRetract:
+    def retract(self, rig: SwapRig, attempts: int = 2) -> str:
+        """
+        :param rig: a rig from follow_rig
+        :param attempts: tool_max_unload_attempts
+        :return str: what the buffer retract says
+        """
+        return rig.swap._docked_buffer_retract(docked_job(rig), drive_of(rig), -10.0, attempts)
+
+    def test_a_buffer_already_trailing_moves_nothing(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        assert self.retract(rig) == ""
+        assert rig.events == []
+
+    def test_the_lane_alone_until_the_buffer_reads_trailing(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        rig.old.trailing_readings = [False, False, True]
+        calls: List[Tuple[Any, ...]] = []
+        original = rig.swap.mover.queue_move
+
+        def queue(stepper: Any, dist: float, speed: float,
+                  accel: float) -> Tuple[float, float, bool]:
+            calls.append((stepper.get_name(), dist, speed, accel))
+            return original(stepper, dist, speed, accel)
+
+        monkeypatch.setattr(rig.swap.mover, "queue_move", queue)
+        assert self.retract(rig) == ""
+        # The lane's short moves, the extruder still
+        assert calls == [("lane_drive", -10.0, 25.0, 400.0)] * 2
+        assert stepper_moves(rig, drive_of(rig)) == [-10.0, -10.0]
+        assert stepper_moves(rig, rig.extruder.toolhead_extruder.stepper) == []
+        assert rig.reactor.pauses.count(0.5) == 2
+        assert rig.logger.messages == [
+            ("info", "Parked swap: retracting the buffer of extruder2 on the docked head, try "
+                     "1"),
+            ("info", "Parked swap: retracting the buffer of extruder2 on the docked head, try "
+                     "2")]
+
+    def test_one_more_move_than_the_attempts_then_it_fails(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        rig.old.trailing = False
+        assert self.retract(rig) == BUFFER_FAIL_TEXT
+        assert stepper_moves(rig, drive_of(rig)) == [-10.0, -10.0, -10.0]
+
+    def test_no_attempts_no_moves(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        rig.old.trailing = False
+        assert self.retract(rig, 0) == ""
+        assert rig.events == []
+
+    def test_a_move_switched_off_under_it_is_made_again(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        rig.old.trailing_readings = [False, False, True]
+        drive = drive_of(rig)
+        drive.after_move = switch_off_in_move(rig, drive, times=1)
+        assert self.retract(rig) == ""
+        assert stepper_moves(rig, drive) == [-10.0, -10.0]
+        # Only the move that ran counts as a try
+        assert rig.logger.messages == [
+            ("info", "Parked swap: retracting the buffer of extruder2 on the docked head, try "
+                     "1")]
+
+    def test_switched_off_again_and_again(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        rig.old.trailing = False
+        drive = drive_of(rig)
+        drive.after_move = switch_off_in_move(rig, drive)
+        assert self.retract(rig) == ("lane_drive was switched off 21 times during a background "
+                                     "move")
+        assert len(stepper_moves(rig, drive)) == 21
+
+    def test_a_stop(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        rig.old.trailing = False
+        rig.printer.shutdown = True
+        assert self.retract(rig) == "the printer shut down"
+        assert rig.events == []
+
+
+class TestBackOutOfGears:
+    def gripped(self, rig: SwapRig, gear_fed: float) -> ParkedSwapJob:
+        """
+        :param rig: a rig with the mover's fakes
+        :param gear_fed: mm the job fed into the gears
+        :return ParkedSwapJob: a job whose incoming lane is that far in the gears
+        """
+        job = docked_job(rig)
+        job.gear_fed = gear_fed
+        return job
+
+    def test_the_extruder_and_the_lane_in_step(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        job = self.gripped(rig, 4.0)
+        calls = record_queue(rig, monkeypatch)
+        assert rig.swap._back_out_of_gears(job) == ""
+        # The longer of 4 in the gears and tool_stn_unload 60, plus short_move_dis 10
+        assert calls == [(("extruder2", "lane_drive"), -70.0, 26.0, EXTRUDE_ACCEL, 0)]
+        assert job.gear_fed == 0.0
+        assert rig.logger.messages == [
+            ("info", "Parked swap on extruder2: backing lane5 70mm out of the gears of "
+                     "extruder2")]
+        assert forbidden_events(rig) == []
+
+    def test_a_grip_longer_than_the_unload(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        job = self.gripped(rig, 80.0)
+        calls = record_queue(rig, monkeypatch)
+        assert rig.swap._back_out_of_gears(job) == ""
+        assert calls[0][1] == -90.0
+
+    def test_the_extruder_alone_for_a_unit_without_a_lane_stepper(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = docked_rig(monkeypatch)
+        job = self.gripped(rig, 4.0)
+        calls = record_queue(rig, monkeypatch)
+        assert rig.swap._back_out_of_gears(job) == ""
+        assert calls[0][0] == ("extruder2",)
+
+    def test_a_move_switched_off_under_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        job = self.gripped(rig, 4.0)
+        drive = drive_of(rig)
+        drive.after_move = switch_off_in_move(rig, drive, times=1)
+        assert rig.swap._back_out_of_gears(job) == ("lane_drive was switched off while backing "
+                                                    "lane5 out of the gears")
+        assert job.gear_fed == 4.0
+
+
+class TestUnstageOfAGrippedLane:
+    def test_the_lane_is_backed_out_of_the_gears_first(self) -> None:
+        rig = occupied()
+        job = rig.job()
+        job.gear_fed = 4.0
+        backed: List[float] = []
+
+        def back_out(job: Any) -> str:
+            backed.append(job.gear_fed)
+            rig.events.append(("back_out",))
+            return ""
+
+        rig.swap._back_out_of_gears = back_out  # type: ignore[method-assign]
+        assert rig.swap._unstage(job) == ""
+        assert backed == [4.0]
+        assert rig.events == [("back_out",)] + UNSTAGE_EVENTS
+
+    def test_a_lane_that_does_not_come_out_is_not_pulled_back(self) -> None:
+        rig = occupied()
+        job = rig.job()
+        job.gear_fed = 4.0
+        rig.swap._back_out_of_gears = lambda job: "cut"  # type: ignore[method-assign]
+        assert rig.swap._unstage(job) == "cut"
+        assert "unit.pull_back" not in rig.names()
+        assert job.prestaged is True
+
+
+class TestUnstageFailedInTheGears:
+    def test_says_to_retract_it_out_of_the_gears_first(self) -> None:
+        rig = occupied()
+        rig.job().gear_fed = 4.0
+        rig.swap._unstage_failed(rig.job(), "cut")
+        assert rig.logger.messages == [
+            ("error", "Parked swap on extruder2: lane5 could not be pulled back: cut. Its "
+                      "filament is past the hub, so a tool change through that hub stops "
+                      "with AFC's hub error until it is pulled back. It is still 4mm in the "
+                      "gears of extruder2: retract it out of them with the extruder first.")]
+
+
+class TestFinishFailInTheGears:
+    def test_says_to_retract_it_out_of_the_gears_first(self) -> None:
+        rig = occupied()
+        job = rig.job()
+        job.gear_fed = 4.0
+        rig.swap._back_out_of_gears = lambda job: "cut"  # type: ignore[method-assign]
+        rig.swap._finish_fail(job, "too cold")
+        assert rig.afc.error.lane_failures == [
+            ("lane5", "parked swap finish failed: too cold\nPulling lane5 back to its unit "
+                      "failed: cut\nlane5 is not set as loaded in extruder2, but its filament "
+                      "is past the hub and the hub reads occupied, so the tool change cannot "
+                      "load it from there. It is still 4mm in the gears of extruder2: retract "
+                      "it out of them with the extruder first. Retract it with LANE_MOVE for "
+                      "lane5 until the hub is no longer triggered, or run AFC_RESET and select "
+                      "lane5, then resume.", True)]
+
+
+class TestDockedTimeOfARammingToolhead:
+    def test_the_buffer_retracts_at_the_attempt_limit(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        rig.extruder.tool_start = "buffer"
+        rig.tip.cooling_moves = 0  # type: ignore[attr-defined]
+        rig.tip.cooling_tube_position = 5.0  # type: ignore[attr-defined]
+        rig.extruder.tool_stn_unload = 0.0
+        lead = 2.0 + SCHEDULE_EPS
+        retract = lead + travel(10.0, 25.0, 400.0) + MOVE_SETTLE + MOVE_WAIT_POLL_S
+        # Two bursts; the tip waited for; three retracts (attempts 2, one more to fail); no
+        # sensor check after them
+        expected = (2 * lead + MOVE_SETTLE + MOVE_WAIT_POLL_S + MOVE_SETTLE
+                    + MOVE_WAIT_POLL_S + 3 * (retract + 0.5))
+        extruder: Any = rig.extruder
+        lane: Any = rig.old
+        assert rig.swap._docked_time(extruder, lane) == pytest.approx(expected, abs=1e-9)
+
+
+class TestDockedTipFormMovedInStep:
+    def test_not_in_a_print_it_starts_at_once_with_both_in_step(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        job = docked_job(rig)
+        job.started_in_print = False
+        calls = record_queue(rig, monkeypatch)
+        assert rig.swap._docked_tip_form(job) == ""
+        assert [(call[1], call[2]) for call in calls] == DOCKED_JOB_MOVES
+        assert {call[0] for call in calls} == {("extruder2", "lane_drive")}
+        assert rig.reactor.pauses[0] != 0.25
+
+    def test_in_a_print_it_waits_for_the_next_heads_pick(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        job = docked_job(rig)
+        job.started_in_print = True
+        polls: List[int] = []
+
+        def pick_later() -> None:
+            polls.append(1)
+            if len(polls) == 3:
+                job.other_head_picked = True
+
+        rig.reactor.on_pause = pick_later
+        calls = record_queue(rig, monkeypatch)
+        assert rig.swap._docked_tip_form(job) == ""
+        assert rig.reactor.pauses[:3] == [0.25, 0.25, 0.25]
+        # No move before the pick
+        assert calls[0][4] == 3
+        assert len(calls) == len(DOCKED_JOB_MOVES)
+
+    def test_a_stop_while_it_waits_moves_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        job = docked_job(rig)
+        job.started_in_print = True
+        rig.printer.shutdown = True
+        assert rig.swap._docked_tip_form(job) == "the printer shut down"
+        assert rig.events == []
+
+    def test_a_cut_lane_move_fails_the_tip_form(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        job = docked_job(rig)
+        drive = drive_of(rig)
+        drive.after_move = switch_off_in_move(rig, drive, times=1)
+        assert rig.swap._docked_tip_form(job) == (
+            "lane_drive was switched off during the tip form on the docked head, the tip is "
+            "not formed as it should be")
+
+    def test_a_ramming_toolhead_takes_its_buffer_back_with_no_sensor_check(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        rig.extruder.tool_start = "buffer"
+        rig.old.trailing_readings = [False, True]
+        # AFC's buffer branch has no sensor check
+        rig.old.sensor = True
+        job = docked_job(rig)
+        assert rig.swap._docked_tip_form(job) == ""
+        drive = stepper_moves(rig, drive_of(rig))
+        extruder = stepper_moves(rig, rig.extruder.toolhead_extruder.stepper)
+        tip = [distance for distance, _ in DOCKED_JOB_MOVES[:-1]]
+        assert extruder == tip + [-60.0]
+        assert drive == tip + [-10.0, -60.0]
+
+    def test_a_cut_tip_move_fails_before_the_buffer(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        rig.extruder.tool_start = "buffer"
+        rig.old.trailing = False
+        drive = drive_of(rig)
+        drive.after_move = switch_off_in_move(rig, drive, times=1)
+        job = docked_job(rig)
+        assert rig.swap._docked_tip_form(job).startswith("lane_drive was switched off")
+        assert len(stepper_moves(rig, drive)) == len(DOCKED_JOB_MOVES) - 1
+
+    def test_a_buffer_that_does_not_come_back_fails_it(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        rig.extruder.tool_start = "buffer"
+        rig.old.trailing = False
+        job = docked_job(rig)
+        assert rig.swap._docked_tip_form(job) == BUFFER_FAIL_TEXT
+        # tool_stn_unload is not made
+        assert stepper_moves(rig, rig.extruder.toolhead_extruder.stepper)[-1] == -8.0
+
+
+    def test_a_buffer_taken_back_with_no_tip_move_before_it(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = follow_rig(monkeypatch)
+        rig.extruder.tool_start = "buffer"
+        rig.tip.cooling_moves = 0  # type: ignore[attr-defined]
+        rig.tip.cooling_tube_position = 5.0  # type: ignore[attr-defined]
+        rig.old.trailing_readings = [False, True]
+        job = docked_job(rig)
+        assert rig.swap._docked_tip_form(job) == ""
+        assert stepper_moves(rig, drive_of(rig)) == [-10.0, -60.0]
+        assert stepper_moves(rig, rig.extruder.toolhead_extruder.stepper) == [-60.0]
+
+
+class TestGearFeedOfALaneMovedInStep:
+    def test_fed_past_an_occupied_hub_without_a_grip_record(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = SwapRig()
+        add_mover(rig, monkeypatch)
+        drive = lane_stepper(rig, "lane_drive")
+        unit = FollowingUnit(rig.events, drive)
+        rig.unit = unit
+        rig.old.unit_obj = unit
+        rig.new.unit_obj = unit
+        gear_rig(monkeypatch, rig=rig)
+
+        def feed(lane: Any, extruder: Any, should_stop: Any) -> Tuple[bool, str]:
+            lane.sensor = True
+            rig.hub.state = True
+            return True, ""
+
+        rig.unit.feed_script = feed
+        rig.reactor.run_callbacks()
+        job = rig.job()
+        assert (job.phase, job.gear_fed) == ("ready", 4.0)
+        # The module keeps the grip: not engaged, so a failed finish backs it out
+        assert job.engaged is False
+        assert stepper_moves(rig, drive) == [1.0] * 4
+        assert stepper_moves(rig, rig.extruder.toolhead_extruder.stepper) == [1.0] * 4
+        assert "unit.gripped" not in rig.names()
+
+
+# A job stopped or failed with its lane left past an occupied hub
+
+PAST_HUB = ("lane5 is fed past its hub, which reads occupied, so a tool change through that "
+            "hub stops with AFC's hub error until it is back in its unit.")
+PAST_HUB_GEARS = ("lane5 is fed past its hub, which reads occupied, and is 4mm in the gears of "
+                  "extruder2, so a tool change through that hub stops with AFC's hub error "
+                  "until it is back in its unit.")
+CLEAR_DEFAULT = ("pull it back with LANE_MOVE for lane5 until the toolhead sensor and the hub "
+                 "read clear, or run AFC_RESET and select lane5")
+PAST_HUB_STOPPED = ("Parked swap on extruder2: parked swap cancelled in the background: "
+                    "cancelled by AFC_PARKED_SWAP_CANCEL\n")
+PULLS_BACK_NOW = (" The parked swap pulls it back to its unit now, so the tool change for lane5 "
+                  "can load it.")
+PULLS_BACK_LATER = (" The parked swap pulls it back to its unit in the background, a pick of "
+                    "extruder2 waits for that, so the tool change for lane5 can load it.")
+PAST_HUB_CLOSED = ("info", "Parked swap on extruder2 closed: it cancelled with lane5 fed past "
+                           "its hub, lane5 was pulled back to its unit")
+
+
+def stopped_past_hub(gear_fed: float = 0.0, cancelled_print: bool = False) -> SwapRig:
+    """
+    :param gear_fed: mm the job had fed lane5 into the gears
+    :param cancelled_print: True when the job stopped because the print was cancelled
+    :return SwapRig: a rig whose job stopped after its docked feed left lane5 past a real
+        hub switch, the stop kept for the finish, records cleared
+    """
+    rig = occupied()
+    job = rig.job()
+    job.phase = "cancelled"
+    job.result = "cancelled"
+    job.error = "cancelled by AFC_PARKED_SWAP_CANCEL"
+    job.stop_reason = "cancelled by AFC_PARKED_SWAP_CANCEL"
+    job.report_at_finish = True
+    job.gear_fed = gear_fed
+    job.print_cancelled = cancelled_print
+    return rig
+
+
+class TestLeftPastHub:
+    def test_prestaged_past_an_occupied_hub(self) -> None:
+        rig = stopped_past_hub()
+        assert rig.swap._left_past_hub(rig.job()) is True
+
+    def test_not_prestaged(self) -> None:
+        rig = stopped_past_hub()
+        rig.job().prestaged = False
+        assert rig.swap._left_past_hub(rig.job()) is False
+
+    def test_loaded_since(self) -> None:
+        rig = stopped_past_hub()
+        rig.new.tool_loaded = True
+        assert rig.swap._left_past_hub(rig.job()) is False
+
+    def test_a_hub_that_reads_clear(self) -> None:
+        rig = stopped_past_hub()
+        rig.hub.state = False
+        assert rig.swap._left_past_hub(rig.job()) is False
+
+
+class TestPastHubText:
+    def test_pulled_back_now(self) -> None:
+        rig = stopped_past_hub()
+        assert rig.swap._past_hub_text(rig.job(), True, True) == PAST_HUB + PULLS_BACK_NOW
+
+    def test_pulled_back_in_the_background(self) -> None:
+        rig = stopped_past_hub()
+        assert rig.swap._past_hub_text(rig.job(), True, False) == PAST_HUB + PULLS_BACK_LATER
+
+    def test_backed_out_of_the_gears_and_pulled_back(self) -> None:
+        rig = stopped_past_hub(4.0)
+        assert rig.swap._past_hub_text(rig.job(), True, True) == (
+            PAST_HUB_GEARS + " The parked swap backs it out of the gears and pulls it back to "
+                             "its unit now, so the tool change for lane5 can load it.")
+
+    def test_how_to_clear_it(self) -> None:
+        rig = stopped_past_hub()
+        assert rig.swap._past_hub_text(rig.job(), False, True) == (
+            f"{PAST_HUB} To clear it, {CLEAR_DEFAULT}.")
+
+    def test_out_of_the_gears_first_then_the_units_own_advice(self) -> None:
+        rig = stopped_past_hub(4.0)
+        rig.unit.parked_swap_clear_advice = lambda lane: UNIT_ADVICE  # type: ignore[attr-defined]
+        assert rig.swap._past_hub_text(rig.job(), False, False) == (
+            f"{PAST_HUB_GEARS} To clear it, retract it out of the gears with the extruder "
+            f"first, then {UNIT_ADVICE}.")
+
+
+class TestReportJobFailurePastHub:
+    def test_at_the_finish_it_is_pulled_back_in_the_background(self) -> None:
+        rig = stopped_past_hub()
+        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        job = rig.job()
+        assert job.running is True
+        assert rig.afc.error.lane_failures == []
+        assert rig.logger.messages == [
+            ("info", PAST_HUB_STOPPED + PAST_HUB + PULLS_BACK_LATER),
+            ("info", "Parked swap on extruder2: it cancelled with lane5 fed past its hub, "
+                     "pulling lane5 back to its unit")]
+        rig.clear()
+        assert job.stop_reason == ""
+        rig.reactor.run_callbacks()
+        assert rig.events == UNSTAGE_EVENTS
+        assert rig.logger.messages == [PAST_HUB_CLOSED]
+        assert (job.running, job.phase) == (False, "cancelled")
+        assert rig.hub.state is False
+        assert rig.afc.afc_stats.load_errors == []
+
+    def test_in_a_pick_it_is_pulled_back_before_the_pick_goes_on(self) -> None:
+        rig = stopped_past_hub()
+        rig.swap._report_job_failure(rig.job(), False)
+        assert rig.events == UNSTAGE_EVENTS + [LED_EVENT]
+        assert rig.logger.messages == [("info", PAST_HUB_STOPPED + PAST_HUB + PULLS_BACK_NOW),
+                                       PAST_HUB_CLOSED]
+        assert rig.hub.state is False
+
+    def test_after_a_cancelled_print_it_is_only_logged(self) -> None:
+        rig = stopped_past_hub(4.0, cancelled_print=True)
+        rig.swap._report_job_failure(rig.job(), True)
+        assert rig.events == []
+        assert rig.afc.error.lane_failures == []
+        assert rig.logger.messages == [
+            ("info", f"{PAST_HUB_STOPPED}{PAST_HUB_GEARS} To clear it, retract it out of the "
+                     f"gears with the extruder first, then {CLEAR_DEFAULT}.")]
+        assert (rig.job().report_at_finish, rig.job().reported) == (False, True)
+        assert rig.hub.state is True
+
+    def test_at_the_finish_a_job_whose_unit_did_not_stop_is_afcs_lane_error(self) -> None:
+        rig = stopped_past_hub()
+        job = rig.job()
+        job.running = True
+        rig.swap._report_job_failure(job, True)
+        assert rig.afc.error.lane_failures == [
+            ("lane5", "parked swap cancelled in the background: cancelled by "
+                      f"AFC_PARKED_SWAP_CANCEL\n{PAST_HUB} To clear it, {CLEAR_DEFAULT}.", True)]
+        assert rig.afc.afc_stats.load_errors == [rig.afc]
+        assert rig.logger.messages == []
+        assert job.stop_reason == "cancelled by AFC_PARKED_SWAP_CANCEL"
+        assert "unit.pull_back" not in rig.names()
+
+    def test_in_a_pick_a_job_whose_unit_did_not_stop_is_only_logged(self) -> None:
+        rig = stopped_past_hub()
+        job = rig.job()
+        job.running = True
+        rig.swap._report_job_failure(job, False)
+        assert rig.afc.error.lane_failures == []
+        assert rig.logger.messages == [
+            ("info", f"{PAST_HUB_STOPPED}{PAST_HUB} To clear it, {CLEAR_DEFAULT}.")]
+        assert "unit.pull_back" not in rig.names()
+
+
+class TestHandleActivateExtruderPastHub:
+    def test_a_later_pick_with_no_finish_pulls_the_lane_back_in_it(self) -> None:
+        rig = stopped_past_hub()
+        rig.pick(rig.extruder)
+        assert rig.job().picked is True
+        assert rig.events == [LED_EVENT] + UNSTAGE_EVENTS
+        assert rig.logger.messages == [("info", PAST_HUB_STOPPED + PAST_HUB + PULLS_BACK_NOW),
+                                       PAST_HUB_CLOSED]
+        assert rig.hub.state is False
+
+    def test_a_stopped_job_with_no_lane_past_the_hub_is_left_to_its_finish(self) -> None:
+        rig = stopped_past_hub()
+        rig.hub.state = False
+        rig.pick(rig.extruder)
+        assert (rig.job().report_at_finish, rig.job().picked) == (True, False)
+        assert rig.events == [LED_EVENT]
+        assert rig.logger.messages == []
+
+
+
+# A unit that no longer holds the record of the lane its feed left at the head
+
+def holding(holds: bool, gear_fed: float = 0.0) -> SwapRig:
+    """
+    :param holds: whether lane5's unit still holds the record of its feed
+    :param gear_fed: mm the job fed lane5 into the gears
+    :return SwapRig: a ready rig whose lane5 is on a unit that says whether it holds that
+        record, records cleared
+    """
+    rig = ready()
+    unit = HoldingUnit(rig.events)
+    unit.holds_record = holds
+    rig.new.unit_obj = unit
+    rig.job().gear_fed = gear_fed
+    # The feed left lane5 at the head's sensor
+    rig.new.sensor = True
+    return rig
+
+
+LOST = ("lane5 is not set as loaded in extruder2. Its filament is at the toolhead sensor of "
+        "extruder2, where the parked swap fed it, but BMCU_1 no longer holds the record of "
+        "that feed, so the tool change cannot take lane5 over and its load stops at the "
+        "toolhead sensor. To clear it, pull it back with LANE_MOVE for lane5 until the "
+        "toolhead sensor and the hub read clear, or run AFC_RESET and select lane5. Then the "
+        "tool change for lane5 loads it.")
+LOST_IN_GEARS = ("lane5 is not set as loaded in extruder2. Its filament is at the toolhead "
+                 "sensor of extruder2 and 4mm into its gears, where the parked swap fed it, but "
+                 "BMCU_1 no longer holds the record of that feed, so the tool change cannot "
+                 "take lane5 over and its load stops at the toolhead sensor. To clear it, "
+                 "retract it out of the gears with the extruder first, then pull it back with "
+                 "LANE_MOVE for lane5 until the toolhead sensor and the hub read clear, or run "
+                 "AFC_RESET and select lane5. Then the tool change for lane5 loads it.")
+
+
+LOST_SHORT = ("lane5 is not set as loaded in extruder2. Its filament is short of the toolhead "
+              "sensor of extruder2, in the tube, where the parked swap's feed stopped, and "
+              "BMCU_1 no longer holds the record of that feed. To clear it, pull it back with "
+              "LANE_MOVE for lane5 until the toolhead sensor and the hub read clear, or run "
+              "AFC_RESET and select lane5.")
+
+
+class TestRecordLost:
+    def test_a_unit_that_no_longer_holds_it(self) -> None:
+        rig = holding(False)
+        assert rig.swap._record_lost(rig.job()) is True
+        assert rig.new.unit_obj.asked == ["lane5"]
+
+    def test_a_unit_that_holds_it(self) -> None:
+        rig = holding(True)
+        assert rig.swap._record_lost(rig.job()) is False
+
+    def test_a_unit_without_the_method_keeps_todays_behaviour(self) -> None:
+        rig = ready()
+        assert rig.swap._record_lost(rig.job()) is False
+
+    def test_a_lane_not_fed_by_the_job(self) -> None:
+        rig = holding(False)
+        rig.job().prestaged = False
+        assert rig.swap._record_lost(rig.job()) is False
+        assert rig.new.unit_obj.asked == []
+
+    def test_a_lane_loaded_since(self) -> None:
+        rig = holding(False)
+        rig.new.tool_loaded = True
+        assert rig.swap._record_lost(rig.job()) is False
+
+
+class TestRecordLostText:
+    def test_at_the_toolhead_sensor(self) -> None:
+        rig = holding(False)
+        assert rig.swap._record_lost_text(rig.job()) == LOST
+
+    def test_in_the_gears_it_is_retracted_with_the_extruder_first(self) -> None:
+        rig = holding(False, 4.0)
+        assert rig.swap._record_lost_text(rig.job()) == LOST_IN_GEARS
+
+    def test_short_of_the_toolhead_sensor_in_the_tube(self) -> None:
+        rig = holding(False)
+        rig.new.sensor = False
+        assert rig.swap._record_lost_text(rig.job()) == LOST_SHORT
+
+    def test_short_of_it_with_the_units_own_advice(self) -> None:
+        rig = holding(False)
+        rig.new.sensor = False
+        rig.new.unit_obj.parked_swap_clear_advice = (  # type: ignore[attr-defined]
+            lambda lane: "eject it with LANE_UNLOAD LANE=lane5, or load it again with its own "
+                         "tool change, which feeds it from where it is")
+        assert rig.swap._record_lost_text(rig.job()) == (
+            "lane5 is not set as loaded in extruder2. Its filament is short of the toolhead "
+            "sensor of extruder2, in the tube, where the parked swap's feed stopped, and BMCU_1 "
+            "no longer holds the record of that feed. To clear it, eject it with LANE_UNLOAD "
+            "LANE=lane5, or load it again with its own tool change, which feeds it from where it "
+            "is.")
+
+
+class TestFinishWithTheRecordLost:
+    def test_the_finish_fails_and_loads_nothing(self) -> None:
+        rig = holding(False)
+        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        assert rig.job().result == "failed"
+        assert rig.job().error == ("BMCU_1 no longer holds the record of the parked swap "
+                                   "feed of lane5")
+        assert rig.afc.error.lane_failures == [
+            ("lane5", "parked swap finish failed: BMCU_1 no longer holds the record of the "
+                      f"parked swap feed of lane5\n{LOST}", True)]
+        names = rig.names()
+        assert "unit.engage" not in names
+        assert "afc.move_e_pos" not in names
+        assert "unit.lane_loading" not in names
+        assert rig.new.tool_loaded is False
+
+    def test_a_lane_already_taken_up_is_said_to_be_in_the_gears(self) -> None:
+        rig = holding(False, 4.0)
+        rig.job().engaged = True
+        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        assert rig.afc.error.lane_failures == [
+            ("lane5", "parked swap finish failed: BMCU_1 no longer holds the record of the "
+                      f"parked swap feed of lane5\n{LOST_IN_GEARS}", True)]
+        assert "afc.move_e_pos" not in rig.names()
+
+    def test_a_unit_that_holds_it_loads_as_before(self) -> None:
+        rig = holding(True)
+        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        assert rig.job().result == "ok"
+        assert rig.new.unit_obj.asked == ["lane5"]
+
+    def test_another_failure_says_to_clear_the_lane_first(self) -> None:
+        rig = holding(False)
+        rig.swap._finish_fail(rig.job(), "too cold")
+        assert rig.afc.error.lane_failures == [
+            ("lane5", f"parked swap finish failed: too cold\n{LOST}", True)]
+
+    def test_another_failure_with_the_record_held_is_as_before(self) -> None:
+        rig = holding(True)
+        rig.swap._finish_fail(rig.job(), "too cold")
+        assert rig.afc.error.lane_failures == [
+            ("lane5", "parked swap finish failed: too cold\nlane5 is not set as loaded in "
+                      "extruder2, its filament may be at the toolhead sensor. Once the issue is "
+                      "resolved the tool change for lane5 loads it.", True)]
+
+
+def stopped_with_the_record_lost(holds: bool = False) -> SwapRig:
+    """
+    :param holds: whether lane5's unit still holds the record of its feed
+    :return SwapRig: a rig whose job was cancelled after its feed, the cancel kept for the
+        finish, lane5's unit saying whether it holds the record
+    """
+    rig = holding(holds)
+    job = rig.job()
+    job.phase = "cancelled"
+    job.result = "cancelled"
+    job.error = "cancelled by AFC_PARKED_SWAP_CANCEL"
+    job.report_at_finish = True
+    return rig
+
+
+class TestReportJobFailureRecordLost:
+    def test_at_the_finish_it_is_afcs_lane_error(self) -> None:
+        rig = stopped_with_the_record_lost()
+        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        assert rig.afc.error.lane_failures == [
+            ("lane5", "parked swap cancelled in the background: cancelled by "
+                      f"AFC_PARKED_SWAP_CANCEL\n{LOST}", True)]
+        assert rig.afc.afc_stats.load_errors == [rig.afc]
+        assert rig.logger.messages == []
+
+    def test_in_a_pick_it_is_logged(self) -> None:
+        rig = stopped_with_the_record_lost()
+        rig.swap._report_job_failure(rig.job(), False)
+        assert rig.afc.error.lane_failures == []
+        assert rig.logger.messages == [
+            ("error", "Parked swap on extruder2: parked swap cancelled in the background: "
+                      f"cancelled by AFC_PARKED_SWAP_CANCEL\n{LOST}\nThe tool change under way "
+                      "goes on from this state.")]
+
+    def test_after_a_cancelled_print_it_is_only_logged(self) -> None:
+        rig = stopped_with_the_record_lost()
+        rig.job().print_cancelled = True
+        rig.swap._report_job_failure(rig.job(), True)
+        assert rig.afc.error.lane_failures == []
+        assert rig.afc.afc_stats.load_errors == []
+        assert rig.logger.messages == [
+            ("info", "Parked swap on extruder2: parked swap cancelled in the background: "
+                     f"cancelled by AFC_PARKED_SWAP_CANCEL\n{LOST}")]
+
+    def test_with_the_record_held_no_lane_was_left_half_way(self) -> None:
+        rig = stopped_with_the_record_lost(True)
+        rig.swap._report_job_failure(rig.job(), True)
+        assert rig.afc.error.lane_failures == []
+        assert rig.logger.messages == [
+            ("info", "CHANGE_TOOL_PARKED_FINISH: the parked swap on extruder2 cancelled "
+                     "(cancelled by AFC_PARKED_SWAP_CANCEL) and left no lane half way, the "
+                     "tool change does the swap")]
+
+
+LOST_LOG = ("error", f"Parked swap on extruder2: {LOST}")
+PICKED_CLOSED = closed_log("extruder2 was picked up without CHANGE_TOOL_PARKED_FINISH")
+OTHER_LANE_CLOSED = closed_log("the job prepared lane5 but the finish was asked for lane4")
+OTHER_LANE_SWAP = ("info", "CHANGE_TOOL_PARKED_FINISH: no parked swap to finish for lane4, the "
+                           "tool change does the swap")
+
+
+class TestCloseWithoutFinishRecordLost:
+    def test_a_pick_with_no_finish_says_where_the_lane_is(self) -> None:
+        rig = holding(False)
+        rig.pick(rig.extruder)
+        assert rig.job().result == "cancelled"
+        assert rig.logger.messages == [PICKED_CLOSED, LOST_LOG]
+        assert rig.afc.error.lane_failures == []
+
+    def test_a_pick_with_the_record_held_closes_as_before(self) -> None:
+        rig = holding(True)
+        rig.pick(rig.extruder)
+        assert rig.logger.messages == [PICKED_CLOSED]
+
+    def test_a_pick_on_a_unit_without_the_method_closes_as_before(self) -> None:
+        rig = ready()
+        rig.pick(rig.extruder)
+        assert rig.logger.messages == [PICKED_CLOSED]
+
+    def test_a_finish_for_another_lane_says_where_the_lane_is(self) -> None:
+        rig = holding(False)
+        rig.swap.finish(rig.old, 0.0)  # type: ignore[arg-type]
+        assert rig.job().result == "cancelled"
+        assert rig.logger.messages == [OTHER_LANE_CLOSED, LOST_LOG]
+        assert rig.afc.error.lane_failures == []
+
+    def test_a_finish_for_another_lane_with_the_record_held(self) -> None:
+        rig = holding(True)
+        rig.swap.finish(rig.old, 0.0)  # type: ignore[arg-type]
+        assert rig.logger.messages == [OTHER_LANE_CLOSED, OTHER_LANE_SWAP]
+
+    def test_a_finish_for_another_lane_on_a_unit_without_the_method(self) -> None:
+        rig = ready()
+        rig.swap.finish(rig.old, 0.0)  # type: ignore[arg-type]
+        assert rig.logger.messages == [OTHER_LANE_CLOSED, OTHER_LANE_SWAP]
+
+    @pytest.mark.parametrize("holds", [False, True])
+    def test_the_close_returns_whether_it_said_so(self, holds: bool) -> None:
+        rig = holding(holds)
+        assert rig.swap._close_without_finish(rig.job(), "closed", True) is not holds
+
+
+# A ready job whose head was used without its finish (review finding 5)
+
+STALE_CLOSED = closed_log("extruder2 was used without CHANGE_TOOL_PARKED_FINISH")
+STALE_SWAP = ("info", "CHANGE_TOOL_PARKED_FINISH: no parked swap to finish for lane5, the tool "
+                      "change does the swap")
+
+
+def on_the_shuttle(rig: SwapRig) -> None:
+    """
+    Put extruder2 on the shuttle without the activate event, as a pick the module did not
+    see.
+
+    :param rig: the rig
+    """
+    rig.extruder.park_detector_obj.state = "ACTIVATE"
+
+
+class TestCloseStale:
+    def test_a_lane_past_its_hub_is_pulled_back_in_the_command(self) -> None:
+        rig = occupied()
+        on_the_shuttle(rig)
+        assert rig.swap._active_job("extruder2") is None
+        assert rig.events == UNSTAGE_EVENTS + [LED_EVENT]
+        assert rig.logger.messages == [
+            closed_log("extruder2 was used without CHANGE_TOOL_PARKED_FINISH" + PULLED_BACK)]
+        assert rig.hub.state is False
+
+    def test_the_finish_then_leaves_the_swap_to_the_tool_change(self) -> None:
+        rig = occupied()
+        on_the_shuttle(rig)
+        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        assert rig.logger.messages == [
+            closed_log("extruder2 was used without CHANGE_TOOL_PARKED_FINISH" + PULLED_BACK),
+            STALE_SWAP]
+
+    def test_a_pull_back_that_fails_is_said_and_the_finish_says_no_more(self) -> None:
+        rig = occupied()
+        rig.unit.pull_back_script = None
+        rig.unit.pull_back_result = (False, "jam")
+        on_the_shuttle(rig)
+        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        assert rig.job().error == "lane5 could not be pulled back: jam"
+        assert rig.logger.messages == [
+            ("error", "Parked swap on extruder2: lane5 could not be pulled back: jam. Its "
+                      "filament is past the hub, so a tool change through that hub stops with "
+                      "AFC's hub error until it is pulled back.")]
+
+    def test_a_unit_that_lost_the_record_is_said(self) -> None:
+        rig = holding(False)
+        on_the_shuttle(rig)
+        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        assert rig.logger.messages == [STALE_CLOSED, LOST_LOG]
+
+    def test_the_jobs_own_lane_loaded_since_leaves_nothing_to_clear(self) -> None:
+        rig = occupied()
+        rig.new.tool_loaded = True
+        rig.extruder.lane_loaded = "lane5"
+        assert rig.swap._close_stale(rig.job()) is False
+        assert "unit.pull_back" not in rig.names()
+        assert rig.logger.messages == [STALE_CLOSED]
+
+    def test_another_lane_loaded_since_leaves_the_lane_past_its_hub_where_it_is(self) -> None:
+        rig = occupied()
+        rig.job().gear_fed = 4.0
+        rig.extruder.lane_loaded = "lane4"
+        assert rig.swap._close_stale(rig.job()) is True
+        assert "unit.pull_back" not in rig.names()
+        assert rig.logger.messages == [
+            STALE_CLOSED,
+            ("error", "Parked swap on extruder2: lane4 is loaded in extruder2, so lane5 is left "
+                      f"where it is. {PAST_HUB_GEARS} To clear it, retract it out of the gears "
+                      f"with the extruder first, then {CLEAR_DEFAULT}.")]
+
+    def test_another_lane_loaded_since_with_the_record_lost(self) -> None:
+        rig = holding(False)
+        rig.extruder.lane_loaded = "lane4"
+        assert rig.swap._close_stale(rig.job()) is True
+        assert rig.logger.messages == [
+            STALE_CLOSED,
+            ("error", "Parked swap on extruder2: lane4 is loaded in extruder2, so lane5 is left "
+                      f"where it is. {LOST}")]
+
+    def test_another_lane_loaded_since_with_nothing_left_to_clear(self) -> None:
+        rig = ready()
+        rig.extruder.lane_loaded = "lane4"
+        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        assert rig.logger.messages == [STALE_CLOSED, STALE_SWAP]
+
+
+class TestWaitForJobMarksTheJobAwaited:
+    def test_a_finish_or_a_pick_waiting_marks_it(self) -> None:
+        rig = released()
+        job = rig.job()
+        assert job.awaited is False
+        rig.reactor.on_pause = rig.reactor.run_callbacks
+        rig.swap._wait_for_job(job)
+        assert job.awaited is True
+
+
+class TestHandleActivateExtruderOwnHead:
+    def test_a_pick_of_the_jobs_own_head_is_noted(self) -> None:
+        rig = released()
+        job = rig.job()
+        job.running = True
+        # A wait for the job is already under way, so this pick only notes it
+        job.picked = True
+        rig.pick(rig.extruder)
+        assert (job.own_head_picked, job.other_head_picked) == (True, False)
+
+    def test_a_pick_of_another_head_is_not_the_own_one(self) -> None:
+        rig = released()
+        job = rig.job()
+        job.running = True
+        rig.printer.send_event("extruder:activate_extruder")
+        assert (job.own_head_picked, job.other_head_picked) == (False, True)
