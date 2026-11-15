@@ -1662,7 +1662,12 @@ class afcBMCU(afcUnit):
         # and channels a parked swap method is running on.
         self._parked_swap_held: set[int] = set()
         self._parked_swap_tail: Dict[int, bool] = {}
+        # The pull-back length each prepared channel was given, kept in every RUNTIME_SYNC
+        # this unit sends until the swap ends.
+        self._parked_swap_lengths: Dict[int, float] = {}
         self._parked_swap_aborted: set[int] = set()
+        # What told a channel's parked swap method to stop, when it was not the swap itself.
+        self._parked_swap_stop_cause: Dict[int, str] = {}
         self._parked_swap_running: set[int] = set()
         # Channels whose lane parked_swap_feed left waiting at a head: the lane, its
         # extruder, whether the head's sensor saw it, mm fed, the buffer reading, whether
@@ -1737,13 +1742,19 @@ class afcBMCU(afcUnit):
 
     def _runtime_payload(self, retract_override: Optional[Tuple[int, float]] = None) -> bytes:
         """
-        The RUNTIME_SYNC payload for this unit's settings.
+        The RUNTIME_SYNC payload for this unit's settings. A channel a parked swap prepared
+        keeps the pull-back length it was given: RUNTIME_SYNC sets every channel's length at
+        once and the BMCU takes it at any time (bmcu_protocol.cpp:1520-1560), and it reads a
+        channel's length until its pull-back starts (Motion_control.cpp:2785-2791, 2813), so
+        a move or unload on another channel would otherwise change it.
 
         :param retract_override: (channel, mm) to use for one channel's pull-back length
             instead of unload_retract
         :return bytes: pack_runtime_sync result
         """
         retract = [self.unload_retract] * CHANNELS
+        for held_channel, held_mm in self._parked_swap_lengths.items():
+            retract[held_channel] = held_mm
         if retract_override is not None:
             channel, millimeters = retract_override
             retract[channel] = millimeters
@@ -2550,7 +2561,9 @@ class afcBMCU(afcUnit):
     def eject_lane(self, lane: AFCLane) -> None:
         """
         Pull a lane's filament back into the BMCU until its channel switch releases, so the
-        spool can be taken out. Refused while the lane is in the toolhead.
+        spool can be taken out. Refused while the lane is in the toolhead. A parked swap
+        method running on the lane's channel is stopped first, or the eject refused
+        (_parked_swap_yield).
 
         :param lane: lane to eject
         """
@@ -2562,6 +2575,8 @@ class afcBMCU(afcUnit):
         if lane.tool_loaded:
             self.logger.error(f"BMCU {self.name}: {lane.name} is loaded in the toolhead, run "
                               "TOOL_UNLOAD first")
+            return
+        if not self._parked_swap_yield(channel, f"ejecting {lane.name}"):
             return
         with self._operation():
             try:
@@ -2584,7 +2599,10 @@ class afcBMCU(afcUnit):
 
     def lane_move(self, cur_lane: AFCLane, distance: float, speed_mode: Any) -> None:
         """
-        Move a lane's filament with the BMCU instead of a stepper.
+        Move a lane's filament with the BMCU instead of a stepper. A parked swap method
+        running on the lane's channel is stopped first, or the move refused
+        (_parked_swap_yield); a lane a parked swap left waiting at its head
+        (_parked_swap_waiting) is not moved.
 
         :param cur_lane: the lane
         :param distance: signed distance in mm; positive feeds, negative pulls back
@@ -2595,6 +2613,13 @@ class afcBMCU(afcUnit):
             self.logger.error(f"BMCU {self.name}: not connected for lane_move")
             return
         channel = self._channel(cur_lane)
+        if not self._parked_swap_yield(channel, f"moving {cur_lane.name}"):
+            return
+        if self._parked_swap_waiting(cur_lane):
+            # It would move the filament the finish and the lane's own load then trust.
+            self.logger.error(f"BMCU {self.name}: moving {cur_lane.name} refused. "
+                              f"{self._parked_swap_prestaged_text(cur_lane)}")
+            return
         with self._operation():
             try:
                 if distance > 0:
@@ -2740,7 +2765,8 @@ class afcBMCU(afcUnit):
         :param cur_extruder: extruder the lane loads into
         :return bool: True on a verified load, False on failure
         """
-        self._parked_swap_wait_ended(self._channel(cur_lane))
+        self._parked_swap_wait_ended(self._channel(cur_lane),
+                                     f"the stock load of {cur_lane.name}")
         with self._operation():
             if not self._load_inner(cur_lane, cur_extruder):
                 return False
@@ -2964,7 +2990,8 @@ class afcBMCU(afcUnit):
         :return bool: True on success, False on failure
         """
         afc = self.afc
-        self._parked_swap_wait_ended(self._channel(cur_lane))
+        self._parked_swap_wait_ended(self._channel(cur_lane),
+                                     f"the stock unload of {cur_lane.name}")
         cur_lane.status = AFCLaneState.TOOL_UNLOADING
         with self._operation():
             afc.move_e_pos(-2, cur_extruder.tool_unload_speed, "Quick Pull", wait_tool=False)
@@ -3159,26 +3186,55 @@ class afcBMCU(afcUnit):
             self._parked_swap_held.discard(channel)
             self._release_status_sync()
 
-    def _parked_swap_wait_ended(self, channel: int) -> None:
+    def _parked_swap_wait_ended(self, channel: int, cause: str) -> bool:
         """
-        Before a stock load or unload: a parked swap method still running on the channel
-        is told to stop and waited for, so its stop and its restore of the pull-back
-        length cannot land inside the stock operation. The wait is bounded like
-        BMCU-Klipper's channel stop (manager.py:8997-8998, 10 s).
+        Before a stock load or unload or a hand move of the channel: a parked swap method
+        still running on the channel is told to stop and waited for, so its stop and its
+        restore of the pull-back length cannot land inside the other operation. The wait
+        is bounded like BMCU-Klipper's channel stop (manager.py:8997-8998, 10 s).
 
         :param channel: 0-based channel
+        :param cause: what stops it, for the method's stop reason
+        :return bool: True when nothing runs on the channel any more; False when the method
+            did not end in time
         """
         if channel not in self._parked_swap_running:
-            return
+            return True
         self._parked_swap_aborted.add(channel)
+        self._parked_swap_stop_cause[channel] = cause
         reactor = self.afc.reactor
         deadline = reactor.monotonic() + PARKED_SWAP_STOP_WAIT_S
         while channel in self._parked_swap_running:
             if reactor.monotonic() >= deadline:
                 self.logger.error(f"BMCU {self.name}: the parked swap on channel {channel + 1} "
                                   f"did not stop in {PARKED_SWAP_STOP_WAIT_S:.0f}s")
-                return
+                return False
             reactor.pause(reactor.monotonic() + FEED_POLL_S)
+        return True
+
+    def _parked_swap_yield(self, channel: int, action: str) -> bool:
+        """
+        Before a move of a channel through lane_move or eject_lane (LANE_MOVE, LANE_UNLOAD,
+        and the parked swap's own release moves): a parked swap method running on it is
+        stopped and waited for, as the stock load and unload do (unit_load_lane,
+        unit_unload_lane). A channel the swap only holds, with none of its methods running,
+        is not refused here: the release's own buffer retract on a ramming head comes
+        through lane_move then, and its pull-back length is kept by _runtime_payload. Hand
+        commands in that window are refused by the parked swap module for the whole job.
+
+        :param channel: 0-based channel
+        :param action: what the move does, for the log
+        :return bool: True when the move may run; False when it is refused (logged)
+        """
+        if channel not in self._parked_swap_running:
+            return True
+        self.logger.info(f"BMCU {self.name}: {action} stops the parked swap running on "
+                         f"channel {channel + 1} and waits for it to end")
+        if self._parked_swap_wait_ended(channel, action):
+            return True
+        self.logger.error(f"BMCU {self.name}: {action} refused, the parked swap on channel "
+                          f"{channel + 1} did not end")
+        return False
 
     def _parked_swap_cleanup(self, conn: Optional[BMCUConnection], channel: int) -> None:
         """
@@ -3195,6 +3251,10 @@ class afcBMCU(afcUnit):
         """
         prepared = channel in self._parked_swap_tail
         self._parked_swap_tail.pop(channel, None)
+        self._parked_swap_lengths.pop(channel, None)
+        # Also with the link down: the connection sends this payload when it reconnects.
+        if self._conn is not None:
+            self._conn.runtime_payload = self._runtime_payload()
         if (prepared
             and conn is not None):
             with contextlib.suppress(BMCUError):
@@ -3246,10 +3306,33 @@ class afcBMCU(afcUnit):
 
         :param conn: the link
         :param channel: 0-based channel
-        :return tuple: (False, "stopped")
+        :return tuple: (False, the stop reason)
         """
         self._parked_swap_stop_channel(conn, channel)
-        return False, "stopped"
+        return False, self._parked_swap_stop_reason(channel)
+
+    def _parked_swap_stop_reason(self, channel: int) -> str:
+        """
+        The reason a stopped parked swap method returns: "stopped", naming what stopped it
+        when that was not the swap's own stop test (a hand move, a stock load or unload,
+        AFC_BMCU_STOP).
+
+        :param channel: 0-based channel
+        :return str: the reason
+        """
+        cause = self._parked_swap_stop_cause.get(channel)
+        if cause:
+            return f"stopped by {cause}"
+        return "stopped"
+
+    def _parked_swap_clear_stop(self, channel: int) -> None:
+        """
+        Forget that a channel's parked swap method was told to stop, and why.
+
+        :param channel: 0-based channel
+        """
+        self._parked_swap_aborted.discard(channel)
+        self._parked_swap_stop_cause.pop(channel, None)
 
     def _parked_swap_prepare(self, conn: BMCUConnection, cur_lane: AFCLane, channel: int,
                              pause: bool = True) -> Tuple[bool, str]:
@@ -3277,6 +3360,9 @@ class afcBMCU(afcUnit):
                                 "filament path by hand afterwards.")
         retract_mm = self._unload_length(cur_lane)
         self._parked_swap_tail[channel] = tail_present
+        self._parked_swap_lengths[channel] = retract_mm
+        # Every later restore (runtime_sync() with no payload) keeps this length too.
+        conn.runtime_payload = self._runtime_payload()
         try:
             conn.runtime_sync(self._runtime_payload((channel, retract_mm)))
             conn.set_motion(channel, MOTION_BEFORE_PULL_BACK)
@@ -3330,7 +3416,7 @@ class afcBMCU(afcUnit):
         if conn is None:
             return False, f"BMCU not connected ({self.serial_port})"
         channel = self._channel(cur_lane)
-        self._parked_swap_aborted.discard(channel)
+        self._parked_swap_clear_stop(channel)
         # An unload ends whatever a parked swap had left of this lane at the head.
         self._parked_swap_prestaged.pop(channel, None)
         ok, reason = self._parked_swap_prepare(conn, cur_lane, channel, pause)
@@ -3353,7 +3439,7 @@ class afcBMCU(afcUnit):
         channel = self._channel(cur_lane)
         conn = self._connected()
         if conn is None:
-            self._parked_swap_aborted.discard(channel)
+            self._parked_swap_clear_stop(channel)
             self._parked_swap_cleanup(None, channel)
             return False, f"BMCU not connected ({self.serial_port})"
         self._parked_swap_hold(channel)
@@ -3364,7 +3450,7 @@ class afcBMCU(afcUnit):
                                                      stop)
         finally:
             self._parked_swap_running.discard(channel)
-            self._parked_swap_aborted.discard(channel)
+            self._parked_swap_clear_stop(channel)
             self._parked_swap_cleanup(conn, channel)
 
     def _parked_swap_pull_back_steps(self, conn: BMCUConnection, cur_lane: AFCLane,
@@ -3405,7 +3491,7 @@ class afcBMCU(afcUnit):
                 return self._parked_swap_stopped(conn, channel)
             pulled = self._pull_back(conn, channel, self.unload_timeout, stop, True)
         except BMCUStoppedError:
-            return False, "stopped"
+            return False, self._parked_swap_stop_reason(channel)
         except BMCUError as e:
             self._parked_swap_stop_channel(conn, channel)
             return False, f"BMCU pull-back failed for {name}: {e}"
@@ -3469,7 +3555,7 @@ class afcBMCU(afcUnit):
             return self._parked_swap_feed_steps(conn, cur_lane, cur_extruder, channel, stop)
         finally:
             self._parked_swap_running.discard(channel)
-            self._parked_swap_aborted.discard(channel)
+            self._parked_swap_clear_stop(channel)
             self._parked_swap_release(channel)
 
     def _parked_swap_budget(self, cur_lane: AFCLane) -> float:
@@ -3715,7 +3801,7 @@ class afcBMCU(afcUnit):
             # the record stays, not engaged, for the stock load to continue from or clear.
             record["engaged"] = ok
             self._parked_swap_running.discard(channel)
-            self._parked_swap_aborted.discard(channel)
+            self._parked_swap_clear_stop(channel)
             self._parked_swap_release(channel)
 
     def parked_swap_gripped(self, cur_lane: AFCLane, cur_extruder: AFCExtruder,
@@ -3839,7 +3925,7 @@ class afcBMCU(afcUnit):
             return f"BMCU feed failed for {name}: {e}"
         if stop_seen:
             self._parked_swap_stop_channel(conn, channel)
-            return "stopped"
+            return self._parked_swap_stop_reason(channel)
         if result["reason"] == "no_filament":
             return self._parked_swap_runout(cur_lane, channel, result["measured_mm"])
         # manager.py:12349-12360
@@ -3943,7 +4029,7 @@ class afcBMCU(afcUnit):
             # prestage it was finishing stays: the filament may be at the head.
             self._parked_swap_aborted.add(channel)
             return
-        self._parked_swap_aborted.discard(channel)
+        self._parked_swap_clear_stop(channel)
         if (channel not in self._parked_swap_held
             and channel not in self._parked_swap_tail):
             return
@@ -4141,6 +4227,55 @@ class afcBMCU(afcUnit):
         return at_head
 
     # Calibration
+    def _parked_swap_calibration_refusal(self, lanes: List[AFCLane]) -> str:
+        """
+        Why a calibration must not run on these lanes' channels: a lane a parked swap left
+        waiting at its head (_parked_swap_waiting). Both calibrations move the channel's
+        filament (the buffer calibration on every channel of its mask, the bowden one feeds
+        and pulls back), and the finish or the lane's own load would then trust a prestage
+        that is no longer where the record has it. The BMCU does not refuse it, since the
+        waiting channel is idle with its route EMPTY; it does refuse the buffer calibration
+        of an engaged one, whose route reads LOADED (bmcu_protocol.cpp:1333-1341).
+
+        :param lanes: the lanes the calibration would move
+        :return str: the refusal, empty when no lane is waiting
+        """
+        held = [lane for lane in lanes if self._parked_swap_waiting(lane)]
+        if not held:
+            return ""
+        texts = [self._parked_swap_prestaged_text(lane) for lane in held]
+        return f"BMCU {self.name}: calibration refused. " + " ".join(texts)
+
+    def _parked_swap_waiting(self, lane: AFCLane) -> bool:
+        """
+        Whether a parked swap left the lane prestaged and waiting at its head: its record
+        stands (parked_swap_holds), the BMCU has not taken it up yet (not engaged) and AFC
+        does not have it loaded. An engaged lane is the finish's or a stock load's to move
+        (the finish's buffer check on a ramming head moves it through lane_move), and a
+        loaded one is any loaded lane. A gripped lane is always engaged
+        (parked_swap_gripped), so a waiting one is never in the gears.
+
+        :param lane: the lane
+        :return bool: True while it waits
+        """
+        if not self.parked_swap_holds(lane):
+            return False
+        record = self._parked_swap_prestaged[self._slot_map[lane.name]]
+        return (not record["engaged"]
+                and not lane.tool_loaded)
+
+    def _parked_swap_prestaged_text(self, lane: AFCLane) -> str:
+        """
+        What to do with a lane a parked swap left waiting at its head before a command may
+        move it: finish the swap, or the advice of parked_swap_clear_advice.
+
+        :param lane: a lane _parked_swap_waiting is True for
+        :return str: the text, sentences with their final periods
+        """
+        return (f"{lane.name} is prestaged and waiting at its head for a parked swap. Finish "
+                "it with CHANGE_TOOL_PARKED_FINISH first, or "
+                f"{self.parked_swap_clear_advice(lane)}.")
+
     def calibration_lane_message(self) -> str:
         """
         What UNIT_LANE_CALIBRATION does on a BMCU.
@@ -4153,7 +4288,8 @@ class afcBMCU(afcUnit):
 
     def calibrate_lane(self, cur_lane: AFCLane, tol: float) -> Tuple[bool, str, float]:
         """
-        Run the BMCU's buffer sensor calibration for a lane's channel.
+        Run the BMCU's buffer sensor calibration for a lane's channel. Refused while a
+        parked swap's prestage of the lane stands (_parked_swap_calibration_refusal).
 
         :param cur_lane: lane to calibrate
         :param tol: tolerance (unused)
@@ -4162,6 +4298,9 @@ class afcBMCU(afcUnit):
         conn = self._connected()
         if conn is None:
             return False, "BMCU not connected", 0
+        refusal = self._parked_swap_calibration_refusal([cur_lane])
+        if refusal:
+            return False, refusal, 0
         channel = self._channel(cur_lane)
         with self._operation():
             try:
@@ -4181,6 +4320,8 @@ class afcBMCU(afcUnit):
         """
         Measure afc_bowden_length (hub to toolhead sensor) by feeding until the toolhead
         sensor triggers, then pull the filament back and save the length to the config.
+        Refused while a parked swap's prestage of the lane stands
+        (_parked_swap_calibration_refusal).
 
         :param cur_lane: lane to calibrate
         :param dis: step size (unused; the BMCU feeds in one move)
@@ -4190,6 +4331,9 @@ class afcBMCU(afcUnit):
         conn = self._connected()
         if conn is None:
             return False, "BMCU not connected", 0
+        refusal = self._parked_swap_calibration_refusal([cur_lane])
+        if refusal:
+            return False, refusal, 0
         cur_hub = cur_lane.hub_obj
         if cur_hub is None:
             return False, "Lane has no hub configured", 0
@@ -4377,6 +4521,10 @@ class afcBMCU(afcUnit):
         if mask == 0:
             gcmd.respond_info(f"No lanes on unit {self.name}")
             return
+        refusal = self._parked_swap_calibration_refusal(list(self.lanes.values()))
+        if refusal:
+            gcmd.respond_info(refusal)
+            return
         with self._operation():
             try:
                 op_id = conn.start_auto_calibration(mask)
@@ -4412,6 +4560,8 @@ class afcBMCU(afcUnit):
         # A parked swap waiting on one of these channels must not read the stop as its end,
         # and what a parked swap fed to a head is no longer vouched for.
         self._parked_swap_aborted.update(self._parked_swap_held)
+        for channel in self._parked_swap_held:
+            self._parked_swap_stop_cause[channel] = "AFC_BMCU_STOP"
         self._parked_swap_prestaged.clear()
         try:
             conn.stop_all()

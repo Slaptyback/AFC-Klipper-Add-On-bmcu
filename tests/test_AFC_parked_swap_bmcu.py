@@ -1798,7 +1798,8 @@ class TestStopsDuringThePullBack:
         assert world.status() == {
             "phase": "failed", "outgoing": "lane4", "incoming": "lane5", "result": "failed",
             "feed_position": "docked", "gear_fed": 0.0,
-            "tip_form": "attached", "tip_form_time": 0.0, "error": "pull-back of lane4: stopped"}
+            "tip_form": "attached", "tip_form_time": 0.0,
+            "error": "pull-back of lane4: stopped by AFC_BMCU_STOP"}
         assert world.trace() == [
             ("wire", "SET_MOTION", 0, MOTION_PULL_BACK),
             ("wire", "STOP_ALL"),

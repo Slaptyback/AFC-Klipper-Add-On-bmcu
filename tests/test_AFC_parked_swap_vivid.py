@@ -13,9 +13,11 @@ that a ViViD or the U1's Klipper behaves that way.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import sys
 import types
-from typing import Any, Callable, List
+from pathlib import Path
+from typing import Any, Callable, Dict, List
 
 import pytest
 
@@ -24,13 +26,13 @@ import extras.AFC_parked_swap as swap_module
 from extras.AFC_parked_swap import (
     BUILTIN_ADAPTERS, CUT_SHORT, ENABLE_LEAD, GUARD_RETRIES, HUB_ATTEMPTS, LARGE_TIME_OFFSET,
     MOVE_SETTLE, MOVE_WAIT_POLL_S, PRINT_TIME_LEAD, SCHEDULE_DELAY, SCHEDULE_EPS,
-    UNSELECT_DISTANCE, AFCParkedSwap, ParkedStepperMover, ParkedSwapJob, SensorStop,
-    mcu_endstop_class,
+    STOP_WAIT_S, UNSELECT_DISTANCE, AFCParkedSwap, ForeignMove, InstanceWrap,
+    ParkedStepperMover, ParkedSwapJob, RegistrySwap, SensorStop, mcu_endstop_class,
 )
 from tests.parked_swap_helpers import (
-    FakeExtruder, FakeGcmd, FakeMcuEndstop, FakeTip, MoverToolhead, VividRig, add_mcu_endstops,
-    forbidden_events, install_mcu_module, klipper_calc_move_time, make_vivid,
-    switch_off_in_move,
+    FakeExtruder, FakeGcmd, FakeLane, FakeMcuEndstop, FakeTip, FakeUnit, MoverToolhead,
+    VividRig, add_mcu_endstops, forbidden_events, install_mcu_module, klipper_calc_move_time,
+    make_vivid, switch_off_in_move,
 )
 
 RELEASE_LOG = ("info", "Parked swap lane1 -> lane2 on extruder3: release")
@@ -1406,8 +1408,10 @@ class TestVividTimeBudget:
                 + chunks_seconds(270.0, 50.0, 400.0, 10.0))
         # The guard's repeats, each at most the longest chunk: 75 mm at 120 mm/s, 50 mm/s^2
         guard = 20 * chunk_seconds(75.0, 120.0, 50.0)
+        # The hand-back's wait for the drive's last switch-off, one lead after its last move
+        hand_back = 2.0 + 0.05 + 0.3 + 0.1
         assert rig.swap._vivid_time_budget(rig.unit) == pytest.approx(
-            selector + pull_back + feed + guard)
+            selector + pull_back + feed + guard + hand_back)
 
     def test_a_lanes_fine_cam_adjustment_is_counted(self, monkeypatch: Any) -> None:
         rig = make_vivid(monkeypatch)
@@ -1434,6 +1438,8 @@ class TestVividTimeBudget:
         distances = [abs(event[2]) for event in rig.events if event[0] == "trapq_append"]
         from_moves = sum(2.0 + 0.05 + move_seconds(distance, max(speed, 1e-9), accel) + 0.4
                          for distance, (speed, accel) in zip(distances, speeds))
+        # And the hand-back's wait for the drive's last switch-off, one lead after its move
+        from_moves += 2.0 + 0.05 + 0.4
         took = rig.reactor.now - started
         assert took <= from_moves <= budget
         # While printing, most of a chunk's time is the wait for the toolhead's print time
@@ -2113,15 +2119,16 @@ class TestVividDockedTipForm:
         assert job(rig).tip_form == "docked"
         assert rig.extruder.lane_loaded is None
 
-    def test_in_a_print_the_tip_waits_for_the_next_heads_pick(self, monkeypatch: Any) -> None:
+    def test_in_a_print_the_tip_is_formed_at_once(self, monkeypatch: Any) -> None:
+        # Held from the release, the next pick's switch-off of the drive is held back, so
+        # the tip does not wait for that pick
         rig = docked_vivid(monkeypatch)
         rig.swap.release(rig.new)
         rig.clear()
         pauses = pick_another_head(rig, 3)
         rig.reactor.run_callbacks()
         assert job(rig).phase == "ready", rig.logger.messages
-        assert job(rig).other_head_picked is True
-        assert rig.reactor.pauses[:3] == [0.25, 0.25, 0.25]
+        assert 0.25 not in rig.reactor.pauses
         assert len(pauses) > 3
         # Every tip move and tool_stn_unload with the extruder and the drive in step
         assert rig.moves(rig.extruder.toolhead_extruder.stepper) == VIVID_TIP_MOVES + [-60.0]
@@ -2139,7 +2146,6 @@ class TestVividDockedTipForm:
         rig.clear()
         rig.reactor.run_callbacks()
         assert job(rig).phase == "ready", rig.logger.messages
-        assert job(rig).other_head_picked is False
         assert 0.25 not in rig.reactor.pauses
         assert rig.moves(rig.unit.drive)[:12] == VIVID_TIP_MOVES + [-60.0]
 
@@ -2429,6 +2435,7 @@ def armed(monkeypatch: Any, values: Any = None) -> VividRig:
     add_mcu_endstops(rig, monkeypatch)
     rig.swap.jobs["extruder3"] = ParkedSwapJob("extruder3", rig.extruder, rig.old, rig.new,
                                                "docked")
+    rig.swap.jobs["extruder3"].active_lane = rig.new
     rig.unit.cam = 100.0
     rig.old.tip = -65.0
     rig.clear()
@@ -3059,8 +3066,9 @@ class TestVividTimeBudgetInTheMcu:
         # A repeat after a pick waits for the planned end of the move it repeats: the
         # longest is the load switch's 625 mm at 120 mm/s, 50 mm/s^2
         guard = 20 * chunk_seconds(625.0, 120.0, 50.0)
+        hand_back = 2.0 + 0.05 + 0.3 + 0.1
         assert rig.swap._vivid_time_budget(rig.unit) == pytest.approx(
-            selector + pull_back + feed + guard)
+            selector + pull_back + feed + guard + hand_back)
 
     def test_a_lane_whose_cam_cannot_stop_in_the_mcu_keeps_the_chunks(
             self, monkeypatch: Any) -> None:
@@ -3107,8 +3115,8 @@ class TestDockedBufferInTheMcu:
         # One move as long as the three short ones AFC may make, then tool_stn_unload
         assert rig.moves(rig.unit.drive)[:13] == VIVID_TIP_MOVES + [-30.0, -60.0]
         assert endstop_events(rig)[:2] == [
-            ("endstop.home_start", "buffer_trailing", 16.45, 1.5e-05, 4, 0.0002, True),
-            ("endstop.home_wait", "buffer_trailing", 17.175)]
+            ("endstop.home_start", "buffer_trailing", 16.2, 1.5e-05, 4, 0.0002, True),
+            ("endstop.home_wait", "buffer_trailing", 16.925)]
         assert rig.logger.messages[:2] == [
             BUFFER_LOG,
             ("debug", "Parked swap: lane1 buffer stopped in the MCU 12.00mm after its start, "
@@ -3206,46 +3214,16 @@ class TestDockedBufferInTheMcu:
 
 # Review findings 1, 2 and 6: AFC's own homing of the ViViD, the docked tip's wait, the hand-back
 
-class TestArmedOnlyWhilePrinting:
-    @pytest.mark.parametrize("state", ["paused", "standby"])
-    def test_outside_a_running_print_the_leg_runs_in_chunks(self, monkeypatch: Any,
-                                                            state: str) -> None:
+class TestArmedInAnyPrintState:
+    @pytest.mark.parametrize("state", ["paused", "standby", "printing"])
+    def test_the_leg_stops_in_the_mcu_whatever_the_print_does(self, monkeypatch: Any,
+                                                              state: str) -> None:
+        # AFC's own homing of a held stepper waits for the job instead (`_foreign_move`)
         rig = armed(monkeypatch)
         rig.print_stats.state = state
-        assert hub_leg(rig) == (75.0, "")
-        assert endstop_events(rig) == []
-        assert job(rig).sensor_stops == {
-            "lane2 hub": f"chunks: the printer is {state}, not printing, so AFC may home the "
-                         "unit itself"}
-        assert job(rig).extra_time == pytest.approx(chunks_seconds(75.0 * 21, 50.0, 400.0,
-                                                                   75.0))
-
-    def test_a_pause_ends_the_armed_move_and_the_rest_runs_in_chunks(
-            self, monkeypatch: Any) -> None:
-        rig = armed(monkeypatch)
-        rig.new.tip = -100.0
-        pauses: List[int] = []
-
-        def pause_the_print() -> None:
-            pauses.append(1)
-            if len(pauses) == 6:
-                rig.print_stats.state = "paused"
-                rig.printer.send_event("pause_resume:pause")
-
-        rig.reactor.on_pause = pause_the_print
-        moved, reason = hub_leg(rig)
-        assert reason == ""
-        assert rig.swap.mover.pauses == 1
-        # Ended at the poll at 10.6, 13 mm into the 75 mm move, then chunks of 75 mm
-        assert endstop_events(rig) == [
-            ("endstop.home_start", "lane2_load", 10.3, 1.5e-05, 4, 0.0002, True),
-            ("endstop.home_wait", "lane2_load", 10.6)]
-        assert [move[1] for move in rig.lib.appended] == [75.0, 75.0, 75.0]
-        assert moved == pytest.approx(163.0)
-        assert job(rig).sensor_stops == {"lane2 hub": "chunks: the print was paused"}
-        assert job(rig).extra_time == pytest.approx(chunks_seconds(75.0 * 21 - 13.0, 50.0,
-                                                                   400.0, 75.0))
-        assert rig.vhub.state is True
+        assert hub_leg(rig) == (pytest.approx(66.0), "")
+        assert job(rig).sensor_stops == {"lane2 hub": "mcu"}
+        assert job(rig).extra_time == 0.0
 
 
 class TestVividFeedingTwoHeads:
@@ -3272,29 +3250,6 @@ class TestVividFeedingTwoHeads:
         assert rig.swap._vivid_heads_refusal(rig.unit) == ""
 
 
-class TestDockedTipStopsWaitingForAnotherPick:
-    @pytest.mark.parametrize("flag", ["own_head_picked", "awaited"])
-    def test_its_own_heads_pick_or_a_wait_for_the_job_ends_the_wait(
-            self, monkeypatch: Any, flag: str) -> None:
-        rig = docked_vivid(monkeypatch)
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
-        rig.clear()
-        pauses: List[int] = []
-
-        def note() -> None:
-            pauses.append(1)
-            if len(pauses) == 2:
-                setattr(job(rig), flag, True)
-
-        rig.reactor.on_pause = note
-        rig.reactor.run_callbacks()
-        assert job(rig).phase == "ready", rig.logger.messages
-        assert job(rig).other_head_picked is False
-        # Two polls of the wait, then the tip
-        assert rig.reactor.pauses[:2] == [0.25, 0.25]
-        assert rig.moves(rig.extruder.toolhead_extruder.stepper) == VIVID_TIP_MOVES + [-60.0]
-
-
 class TestDockedBufferHandedBackOnAnError:
     def test_an_error_after_the_armed_move_waits_for_its_planned_end(
             self, monkeypatch: Any) -> None:
@@ -3315,3 +3270,953 @@ class TestDockedBufferHandedBackOnAnError:
         mover = rig.swap.mover
         est = rig.afc.toolhead.mcu.estimated_print_time(rig.reactor.now)
         assert est >= mover.last_end[DRIVE] + MOVE_SETTLE
+
+
+# The guard against a foreign move of a held stepper (interfaces section 13)
+
+def at_pause(rig: VividRig, number: int, action: Callable[[], None]) -> None:
+    """
+    Run an action at one pause of the job, as AFC or Klipper code in another greenlet would
+    while the job waits for a move.
+
+    :param rig: the rig
+    :param number: which pause, from 1
+    :param action: what to run
+    """
+    pauses: List[int] = []
+
+    def hook() -> None:
+        pauses.append(1)
+        if len(pauses) == number:
+            action()
+
+    rig.reactor.on_pause = hook
+
+
+def wrapped(rig: VividRig) -> Dict[str, List[str]]:
+    """
+    :param rig: a ViViD rig
+    :return dict: the methods replaced on each of the ViViD's stepper objects now
+    """
+    targets = {"drive": rig.unit.drive, "selector": rig.unit.selector,
+               "drive_obj": rig.unit.drive_stepper_obj,
+               "selector_obj": rig.unit.selector_stepper_obj}
+    return {name: sorted(attribute for attribute in ("set_trapq", "do_homing_move", "do_enable")
+                         if attribute in vars(target))
+            for name, target in targets.items()}
+
+
+HELD_WRAPS = {"drive": ["set_trapq"], "selector": ["set_trapq"],
+              "drive_obj": ["do_enable", "do_homing_move"],
+              "selector_obj": ["do_enable", "do_homing_move"]}
+NOT_WRAPPED: Dict[str, List[str]] = {"drive": [], "selector": [], "drive_obj": [],
+                                     "selector_obj": []}
+DRIVE_MOVED = "a move of AFC_stepper Vivid_1_drive while the parked swap held it"
+
+
+def foreign_log(cause: str) -> Any:
+    """
+    :param cause: the job's stop cause
+    :return tuple: the log line of a foreign move of the ViViD's steppers
+    """
+    return ("info", f"Parked swap on extruder3: {cause}. It goes on once the job's moves of "
+                    "AFC_stepper Vivid_1_drive, AFC_stepper Vivid_1_selector have ended.")
+
+
+def failed_log(cause: str) -> Any:
+    """
+    :param cause: the job's stop cause
+    :return tuple: the log line of the job's failure
+    """
+    return ("error", "Parked swap on extruder3 failed in the background, the print goes on "
+                     f"until the tool change for lane2: {cause}")
+
+
+class TestHeldWindow:
+    def test_the_vivids_steppers_are_wrapped_while_the_job_moves_them(
+            self, monkeypatch: Any) -> None:
+        rig = released(monkeypatch)
+        seen: List[Any] = []
+        at_pause(rig, 3, lambda: seen.append(wrapped(rig)))
+        rig.reactor.run_callbacks()
+        assert seen == [HELD_WRAPS]
+        assert job(rig).phase == "ready"
+        # The mover's own queue swaps did not count
+        assert rig.logger.messages == [READY_LOG]
+        assert wrapped(rig) == NOT_WRAPPED
+        assert (job(rig).held, job(rig).wraps, rig.swap.mover.claimed) == ({}, [], {})
+
+    @pytest.mark.parametrize("how", ["cancel", "error", "failure"])
+    def test_the_wraps_go_however_the_job_ends(self, monkeypatch: Any, how: str) -> None:
+        rig = released(monkeypatch)
+        if how == "cancel":
+            at_pause(rig, 3, lambda: rig.swap.cmd_AFC_PARKED_SWAP_CANCEL(
+                FakeGcmd()))  # type: ignore[arg-type]
+        elif how == "error":
+            at_pause(rig, 3, lambda: setattr(rig.unit.drive, "generate_raises",
+                                             RuntimeError("Internal error in stepcompress")))
+        else:
+            rig.unit.drive.on_move = None
+        rig.reactor.run_callbacks()
+        assert job(rig).phase in ("cancelled", "failed")
+        assert wrapped(rig) == NOT_WRAPPED
+        assert (job(rig).held, job(rig).wraps, rig.swap.mover.claimed) == ({}, [], {})
+
+    def test_harmless_calls_do_not_count(self, monkeypatch: Any) -> None:
+        rig = released(monkeypatch)
+        drive = rig.unit.drive
+
+        def harmless() -> None:
+            # The same queue again, as set_stepper_kinematics does (stepper.py:189)
+            drive.set_trapq(drive.get_trapq())
+            # No queue, as an unsync does (extruder.py:316)
+            previous = drive.set_trapq(None)
+            drive.trapq = previous
+            # AFC's unsync of a lane that is not synced sets no queue (AFC_stepper.py:325)
+            rig.unit.drive_stepper_obj.unsync_to_extruder()
+
+        at_pause(rig, 3, harmless)
+        rig.reactor.run_callbacks()
+        assert job(rig).phase == "ready"
+        assert rig.logger.messages == [READY_LOG]
+
+    def test_a_stepper_held_once_is_wrapped_once(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        record = ParkedSwapJob("extruder3", rig.extruder, rig.old, rig.new, "docked")
+        rig.swap._hold(record, [rig.unit.drive])
+        rig.swap._hold(record, [rig.unit.drive])
+        # set_trapq, the enable line's two writes, do_homing_move and do_enable
+        assert len(record.wraps) == 5
+        rig.swap._release_holds(record)
+        assert wrapped(rig) == NOT_WRAPPED
+
+    def test_nothing_more_is_held_once_a_foreign_move_has_claimed_the_job(
+            self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        record = ParkedSwapJob("extruder3", rig.extruder, rig.old, rig.new, "docked")
+        record.foreign = DRIVE_MOVED
+        rig.swap._hold(record, [rig.unit.drive])
+        assert (record.held, record.wraps) == ({}, [])
+
+    def test_no_job_no_hold(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        rig.swap._hold(None, [rig.unit.drive])
+        assert wrapped(rig) == NOT_WRAPPED
+
+
+class TestForeignMoveOfAHeldStepper:
+    @pytest.mark.parametrize("trapq", ["force_move_trapq", "extruder3_trapq"])
+    def test_a_new_queue_stops_the_job_and_waits_for_its_moves(self, monkeypatch: Any,
+                                                              trapq: str) -> None:
+        # FORCE_MOVE (force_move.py:81) or a sync to an extruder (extruder.py:324)
+        rig = released(monkeypatch)
+        drive = rig.unit.drive
+        mover = rig.swap.mover
+        seen: List[Any] = []
+
+        def foreign() -> None:
+            previous = drive.set_trapq(trapq)
+            est = rig.afc.toolhead.mcu.estimated_print_time(rig.reactor.now)
+            seen.append((drive.trapq, est >= mover.last_end[DRIVE] + MOVE_SETTLE,
+                         wrapped(rig), dict(mover.claimed)))
+            drive.set_trapq(previous)
+
+        at_pause(rig, 3, foreign)
+        rig.reactor.run_callbacks()
+        assert seen == [(trapq, True, NOT_WRAPPED,
+                         {DRIVE: DRIVE_MOVED, SELECTOR: DRIVE_MOVED})]
+        assert (job(rig).phase, job(rig).error) == ("failed", DRIVE_MOVED)
+        assert rig.logger.messages == [foreign_log(DRIVE_MOVED), failed_log(DRIVE_MOVED)]
+        assert mover.claimed == {}
+
+    def test_a_claimed_stepper_gets_no_more_moves_or_enable_writes(
+            self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        mover = rig.swap.mover
+        mover.claimed[DRIVE] = DRIVE_MOVED
+        with pytest.raises(ForeignMove, match=DRIVE_MOVED):
+            mover.queue_move(rig.unit.drive, 10.0, 50.0, 400.0)
+        with pytest.raises(ForeignMove, match=DRIVE_MOVED):
+            mover.sensor_move(rig.unit.drive, None, 10.0, 50.0, 400.0, True, never)
+        mover.disable_motor(rig.unit.drive)
+        assert rig.events == []
+
+    def test_a_move_still_armed_at_the_bound_is_never_let_through(
+            self, monkeypatch: Any) -> None:
+        rig = released(monkeypatch)
+        mover = rig.swap.mover
+        drive = rig.unit.drive
+        seen: List[Any] = []
+
+        def foreign() -> None:
+            # An armed move that never ends, as a stuck job's would
+            mover.armed.add(DRIVE)
+            start = rig.reactor.now
+            try:
+                drive.set_trapq("force_move_trapq")
+            except Exception as e:
+                seen.append((str(e), rig.reactor.now - start >= STOP_WAIT_S, drive.trapq))
+            mover.armed.discard(DRIVE)
+
+        at_pause(rig, 3, foreign)
+        rig.reactor.run_callbacks()
+        refusal = ("a move of AFC_stepper Vivid_1_drive, AFC_stepper Vivid_1_selector is still "
+                   "armed on a sensor 10s past its planned end, so the move that would arm it "
+                   "again is refused")
+        assert seen == [(refusal, True, "AFC_stepper Vivid_1_drive_own_trapq")]
+        assert ("error", f"Parked swap: {refusal}") in rig.logger.messages
+        assert job(rig).error == DRIVE_MOVED
+
+    def test_a_planned_end_that_keeps_moving_is_waited_for_up_to_the_bound(
+            self, monkeypatch: Any) -> None:
+        rig = released(monkeypatch)
+        mover = rig.swap.mover
+        drive = rig.unit.drive
+        clock = rig.afc.toolhead.mcu
+        seen: List[float] = []
+        moving: List[bool] = [False]
+
+        def later() -> None:
+            # Something keeps scheduling the line further ahead while the foreign call waits
+            if moving[0]:
+                mover.line_time[DRIVE] = clock.estimated_print_time(rig.reactor.now) + 5.0
+
+        def foreign() -> None:
+            moving[0] = True
+            rig.reactor.on_pause = later
+            start = rig.reactor.now
+            previous = drive.set_trapq("force_move_trapq")
+            moving[0] = False
+            seen.append(rig.reactor.now - start)
+            drive.set_trapq(previous)
+
+        at_pause(rig, 3, foreign)
+        rig.reactor.run_callbacks()
+        assert seen[0] >= STOP_WAIT_S
+        assert ("error", "Parked swap: the moves of AFC_stepper Vivid_1_drive, AFC_stepper "
+                         "Vivid_1_selector did not end within 10s of their planned ends, the "
+                         "foreign move goes on") in rig.logger.messages
+
+    def test_a_wrap_someone_replaced_is_left_with_a_warning(self, monkeypatch: Any) -> None:
+        rig = released(monkeypatch)
+        theirs = rig.unit.drive.set_trapq
+        at_pause(rig, 3, lambda: setattr(rig.unit.drive, "set_trapq", theirs))
+        rig.reactor.run_callbacks()
+        assert vars(rig.unit.drive)["set_trapq"] is theirs
+        assert ("warning", "AFC_parked_swap: set_trapq of AFC_stepper Vivid_1_drive was "
+                           "replaced while the parked swap held it, it is left as it is") \
+            in rig.logger.messages
+
+
+class TestForeignHomingDuringAnArmedMove:
+    def test_the_job_disarms_and_hands_back_before_afcs_homing_runs(
+            self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch, green=True)
+        add_mcu_endstops(rig, monkeypatch)
+        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.clear()
+        seen: List[Any] = []
+
+        def prep(eventtime: float) -> None:
+            # A spool put into lane1 while the pull-back is armed: AFC's prep homes the cam
+            # (AFC_vivid.py:244, 209)
+            rig.reactor.pause(rig.reactor.now + 1.0)
+            seen.append(set(rig.swap.mover.armed))
+            seen.append(rig.unit.selector_stepper_obj.do_homing_move(10.0, 50.0, 400.0,
+                                                                    "lane1_selector"))
+            est = rig.afc.toolhead.mcu.estimated_print_time(rig.reactor.now)
+            seen.append(est >= rig.swap.mover.last_end[DRIVE] + MOVE_SETTLE)
+
+        rig.reactor.register_callback(prep)
+        rig.reactor.run_callbacks()
+        homing = "a homing move of Vivid_1_selector while the parked swap held it"
+        assert seen == [{DRIVE}, (True, 10.0), True]
+        # The job ended its armed move at its next poll, AFC's homing ran after
+        assert [event for event in rig.events if event[0].startswith(("endstop", "afc_stepper"))] \
+            == [("endstop.home_start", "lane1_load", 10.3, 1.5e-05, 4, 8.3333e-05, False),
+                ("endstop.home_wait", "lane1_load", 11.1),
+                ("afc_stepper.do_homing_move", "Vivid_1_selector", 10.0, "lane1_selector",
+                 True)]
+        assert (job(rig).phase, job(rig).error) == ("failed", homing)
+        assert rig.logger.messages == [foreign_log(homing), failed_log(homing)]
+        assert wrapped(rig) == NOT_WRAPPED
+
+
+class TestDoEnableOfAHeldStepper:
+    def test_afcs_switch_off_is_held_back_and_made_at_the_hand_back(
+            self, monkeypatch: Any) -> None:
+        rig = released(monkeypatch)
+        drive = rig.unit.drive
+        owner = rig.unit.drive_stepper_obj
+        seen: List[Any] = []
+
+        def pick() -> None:
+            # AFC's pick of another head switches every lane off, once per lane
+            # (AFC_functions.py:668-672): two ViViD lanes, two calls on one drive
+            owner.do_enable(False)
+            owner.do_enable(False)
+            seen.append(drive.enable.enabled)
+
+        at_pause(rig, 3, pick)
+        rig.reactor.run_callbacks()
+        # Not written in the pick: the job's move goes on, uncut
+        assert seen == [True]
+        assert job(rig).phase == "ready"
+        assert [event for event in rig.events if event[0] == "afc_stepper.do_enable"] == []
+        assert rig.logger.messages[:2] == [
+            ("debug", "Parked swap: AFC's do_enable(False) of Vivid_1_drive is held back while "
+                      "the parked swap on extruder3 holds it")] * 2
+        # The drive is off after the job, as AFC's pick asked
+        assert drive.enable.enabled is False
+        assert owner.do_enable.__func__ is type(owner).do_enable  # type: ignore[attr-defined]
+
+    def test_the_active_heads_loaded_lane_is_left_on(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        record = ParkedSwapJob("extruder3", rig.extruder, rig.old, rig.new, "docked")
+        drive = rig.unit.drive
+        rig.swap._hold(record, [drive])
+        rig.unit.drive_stepper_obj.do_enable(False)
+        rig.afc.function.current_lane = rig.old
+        rig.swap._release_holds(record)
+        assert drive.enable.enabled is True
+        assert [event for event in rig.events if event[0] == "motor_disable"] == []
+
+    def test_its_selectors_held_back_switch_off_too(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        record = ParkedSwapJob("extruder3", rig.extruder, rig.old, rig.new, "docked")
+        selector = rig.unit.selector
+        rig.swap._hold(record, [selector])
+        rig.unit.selector_stepper_obj.do_enable(False)
+        rig.afc.function.current_lane = FakeLane(rig.events, "lane7",
+                                                 FakeUnit(rig.events, "Other_1", "Plain"),
+                                                 rig.extruder, None)
+        rig.swap._release_holds(record)
+        assert selector.enable.enabled is False
+
+    def test_after_a_foreign_move_nothing_is_written(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        record = ParkedSwapJob("extruder3", rig.extruder, rig.old, rig.new, "docked")
+        drive = rig.unit.drive
+        rig.swap._hold(record, [drive])
+        rig.unit.drive_stepper_obj.do_enable(False)
+        record.foreign = DRIVE_MOVED
+        rig.swap._release_holds(record)
+        assert drive.enable.enabled is True
+
+    def test_outside_a_held_window_afcs_write_goes_through(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        drive = rig.unit.drive
+        rig.unit.drive_stepper_obj.write_time = lambda: 20.0
+        rig.unit.drive_stepper_obj.do_enable(False)
+        assert drive.enable.enabled is False
+
+
+class TestForeignEnableWriteOfAHeldStepper:
+    @pytest.mark.parametrize("enable", [False, True])
+    def test_it_stops_the_job_and_is_written_after_the_modules_last_change(
+            self, monkeypatch: Any, enable: bool) -> None:
+        # M84 / M18 / the idle timeout (motor_off), SET_STEPPER_ENABLE, or FORCE_MOVE's
+        # _force_enable (force_move.py:56-64)
+        rig = released(monkeypatch)
+        drive = rig.unit.drive
+        mover = rig.swap.mover
+        clock = rig.afc.toolhead.mcu
+        seen: List[Any] = []
+
+        def write() -> None:
+            now = clock.estimated_print_time(rig.reactor.now)
+            if enable:
+                # Its line off first, as a write that changes something
+                drive.enable.enabled = False
+                drive.enable.motor_enable(now)
+            else:
+                drive.enable.motor_disable(now)
+            seen.append(drive.enable.line >= mover.line_time[DRIVE])
+
+        at_pause(rig, 3, write)
+        rig.reactor.run_callbacks()
+        cause = "an enable write of AFC_stepper Vivid_1_drive while the parked swap held it"
+        assert seen == [True]
+        assert (job(rig).phase, job(rig).error) == ("failed", cause)
+        assert rig.logger.messages[0] == (
+            "info", f"Parked swap on extruder3: {cause}. It is written after the job's last "
+                    "change on that line.")
+        assert rig.swap.mover.claimed == {}
+
+    def test_a_write_that_changes_nothing_passes(self, monkeypatch: Any) -> None:
+        rig = released(monkeypatch)
+        drive = rig.unit.drive
+        at_pause(rig, 3, lambda: drive.enable.motor_enable(0.0))
+        rig.reactor.run_callbacks()
+        assert job(rig).phase == "ready"
+
+    def test_a_wrapper_kept_after_the_window_calls_the_line_itself(
+            self, monkeypatch: Any) -> None:
+        # Klipper keeps the line's re-enable as a step callback (stepper_enable.py:56, 69)
+        rig = make_vivid(monkeypatch)
+        record = ParkedSwapJob("extruder3", rig.extruder, rig.old, rig.new, "docked")
+        drive = rig.unit.drive
+        rig.swap._hold(record, [drive])
+        kept = drive.enable.motor_disable
+        rig.swap._release_holds(record)
+        kept(20.0)
+        assert drive.enable.enabled is False
+        assert record.foreign == ""
+
+
+def other_unit_lane(rig: VividRig) -> Any:
+    """
+    Add lane7 on another unit, which no job holds.
+
+    :param rig: the rig
+    :return FakeLane: the lane
+    """
+    unit = FakeUnit(rig.events, "Other_1", "Plain")
+    lane = FakeLane(rig.events, "lane7", unit, rig.extruder, None)
+    rig.afc.lanes["lane7"] = lane
+    return lane
+
+
+def register(rig: VividRig, name: str, key: str, values: List[str]) -> List[Any]:
+    """
+    Register an AFC mux command as gcode.py keeps it, each handler recording its calls.
+
+    :param rig: the rig
+    :param name: the registry name
+    :param key: the mux key
+    :param values: its values
+    :return list: the calls the handlers got
+    """
+    calls: List[Any] = []
+    for value in values:
+        rig.gcode.register_mux_command(name, key, value,
+                                       lambda gcmd, value=value: calls.append((name, value)))
+    return calls
+
+
+MUX_CASES = [
+    # LANE_MOVE and LANE_UNLOAD on the lane (AFC.py:410-411)
+    ("LANE_MOVE", "LANE_MOVE", "LANE", "lane2", "lane7", "lane2"),
+    ("LANE_UNLOAD", "LANE_UNLOAD", "LANE", "lane1", "lane7", "lane1"),
+    # AFC_SELECT_LANE on the lane, with show_macros' underscore (AFC_lane.py:346-350,
+    # AFC_functions.py:968)
+    ("AFC_SELECT_LANE", "_AFC_SELECT_LANE", "LANE", "lane2", "lane7", "lane2"),
+    # AFC_UNSELECT_LANE on the unit (AFC_vivid.py:89-91)
+    ("AFC_UNSELECT_LANE", "AFC_UNSELECT_LANE", "UNIT", "Vivid_1", "Other_1", "Vivid_1"),
+]
+
+
+def refused(command: str, what: str, doing: str = "pulling lane1 back") -> Any:
+    """
+    :param command: the command
+    :param what: the lane or unit
+    :param doing: what the job is doing
+    :return tuple: AFC's error event of its refusal
+    """
+    return ("error.AFC_error", f"{command} for {what} is refused: the parked swap on extruder3 "
+                               f"is {doing} in the background. Wait for it to end "
+                               "(AFC_PARKED_SWAP_STATUS), or stop it with "
+                               f"AFC_PARKED_SWAP_CANCEL, then run {command} again.", False)
+
+
+class TestAfcCommandsRefusedForAHeldUnit:
+    @pytest.mark.parametrize("command, name, key, held, other, label", MUX_CASES)
+    def test_a_mux_command_for_the_held_unit_is_refused(self, monkeypatch: Any, command: str,
+                                                        name: str, key: str, held: str,
+                                                        other: str, label: str) -> None:
+        rig = make_vivid(monkeypatch)
+        other_unit_lane(rig)
+        calls = register(rig, name, key, [held, other])
+        table = rig.gcode.mux_commands[name][1]
+        originals = dict(table)
+        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.clear()
+
+        def run() -> None:
+            table[held](FakeGcmd(**{key: held}))
+            table[other](FakeGcmd(**{key: other}))
+
+        at_pause(rig, 3, run)
+        rig.reactor.run_callbacks()
+        assert calls == [(name, other)]
+        assert [event for event in rig.events if event[0] == "error.AFC_error"] == [
+            refused(command, label)]
+        # Put back once the job ends
+        assert table == originals
+        assert job(rig).phase == "ready"
+
+    def test_afc_lane_reset_for_a_held_lane_is_refused(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        other_unit_lane(rig)
+        calls: List[Any] = []
+
+        def reset(gcmd: Any) -> None:
+            calls.append(gcmd.get("LANE"))
+
+        handlers = rig.gcode.ready_gcode_handlers
+        handlers["AFC_LANE_RESET"] = reset
+        # AFC_RESET is a prompt, which is left alone (AFC_functions.py:2467-2511)
+        handlers["AFC_RESET"] = calls.append
+        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.clear()
+        seen: List[Any] = []
+
+        def run() -> None:
+            seen.append(handlers["AFC_RESET"] == calls.append)
+            handlers["AFC_LANE_RESET"](FakeGcmd(LANE="lane2"))
+            handlers["AFC_LANE_RESET"](FakeGcmd(LANE="lane7"))
+
+        at_pause(rig, 3, run)
+        rig.reactor.run_callbacks()
+        assert seen == [True]
+        assert calls == ["lane7"]
+        assert [event for event in rig.events if event[0] == "error.AFC_error"] == [
+            refused("AFC_LANE_RESET", "lane2")]
+        assert handlers["AFC_LANE_RESET"] is reset
+        assert rig.swap.plain_swaps == {}
+        assert rig.swap.guarded_lanes == {}
+
+    def test_an_entry_someone_replaced_is_left_with_a_warning(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        calls = register(rig, "LANE_MOVE", "LANE", ["lane2"])
+        handlers = rig.gcode.ready_gcode_handlers
+        handlers["AFC_LANE_RESET"] = calls.append
+        table = rig.gcode.mux_commands["LANE_MOVE"][1]
+        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.clear()
+
+        def theirs(gcmd: Any) -> None:
+            calls.append(gcmd)
+
+        def replace() -> None:
+            table["lane2"] = theirs
+            handlers["AFC_LANE_RESET"] = theirs
+
+        at_pause(rig, 3, replace)
+        rig.reactor.run_callbacks()
+        assert (table["lane2"], handlers["AFC_LANE_RESET"]) == (theirs, theirs)
+        assert [message for message in rig.logger.messages if message[0] == "warning"] == [
+            ("warning", "AFC_parked_swap: LANE_MOVE lane2 was replaced in the G-code registry "
+                        "while the parked swap held it, it is left as it is"),
+            ("warning", "AFC_parked_swap: AFC_LANE_RESET was replaced in the G-code registry "
+                        "while the parked swap held it, it is left as it is")]
+
+    def test_the_background_pull_back_holds_the_commands_too(self, monkeypatch: Any) -> None:
+        rig = ready(monkeypatch)
+        calls = register(rig, "LANE_MOVE", "LANE", ["lane2"])
+        table = rig.gcode.mux_commands["LANE_MOVE"][1]
+        original = table["lane2"]
+        rig.swap.cmd_AFC_PARKED_SWAP_CANCEL(FakeGcmd())  # type: ignore[arg-type]
+        at_pause(rig, 2, lambda: table["lane2"](FakeGcmd(LANE="lane2")))
+        rig.reactor.run_callbacks()
+        assert calls == []
+        assert [event for event in rig.events if event[0] == "error.AFC_error"] == [
+            refused("LANE_MOVE", "lane2",
+                    "pulling lane2 back to its unit for the stock tool change")]
+        assert table["lane2"] is original
+
+
+def klippy_gcode() -> Any:
+    """
+    :return module: Klipper's own gcode.py from the fork's klipper checkout
+    """
+    path = Path(__file__).resolve().parents[1] / "klipper" / "klippy" / "gcode.py"
+    spec = importlib.util.spec_from_file_location("klippy_gcode_for_the_guard", path)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class KlippyPrinter:
+    """What Klipper's GCodeDispatch asks of the printer."""
+
+    class Mutex:
+        """The reactor mutex, never contended here."""
+
+        def __enter__(self) -> None:
+            """
+            Take it.
+            """
+
+        def __exit__(self, *args: Any) -> None:
+            """
+            :param args: unused
+            """
+
+    def __init__(self) -> None:
+        """
+        No handlers yet.
+        """
+        self.handlers: Dict[str, Any] = {}
+
+    def get_start_args(self) -> Dict[str, Any]:
+        """
+        :return dict: no debug input
+        """
+        return {}
+
+    def register_event_handler(self, event: str, callback: Any) -> None:
+        """
+        :param event: the event
+        :param callback: its handler
+        """
+        self.handlers[event] = callback
+
+    def get_reactor(self) -> Any:
+        """
+        :return Any: a reactor with a mutex
+        """
+        return types.SimpleNamespace(mutex=KlippyPrinter.Mutex)
+
+    def send_event(self, event: str, *args: Any) -> None:
+        """
+        :param event: the event
+        :param args: its arguments
+        """
+
+    def invoke_shutdown(self, msg: str) -> None:
+        """
+        :param msg: the reason
+        """
+        raise AssertionError(msg)
+
+
+@pytest.mark.skipif(not (Path(__file__).resolve().parents[1] / "klipper" / "klippy"
+                         / "gcode.py").exists(), reason="no klipper checkout")
+class TestTheSwapOnKlippersOwnRegistry:
+    def test_swapped_and_restored_in_klippers_gcode_dispatch(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        other_unit_lane(rig)
+        dispatch = klippy_gcode().GCodeDispatch(KlippyPrinter())
+        calls: List[Any] = []
+        for lane in ("lane2", "lane7"):
+            dispatch.register_mux_command(
+                "LANE_MOVE", "LANE", lane,
+                lambda gcmd: calls.append(("LANE_MOVE", gcmd.get("LANE"), gcmd.get("DISTANCE"))))
+        dispatch.register_command("AFC_LANE_RESET",
+                                  lambda gcmd: calls.append(("AFC_LANE_RESET",
+                                                             gcmd.get("LANE"))))
+        dispatch._handle_ready()
+        before = (dict(dispatch.mux_commands["LANE_MOVE"][1]),
+                  dispatch.ready_gcode_handlers["AFC_LANE_RESET"])
+        rig.swap.gcode = dispatch
+        record = ParkedSwapJob("extruder3", rig.extruder, rig.old, rig.new, "docked")
+        record.doing = "pulling lane1 back"
+        rig.swap._guard_commands(record)
+        for script in ("LANE_MOVE LANE=lane2 DISTANCE=5", "LANE_MOVE LANE=lane7 DISTANCE=5",
+                       "AFC_LANE_RESET LANE=lane1", "AFC_LANE_RESET LANE=lane7"):
+            dispatch.run_script_from_command(script)
+        assert calls == [("LANE_MOVE", "lane7", "5"), ("AFC_LANE_RESET", "lane7")]
+        assert [event for event in rig.events if event[0] == "error.AFC_error"] == [
+            refused("LANE_MOVE", "lane2"), refused("AFC_LANE_RESET", "lane1")]
+        rig.swap._release_commands(record)
+        assert (dict(dispatch.mux_commands["LANE_MOVE"][1]),
+                dispatch.ready_gcode_handlers["AFC_LANE_RESET"]) == before
+        dispatch.run_script_from_command("LANE_MOVE LANE=lane2 DISTANCE=7")
+        assert calls[-1] == ("LANE_MOVE", "lane2", "7")
+
+
+class TestInstanceAndRegistryWraps:
+    def test_an_instance_attribute_that_was_there_is_put_back(self) -> None:
+        target = types.SimpleNamespace(set_trapq=print)
+        wrap = InstanceWrap(target, "set_trapq", "target")
+        wrap.install(len)
+        assert target.set_trapq is len
+        assert wrap.remove() is True
+        assert target.set_trapq is print
+
+    def test_a_class_method_is_uncovered_again(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        drive = rig.unit.drive
+        wrap = InstanceWrap(drive, "set_trapq", "drive")
+        wrap.install(len)
+        assert wrap.remove() is True
+        assert "set_trapq" not in vars(drive)
+
+    def test_a_registry_entry_is_put_back_only_while_it_is_the_wrapper(self) -> None:
+        table: Dict[str, Any] = {"lane2": print}
+        swap = RegistrySwap(table, "lane2", "LANE_MOVE lane2")
+        swap.install(len)
+        table["lane2"] = repr
+        assert swap.restore() is False
+        assert table["lane2"] is repr
+
+
+class TestGuardCorners:
+    def test_a_move_queued_on_a_claimed_stepper_ends_the_job_with_the_cause(
+            self, monkeypatch: Any) -> None:
+        rig = released(monkeypatch)
+        at_pause(rig, 3, lambda: rig.swap.mover.claimed.update({DRIVE: DRIVE_MOVED}))
+        rig.reactor.run_callbacks()
+        assert (job(rig).phase, job(rig).error) == ("failed", DRIVE_MOVED)
+        assert rig.swap.mover.claimed == {}
+
+    def test_a_back_out_of_a_claimed_extruder_fails_the_pull_back_with_the_cause(
+            self, monkeypatch: Any) -> None:
+        rig = ready(monkeypatch, {"gear_feed_distance": 4.0})
+        name = rig.extruder.toolhead_extruder.stepper.get_name()
+        rig.swap.mover.claimed[name] = "a move of extruder3 while the parked swap held it"
+        assert rig.swap._unstage(job(rig)) == "a move of extruder3 while the parked swap held it"
+        assert rig.swap.mover.claimed == {}
+
+    def test_an_extruder_with_no_parked_swap_has_no_job(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        assert rig.swap._job_of(FakeExtruder(rig.events, "extruder9")) is None
+
+    def test_a_plain_command_stays_swapped_while_another_job_holds_a_lane(
+            self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        lane7 = other_unit_lane(rig)
+        handlers = rig.gcode.ready_gcode_handlers
+        handlers["AFC_LANE_RESET"] = print
+        first = ParkedSwapJob("extruder3", rig.extruder, rig.old, rig.new, "docked")
+        second = ParkedSwapJob("extruder9", rig.extruder, lane7, lane7, "docked")
+        rig.swap._guard_commands(first)
+        rig.swap._guard_commands(second)
+        rig.swap._release_commands(first)
+        assert handlers["AFC_LANE_RESET"] is not print
+        assert rig.swap.guarded_lanes == {"lane7": second}
+        rig.swap._release_commands(second)
+        assert handlers["AFC_LANE_RESET"] is print
+
+
+class TestUnitActivity:
+    @pytest.mark.parametrize("busy, text", [
+        ("prep", "AFC's prep of lane1"),
+        (AFCLaneState.HUB_LOADING,
+         "AFC's HUB_LOAD of lane1 (lane1 reads HUB Loading; AFC keeps that status after a "
+         "HUB_LOAD that failed, until AFC_RECOVER_LANE LANE=lane1, taking its filament out or "
+         "loading it again clears it)"),
+        (AFCLaneState.EJECTING,
+         "AFC's eject of lane1 (lane1 reads Ejecting; AFC keeps that status after a "
+         "LANE_UNLOAD that failed, until AFC_RECOVER_LANE LANE=lane1, taking its filament out "
+         "or loading it again clears it)"),
+        (AFCLaneState.CALIBRATING,
+         "AFC's calibration of lane1 (lane1 reads Calibrating; AFC keeps that status after a "
+         "calibration that failed, until AFC_RECOVER_LANE LANE=lane1, taking its filament out "
+         "or loading it again clears it)"),
+    ])
+    def test_an_afc_operation_on_a_lane_of_the_jobs_unit(self, monkeypatch: Any, busy: Any,
+                                                        text: str) -> None:
+        rig = armed(monkeypatch)
+        if busy == "prep":
+            rig.old.prep_active = True  # type: ignore[attr-defined]
+        else:
+            rig.old.status = busy
+        assert rig.swap._unit_activity(job(rig)) == text
+
+    def test_a_foreign_call_let_through_and_still_running(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.swap.mover.foreign_running[DRIVE] = 1
+        assert rig.swap._unit_activity(job(rig)) == f"a foreign move of {DRIVE}"
+
+    def test_another_units_lane_is_not_the_jobs_business(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        other_unit_lane(rig).prep_active = True  # type: ignore[attr-defined]
+        assert rig.swap._unit_activity(job(rig)) == ""
+
+    def test_a_let_through_call_is_counted_while_it_runs(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        seen: List[Any] = []
+        result = rig.swap._let_through(DRIVE, lambda value: seen.append(
+            dict(rig.swap.mover.foreign_running)) or value, 7)
+        assert (result, seen, rig.swap.mover.foreign_running) == (7, [{DRIVE: 1}], {})
+
+
+class TestWaitUnitsFree:
+    def test_until_the_operation_has_ended(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.old.prep_active = True  # type: ignore[attr-defined]
+        at_pause(rig, 3, lambda: setattr(rig.old, "prep_active", False))
+        assert rig.swap._wait_units_free(job(rig)) == ""
+        assert rig.reactor.pauses == [0.25, 0.25, 0.25]
+        assert rig.logger.messages == [
+            ("info", "Parked swap on extruder3: waiting for AFC's prep of lane1 to end")]
+
+    def test_a_stop_ends_the_wait(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.old.prep_active = True  # type: ignore[attr-defined]
+        job(rig).stop_reason = "cancelled by AFC_PARKED_SWAP_CANCEL"
+        assert rig.swap._wait_units_free(job(rig)) == "cancelled by AFC_PARKED_SWAP_CANCEL"
+
+    def test_an_operation_past_the_jobs_budget_fails_it(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.old.prep_active = True  # type: ignore[attr-defined]
+        budget = rig.swap._job_budget(job(rig))
+        assert rig.swap._wait_units_free(job(rig)) == (
+            f"AFC's prep of lane1 did not end within {budget:.0f}s")
+
+    def test_a_job_waits_for_a_prep_before_its_first_move(self, monkeypatch: Any) -> None:
+        rig = released(monkeypatch)
+        rig.old.prep_active = True  # type: ignore[attr-defined]
+        at_pause(rig, 2, lambda: setattr(rig.old, "prep_active", False))
+        rig.reactor.run_callbacks()
+        assert job(rig).phase == "ready"
+        assert rig.logger.messages[0] == (
+            "info", "Parked swap on extruder3: waiting for AFC's prep of lane1 to end")
+        assert rig.reactor.pauses[:2] == [0.25, 0.25]
+
+    def test_before_each_arm(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        job(rig).held[DRIVE] = rig.unit.drive
+        rig.old.prep_active = True  # type: ignore[attr-defined]
+        job(rig).stop_reason = "the printer shut down"
+        assert hub_leg(rig) == (0.0, "the printer shut down")
+        assert endstop_events(rig) == []
+
+
+class TestHoldWaitsForTheUnits:
+    def busy(self, monkeypatch: Any, values: Any = None) -> VividRig:
+        """
+        :param monkeypatch: pytest's monkeypatch
+        :param values: `[AFC_parked_swap]` options
+        :return VividRig: an armed rig whose lane1 is in AFC's prep and whose job was told
+            to stop
+        """
+        rig = armed(monkeypatch, values)
+        rig.old.prep_active = True  # type: ignore[attr-defined]
+        job(rig).stop_reason = "the printer shut down"
+        return rig
+
+    def test_the_pull_back(self, monkeypatch: Any) -> None:
+        rig = self.busy(monkeypatch)
+        assert rig.swap._vivid_pull_back(rig.unit, rig.old, rig.extruder,  # type: ignore[arg-type]
+                                         never) == (False, "the printer shut down")
+
+    def test_the_feed(self, monkeypatch: Any) -> None:
+        rig = self.busy(monkeypatch)
+        assert rig.swap._vivid_feed(rig.unit, rig.new, rig.extruder,  # type: ignore[arg-type]
+                                    never) == (False, "the printer shut down")
+
+    def test_the_feed_into_the_gears(self, monkeypatch: Any) -> None:
+        rig = self.busy(monkeypatch, {"gear_feed_distance": 4.0})
+        rig.new.tip = 400.0
+        assert rig.swap._gear_feed(job(rig)) == "the printer shut down"
+
+    def test_the_back_out(self, monkeypatch: Any) -> None:
+        rig = self.busy(monkeypatch)
+        job(rig).gear_fed = 4.0
+        assert rig.swap._back_out_of_gears(job(rig)) == "the printer shut down"
+
+    def test_the_docked_tip(self, monkeypatch: Any) -> None:
+        rig = self.busy(monkeypatch, {"tip_form": "docked"})
+        rig.printer._objects["AFC_form_tip"] = FakeTip(0.0)
+        assert rig.swap._docked_tip_form(job(rig)) == "the printer shut down"
+
+    def test_a_foreign_move_in_the_pull_back_of_an_unstage_is_its_cause(
+            self, monkeypatch: Any) -> None:
+        rig = ready(monkeypatch)
+        rig.swap.mover.claimed[DRIVE] = DRIVE_MOVED
+        assert rig.swap._unstage(job(rig)) == DRIVE_MOVED
+
+
+class TestWrappersKeptAfterTheWindow:
+    def test_they_call_afc_itself(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        record = ParkedSwapJob("extruder3", rig.extruder, rig.old, rig.new, "docked")
+        owner = rig.unit.drive_stepper_obj
+        rig.swap._hold(record, [rig.unit.drive])
+        homing = owner.do_homing_move
+        enable = owner.do_enable
+        rig.swap._release_holds(record)
+        assert homing(5.0, 50.0, 400.0, "lane1_load") == (True, 5.0)
+        enable(False)
+        assert [event[0] for event in rig.events] == ["afc_stepper.do_homing_move",
+                                                      "afc_stepper.do_enable", "motor_disable"]
+        assert record.foreign == ""
+
+
+class TestGuardReview2:
+    def test_a_homing_refused_at_the_bound_returns_afcs_not_homed(
+            self, monkeypatch: Any) -> None:
+        # From a button callback, as prep homes the cam (AFC_vivid.py:209, 244), a raise
+        # would shut Klipper down
+        rig = released(monkeypatch)
+        mover = rig.swap.mover
+        seen: List[Any] = []
+
+        def prep() -> None:
+            mover.armed.add(DRIVE)
+            seen.append(rig.unit.selector_stepper_obj.do_homing_move(10.0, 50.0, 400.0,
+                                                                    "lane1_selector"))
+            mover.armed.discard(DRIVE)
+
+        at_pause(rig, 3, prep)
+        rig.reactor.run_callbacks()
+        assert seen == [(False, 0.0)]
+        assert ("error", "Parked swap: a move of AFC_stepper Vivid_1_drive, AFC_stepper "
+                         "Vivid_1_selector is still armed on a sensor 10s past its planned "
+                         "end, so the move that would arm it again is refused") \
+            in rig.logger.messages
+        assert "afc_stepper.do_homing_move" not in rig.names()
+
+    def test_a_let_through_call_counts_only_for_its_own_unit(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.swap.mover.foreign_running["AFC_stepper Other_1_drive"] = 1
+        assert rig.swap._unit_activity(job(rig)) == ""
+
+    def test_a_let_through_call_on_the_jobs_head_counts(self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.swap.mover.foreign_running["extruder3"] = 1
+        assert rig.swap._unit_activity(job(rig)) == "a foreign move of extruder3"
+
+    def test_a_lane_left_ejecting_names_itself_in_the_jobs_failure(
+            self, monkeypatch: Any) -> None:
+        rig = armed(monkeypatch)
+        rig.old.status = AFCLaneState.EJECTING
+        budget = rig.swap._job_budget(job(rig))
+        assert rig.swap._wait_units_free(job(rig)) == (
+            "AFC's eject of lane1 (lane1 reads Ejecting; AFC keeps that status after a "
+            "LANE_UNLOAD that failed, until AFC_RECOVER_LANE LANE=lane1, taking its filament "
+            f"out or loading it again clears it) did not end within {budget:.0f}s")
+
+    def test_a_lane_left_hub_loading_refuses_the_release_with_why(
+            self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        rig.new.status = AFCLaneState.HUB_LOADING
+        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        assert rig.logger.messages[0] == (
+            "info", "CHANGE_TOOL_PARKED refused: AFC's HUB_LOAD of lane2 (lane2 reads HUB "
+                    "Loading; AFC keeps that status after a HUB_LOAD that failed, until "
+                    "AFC_RECOVER_LANE LANE=lane2, taking its filament out or loading it again "
+                    "clears it) is under way. The tool change does the swap instead.")
+
+    def test_the_hand_back_waits_for_its_switch_off_before_the_wraps_go(
+            self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        record = ParkedSwapJob("extruder3", rig.extruder, rig.old, rig.new, "docked")
+        drive = rig.unit.drive
+        mover = rig.swap.mover
+        rig.swap._hold(record, [drive])
+        rig.unit.drive_stepper_obj.do_enable(False)
+        rig.swap._release_holds(record)
+        off = [event for event in rig.events if event[0] == "motor_disable"]
+        assert off == [("motor_disable", DRIVE, 10.3)]
+        est = rig.afc.toolhead.mcu.estimated_print_time(rig.reactor.now)
+        assert est >= mover.line_time[DRIVE] + MOVE_SETTLE
+        assert wrapped(rig) == NOT_WRAPPED
+
+    @pytest.mark.parametrize("asked, enabled", [([True], True), ([False, True], True),
+                                                ([True, False], False)])
+    def test_the_last_state_afc_asked_for_is_the_one_made(self, monkeypatch: Any,
+                                                         asked: List[bool],
+                                                         enabled: bool) -> None:
+        rig = make_vivid(monkeypatch)
+        record = ParkedSwapJob("extruder3", rig.extruder, rig.old, rig.new, "docked")
+        drive = rig.unit.drive
+        drive.enable.enabled = False
+        rig.swap._hold(record, [drive])
+        for enable in asked:
+            rig.unit.drive_stepper_obj.do_enable(enable)
+        rig.swap._release_holds(record)
+        assert drive.enable.enabled is enabled
+
+    def test_an_on_for_a_claimed_stepper_is_not_written(self, monkeypatch: Any) -> None:
+        rig = make_vivid(monkeypatch)
+        drive = rig.unit.drive
+        drive.enable.enabled = False
+        rig.swap.mover.claimed[DRIVE] = DRIVE_MOVED
+        rig.swap.mover.enable_motor(drive)
+        assert drive.enable.enabled is False

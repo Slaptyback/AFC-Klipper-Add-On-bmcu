@@ -33,7 +33,8 @@ from extras.AFC_parked_swap import (
 from tests.conftest import MockConfig, MockLogger, MockPrinter
 from tests.parked_swap_helpers import (
     AbleUnit, DockedTipUnit, FakeDeltaTime, FakeEntangleDetect, FakeExtruder, FakeGcmd,
-    FakeHeater, FakeHub, FakeMcuStepper, FakeTip, FakeUnit, FollowerUnit, FollowingUnit,
+    FakeHeater, FakeHub, FakeLane, FakeMcuStepper, FakeTip, FakeUnit, FollowerUnit,
+    FollowingUnit,
     HoldingUnit, SwapConfig, SwapRig, TwoMethodUnit, add_mover, docked_rig, forbidden_events,
     klipper_calc_move_time, make_swap, ready, released, stepper_moves, switch_off_in_move,
 )
@@ -610,7 +611,7 @@ class TestAFCParkedSwapInit:
         assert handlers["klippy:ready"] == [swap._handle_ready]
         assert handlers["klippy:disconnect"] == [swap._handle_disconnect]
         assert handlers["extruder:activate_extruder"] == [swap._handle_activate_extruder]
-        assert handlers["pause_resume:pause"] == [swap._handle_print_pause]
+        assert "pause_resume:pause" not in handlers
 
 
 class TestReadOptions:
@@ -6727,69 +6728,6 @@ BUFFER_FAIL_TEXT = ("Buffer did not become compressed after 2 short moves on the
                     "unloading reliability")
 
 
-class TestHandleActivateExtruderOtherHead:
-    def test_a_running_jobs_docked_head_notes_another_heads_pick(self) -> None:
-        rig = released()
-        add_other_head(rig).park_detector_obj.state = "ACTIVATE"
-        rig.afc.function.toolhead_extruder = "extruder3"
-        rig.printer.send_event("extruder:activate_extruder")
-        assert rig.job().other_head_picked is True
-        assert rig.events == []
-
-    def test_a_job_that_is_not_running_does_not(self) -> None:
-        rig = ready()
-        add_other_head(rig).park_detector_obj.state = "ACTIVATE"
-        rig.afc.function.toolhead_extruder = "extruder3"
-        rig.printer.send_event("extruder:activate_extruder")
-        assert rig.job().other_head_picked is False
-
-    def test_the_jobs_own_head_is_not_another_head(self) -> None:
-        rig = released()
-        job = rig.job()
-        # A second event during the pick's own wait
-        job.picked = True
-        rig.pick(rig.extruder)
-        assert job.other_head_picked is False
-
-
-class TestWaitForOtherPick:
-    def test_a_pick_already_noted(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        rig = follow_rig(monkeypatch)
-        job = docked_job(rig)
-        job.other_head_picked = True
-        assert rig.swap._wait_for_other_pick(job) == ""
-        assert rig.reactor.pauses == []
-
-    def test_until_the_pick_is_noted(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        rig = follow_rig(monkeypatch)
-        job = docked_job(rig)
-        polls: List[int] = []
-
-        def note() -> None:
-            polls.append(1)
-            if len(polls) == 2:
-                job.other_head_picked = True
-
-        rig.reactor.on_pause = note
-        assert rig.swap._wait_for_other_pick(job) == ""
-        assert rig.reactor.pauses == [0.25, 0.25]
-        assert rig.events == []
-
-    def test_a_stop_ends_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        rig = follow_rig(monkeypatch)
-        job = docked_job(rig)
-        job.started_in_print = True
-        rig.print_stats.state = "cancelled"
-        assert rig.swap._wait_for_other_pick(job) == "the print was cancelled"
-
-    def test_the_print_ending_ends_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        rig = follow_rig(monkeypatch)
-        job = docked_job(rig)
-        rig.afc.function.printing = False
-        assert rig.swap._wait_for_other_pick(job) == ""
-        assert rig.reactor.pauses == []
-
-
 class TestDockedBufferRetract:
     def retract(self, rig: SwapRig, attempts: int = 2) -> str:
         """
@@ -7009,27 +6947,19 @@ class TestDockedTipFormMovedInStep:
         assert {call[0] for call in calls} == {("extruder2", "lane_drive")}
         assert rig.reactor.pauses[0] != 0.25
 
-    def test_in_a_print_it_waits_for_the_next_heads_pick(
-            self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_in_a_print_it_starts_at_once_too(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Its steppers are held from the release: the next pick's switch-off of the lane is
+        # held back, so there is no pick to wait for
         rig = follow_rig(monkeypatch)
         job = docked_job(rig)
         job.started_in_print = True
-        polls: List[int] = []
-
-        def pick_later() -> None:
-            polls.append(1)
-            if len(polls) == 3:
-                job.other_head_picked = True
-
-        rig.reactor.on_pause = pick_later
         calls = record_queue(rig, monkeypatch)
         assert rig.swap._docked_tip_form(job) == ""
-        assert rig.reactor.pauses[:3] == [0.25, 0.25, 0.25]
-        # No move before the pick
-        assert calls[0][4] == 3
+        assert calls[0][4] == 0
         assert len(calls) == len(DOCKED_JOB_MOVES)
+        assert 0.25 not in rig.reactor.pauses
 
-    def test_a_stop_while_it_waits_moves_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_a_stop_before_it_moves_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = follow_rig(monkeypatch)
         job = docked_job(rig)
         job.started_in_print = True
@@ -7625,29 +7555,79 @@ class TestCloseStale:
         assert rig.logger.messages == [STALE_CLOSED, STALE_SWAP]
 
 
-class TestWaitForJobMarksTheJobAwaited:
-    def test_a_finish_or_a_pick_waiting_marks_it(self) -> None:
-        rig = released()
-        job = rig.job()
-        assert job.awaited is False
-        rig.reactor.on_pause = rig.reactor.run_callbacks
-        rig.swap._wait_for_job(job)
-        assert job.awaited is True
+class TestBmcuDockedHeadHeld:
+    def test_the_docked_heads_extruder_stepper_is_held_through_the_tip_form(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = docked_rig(monkeypatch)
+        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.clear()
+        stepper = rig.extruder.toolhead_extruder.stepper
+        seen: List[bool] = []
+        rig.reactor.on_pause = lambda: seen.append("set_trapq" in vars(stepper))
+        rig.reactor.run_callbacks()
+        assert seen[0] is True
+        assert rig.job().phase == "ready"
+        assert "set_trapq" not in vars(stepper)
+
+    def test_a_foreign_move_of_it_stops_the_job(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = docked_rig(monkeypatch)
+        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.clear()
+        stepper = rig.extruder.toolhead_extruder.stepper
+        done: List[int] = []
+
+        def sync() -> None:
+            # SYNC_EXTRUDER_MOTION, or FORCE_MOVE of the docked head (extruder.py:324)
+            if not done:
+                done.append(1)
+                previous = stepper.set_trapq("other_trapq")
+                stepper.set_trapq(previous)
+
+        rig.reactor.on_pause = sync
+        rig.reactor.run_callbacks()
+        cause = "a move of extruder2 while the parked swap held it"
+        assert (rig.job().phase, rig.job().error) == ("failed", cause)
+        assert rig.logger.messages[:2] == [
+            ("info", f"Parked swap on extruder2: {cause}. It goes on once the job's moves of "
+                     "extruder2 have ended."),
+            failed_log(cause)]
+        assert "set_trapq" not in vars(stepper)
 
 
-class TestHandleActivateExtruderOwnHead:
-    def test_a_pick_of_the_jobs_own_head_is_noted(self) -> None:
-        rig = released()
-        job = rig.job()
-        job.running = True
-        # A wait for the job is already under way, so this pick only notes it
-        job.picked = True
-        rig.pick(rig.extruder)
-        assert (job.own_head_picked, job.other_head_picked) == (True, False)
+class TestHubLoadRefusedForAHeldBmcuLane:
+    def test_hub_load_of_the_jobs_unit_is_refused_another_units_passes(self) -> None:
+        rig = make_swap()
+        other = FakeLane(rig.events, "lane9", FakeUnit(rig.events, "Other_1", "Plain"),
+                         rig.extruder, None)
+        rig.afc.lanes["lane9"] = other
+        calls: List[str] = []
+        for lane in ("lane5", "lane9"):
+            rig.gcode.register_mux_command("HUB_LOAD", "LANE", lane,
+                                           lambda gcmd, lane=lane: calls.append(lane))
+        table = rig.gcode.mux_commands["HUB_LOAD"][1]
+        originals = dict(table)
 
-    def test_a_pick_of_another_head_is_not_the_own_one(self) -> None:
-        rig = released()
-        job = rig.job()
-        job.running = True
-        rig.printer.send_event("extruder:activate_extruder")
-        assert (job.own_head_picked, job.other_head_picked) == (False, True)
+        def pull_back(lane: Any, extruder: Any, should_stop: Any) -> Tuple[bool, str]:
+            table["lane5"](FakeGcmd(LANE="lane5"))
+            table["lane9"](FakeGcmd(LANE="lane9"))
+            return True, ""
+
+        rig.unit.pull_back_script = pull_back
+        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.reactor.run_callbacks()
+        assert calls == ["lane9"]
+        assert rig.afc.error.afc_errors == [
+            ("HUB_LOAD for lane5 is refused: the parked swap on extruder2 is pulling lane4 "
+             "back in the background. Wait for it to end (AFC_PARKED_SWAP_STATUS), or stop it "
+             "with AFC_PARKED_SWAP_CANCEL, then run HUB_LOAD again.", False)]
+        assert table == originals
+
+
+class TestReleaseRefusedWhileAfcIsBusy:
+    def test_a_prep_of_a_lane_of_the_unit_refuses_the_swap(self) -> None:
+        rig = make_swap()
+        rig.old.prep_active = True  # type: ignore[attr-defined]
+        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        assert rig.logger.messages[0] == refused("AFC's prep of lane4 is under way")
+        assert (rig.job().result, rig.job().error) == ("refused",
+                                                       "AFC's prep of lane4 is under way")

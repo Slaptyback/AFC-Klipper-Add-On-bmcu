@@ -19,6 +19,8 @@ import sys
 import types
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+import greenlet
+
 from extras.AFC_lane import AFCLaneState
 from extras.AFC_parked_swap import AFCParkedSwap
 from tests.conftest import MockConfig, MockLogger, MockPrinter
@@ -78,6 +80,73 @@ class StepReactor:
             self.callbacks.pop(0)(self.now)
 
 
+class GreenReactor(StepReactor):
+    """
+    A reactor whose greenlets run side by side, as Klipper's do (reactor.py:208-215): each
+    callback is a greenlet, and a pause in one lets the others run, the earliest wake time
+    first. A pause outside `run_callbacks` behaves as StepReactor's.
+    """
+
+    def __init__(self, events: List[Event]) -> None:
+        """
+        :param events: the rig's event list
+        """
+        super().__init__(events)
+        # (wake time, order, greenlet) of every greenlet waiting to run
+        self.waiting: List[Tuple[float, int, Any]] = []
+        self.order = 0
+        self.main: Any = None
+
+    def _wake(self, waketime: float, glet: Any) -> None:
+        """
+        :param waketime: when it runs again
+        :param glet: the greenlet
+        """
+        self.order += 1
+        self.waiting.append((waketime, self.order, glet))
+
+    def register_callback(self, callback: Callable[[float], Any],
+                          waketime: Optional[float] = None) -> None:
+        """
+        Start a greenlet; it runs once `run_callbacks` gets to it.
+
+        :param callback: the greenlet body
+        :param waketime: unused
+        """
+        self.events.append(("register_callback",))
+        self._wake(self.now, greenlet.greenlet(lambda: callback(self.now)))
+
+    def pause(self, waketime: float) -> float:
+        """
+        Let the other greenlets run until the wake time.
+
+        :param waketime: when to wake
+        :return float: the clock
+        """
+        current = greenlet.getcurrent()
+        if (self.main is None
+            or current is self.main):
+            return super().pause(waketime)
+        self.pauses.append(round(waketime - self.now, 6))
+        self._wake(waketime, current)
+        self.main.switch()
+        return self.now
+
+    def run_callbacks(self) -> None:
+        """
+        Run every greenlet, the earliest wake time first, until none is left.
+        """
+        self.main = greenlet.getcurrent()
+        try:
+            while self.waiting:
+                self.waiting.sort(key=lambda entry: (entry[0], entry[1]))
+                waketime, _, glet = self.waiting.pop(0)
+                self.now = max(self.now, waketime)
+                glet.switch()
+        finally:
+            self.main = None
+
+
 class ScriptGcode:
     """Gcode dispatch that records every script the module runs."""
 
@@ -92,6 +161,10 @@ class ScriptGcode:
         # script -> exception to raise, or a callable to run when the script is seen
         self.raises: Dict[str, BaseException] = {}
         self.hooks: Dict[str, Callable[[], None]] = {}
+        # Klipper's registry as gcode.py keeps it: a mux command's key and handlers by
+        # value, and the handlers of plain commands once ready
+        self.mux_commands: Dict[str, Tuple[str, Dict[Any, Any]]] = {}
+        self.ready_gcode_handlers: Dict[str, Any] = {}
 
     def register_command(self, name: str, func: Callable[..., Any],
                          desc: Optional[str] = None) -> None:
@@ -102,6 +175,26 @@ class ScriptGcode:
         """
         self.commands[name] = func
         self.descriptions[name] = desc
+
+    def register_mux_command(self, name: str, key: str, value: str,
+                             func: Callable[..., Any]) -> None:
+        """
+        As gcode.register_mux_command, for AFC's commands in the tests: the handler kept by
+        the key's value.
+
+        :param name: command name
+        :param key: the parameter the handlers are chosen by
+        :param value: its value
+        :param func: handler
+        """
+        self.mux_commands.setdefault(name, (key, {}))[1][value] = func
+
+    def _get_extended_params(self, gcmd: Any) -> Any:
+        """
+        :param gcmd: a command whose parameters the fake already holds by name
+        :return Any: the same command
+        """
+        return gcmd
 
     def run_script_from_command(self, script: str) -> None:
         """
@@ -744,6 +837,14 @@ class FakeFunction:
         self.toolhead_extruder: Optional[str] = None
         # The G-code commands Klipper has, as check_macro_present reads them
         self.commands: List[str] = ["SNAPMAKER_PURGE", "AFC_PARKED_SWAP_PURGE"]
+        # The lane loaded in the active head, as get_current_lane_obj reads it
+        self.current_lane: Optional[Any] = None
+
+    def get_current_lane_obj(self) -> Optional[Any]:
+        """
+        :return Any: the lane loaded in the active head, None when it has none
+        """
+        return self.current_lane
 
     def get_current_extruder(self) -> Optional[str]:
         """
@@ -1718,6 +1819,12 @@ class FakeMcuStepper:
         previous, self.trapq = self.trapq, trapq
         return previous
 
+    def get_trapq(self) -> Any:
+        """
+        :return Any: the queue the stepper is on
+        """
+        return self.trapq
+
     def set_position(self, coord: Any) -> None:
         """
         :param coord: new position
@@ -2075,6 +2182,8 @@ class FakeAfcStepper:
         # AFC's endstops of the stepper by name (AFC_stepper.py:709) and its sync state
         self._endstops: Dict[str, Tuple[Any, str]] = {}
         self._synced_to_extruder = False
+        # The print time AFC's enable write lands at, the toolhead's after its dwell
+        self.write_time: Callable[[], float] = lambda: 0.0
         self.xy_park_position: Optional[List[float]] = [200.0, 300.0]
         self.y_idle_position = 260.0
         self.grab_dir = True
@@ -2085,6 +2194,51 @@ class FakeAfcStepper:
         self.max_e_velocity = 120.0
         self.max_e_accel = 1500.0
         self.max_e_dist = 100.0
+
+    def do_homing_move(self, movepos: float, speed: float, accel: float, endstop_spec: str,
+                       triggered: bool = True, check_trigger: bool = True,
+                       assist_active: bool = True) -> Tuple[bool, float]:
+        """
+        AFC's homing move of this stepper, recorded.
+
+        :param movepos: target position
+        :param speed: mm/s
+        :param accel: mm/s^2
+        :param endstop_spec: the endstop
+        :param triggered: home until triggered
+        :param check_trigger: whether a missed trigger is an error
+        :param assist_active: whether the espooler assists
+        :return tuple: homed, distance moved
+        """
+        self.stepper.events.append(("afc_stepper.do_homing_move", self.name, movepos,
+                                    endstop_spec, triggered))
+        return True, movepos
+
+    def do_enable(self, enable: bool) -> None:
+        """
+        AFC's enable write (AFC_stepper.py:270-289): the line changes at the toolhead's
+        print time after a dwell (stepper_enable.py:99-110), which `write_time` gives.
+
+        :param enable: on or off
+        """
+        self.stepper.events.append(("afc_stepper.do_enable", self.name, enable))
+        line = self.stepper.enable
+        if line.enabled == enable:
+            return
+        if enable:
+            line.motor_enable(self.write_time())
+        else:
+            line.motor_disable(self.write_time())
+
+    def unsync_to_extruder(self, update_current: bool = True) -> None:
+        """
+        AFC's unsync (AFC_stepper.py:319-328): the queue changes only while synced.
+
+        :param update_current: unused
+        """
+        if self._synced_to_extruder:
+            self.stepper.set_trapq(None)
+            self._synced_to_extruder = False
 
 
 class VividHub:
@@ -2495,16 +2649,22 @@ def add_mcu_endstops(rig: VividRig, monkeypatch: Any) -> None:
 
 
 def make_vivid(monkeypatch: Any, values: Optional[Dict[str, Any]] = None,
-               append_args: int = 14) -> VividRig:
+               append_args: int = 14, green: bool = False) -> VividRig:
     """
     Build the module through its real __init__ on a ViViD rig.
 
     :param monkeypatch: pytest's monkeypatch
     :param values: `[AFC_parked_swap]` options, `extruders: extruder3` when not given
     :param append_args: argument count of trapq_append
+    :param green: give the rig a GreenReactor, whose greenlets run side by side
     :return VividRig: the rig with `swap` set
     """
     rig = VividRig(monkeypatch, append_args)
+    if green:
+        reactor = GreenReactor(rig.events)
+        rig.reactor = reactor
+        rig.printer._reactor = reactor  # type: ignore[assignment]
+        rig.printer.reactor = reactor  # type: ignore[assignment]
     options: Dict[str, Any] = {"extruders": "extruder3"}
     options.update(values or {})
     make_swap(options, rig)

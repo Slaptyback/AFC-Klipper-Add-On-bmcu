@@ -128,10 +128,9 @@ ENDSTOP_SAMPLE_COUNT = 4
 SENSOR_STOP_MCU = "mcu"
 SENSOR_STOP_CHUNKS = "chunks"
 # How a move armed on a sensor was ended by the host before its end or a trip: the job was
-# told to stop, the motor was switched off under it, or the print was paused
+# told to stop, or the motor was switched off under it
 ENDED_STOPPED = "stopped"
 ENDED_OFF = "off"
-ENDED_PAUSED = "paused"
 # The names AFC's own homing gives a lane stepper's endstops (AFC_stepper.py:507-511)
 ENDSTOP_ALIASES = {"tool": "tool_start", "buffer": "buffer_advance"}
 
@@ -167,6 +166,13 @@ FOREGROUND_FEED_METHOD = "parked_swap_feed_foreground"
 CLEAR_ADVICE_METHOD = "parked_swap_clear_advice"
 HOLDS_METHOD = "parked_swap_holds"
 
+# AFC's commands that move a lane or a unit's steppers, refused for the units a running job
+# holds (interfaces section 13): mux commands on the lane (AFC.py:410-414, AFC_lane.py:346-350),
+# on the unit (AFC_vivid.py:89-91), and plain ones naming the lane (AFC_functions.py:215)
+GUARDED_LANE_COMMANDS = ("LANE_MOVE", "LANE_UNLOAD", "HUB_LOAD", "AFC_SELECT_LANE")
+GUARDED_UNIT_COMMANDS = ("AFC_UNSELECT_LANE",)
+GUARDED_PLAIN_COMMANDS = ("AFC_LANE_RESET",)
+
 # Built-in unit adapters, keyed by the unit's type and then by method name. An adapter is
 # called as adapter(module, unit, *args) with the arguments of the unit method it stands
 # for. The ViViD's are added at the end of this file, so AFC_vivid.py stays untouched.
@@ -188,6 +194,99 @@ def mcu_endstop_class() -> Optional[type]:
     return None
 
 
+class ForeignMove(Exception):
+    """A move the module would make on a stepper a foreign move has claimed from the job."""
+
+
+class InstanceWrap:
+    """
+    One method of one object replaced on that instance for a held window, and put back as
+    it was. An instance attribute shadows the class's method, and every caller of the
+    wrapped methods looks them up on the instance at the call (foreign-move findings 2).
+    """
+
+    def __init__(self, target: Any, attribute: str, label: str) -> None:
+        """
+        Keep what the attribute is now; nothing is replaced until `install`.
+
+        :param target: the object
+        :param attribute: the method's name
+        :param label: what the object is called in a warning
+        """
+        self.target = target
+        self.attribute = attribute
+        self.label = label
+        self.shadowed = attribute in vars(target)
+        self.original: Any = getattr(target, attribute)
+        self.wrapper: Any = None
+        # False once removed: a wrapper someone kept, as Klipper keeps the enable line's
+        # re-enable as a step callback (stepper_enable.py:56, 69), then calls the original
+        self.active = False
+
+    def install(self, wrapper: Callable[..., Any]) -> None:
+        """
+        :param wrapper: what the attribute becomes
+        """
+        self.wrapper = wrapper
+        self.active = True
+        setattr(self.target, self.attribute, wrapper)
+
+    def remove(self) -> bool:
+        """
+        Put the attribute back as it was, only while it is still this wrapper.
+
+        :return bool: False when someone replaced the wrapper since; that is left
+        """
+        self.active = False
+        if vars(self.target).get(self.attribute) is not self.wrapper:
+            return False
+        if self.shadowed:
+            setattr(self.target, self.attribute, self.original)
+        else:
+            delattr(self.target, self.attribute)
+        return True
+
+
+class RegistrySwap:
+    """
+    One entry of Klipper's G-code registry swapped for a held window and put back: a value
+    of a mux command's table (`mux_commands[cmd][1][value]`) or a plain command's handler
+    (`ready_gcode_handlers[cmd]`), as gcode.py stores them (u1-klipper gcode.py:133-177).
+    """
+
+    def __init__(self, table: Dict[Any, Any], key: Any, label: str) -> None:
+        """
+        Keep the entry as it is now; nothing is replaced until `install`.
+
+        :param table: the registry's dict
+        :param key: the entry's key
+        :param label: what the entry is called in a warning
+        """
+        self.table = table
+        self.key = key
+        self.label = label
+        self.original: Any = table[key]
+        self.wrapper: Any = None
+
+    def install(self, wrapper: Callable[..., Any]) -> None:
+        """
+        :param wrapper: what the entry becomes
+        """
+        self.wrapper = wrapper
+        self.table[self.key] = wrapper
+
+    def restore(self) -> bool:
+        """
+        Put the entry back, only while it is still this wrapper.
+
+        :return bool: False when someone replaced the wrapper since; that is left
+        """
+        if self.table.get(self.key) is not self.wrapper:
+            return False
+        self.table[self.key] = self.original
+        return True
+
+
 class SensorMove:
     """How one move armed on a sensor ended (`ParkedStepperMover.sensor_move`)."""
 
@@ -202,8 +301,7 @@ class SensorMove:
         # mm from the start to the trip, and from the trip to where the stepper stopped
         self.to_trip = 0.0
         self.overshoot = 0.0
-        # ENDED_STOPPED, ENDED_OFF or ENDED_PAUSED when the host ended the move early, else
-        # empty
+        # ENDED_STOPPED or ENDED_OFF when the host ended the move early, else empty
         self.ended = ""
         # Print time the motor went off, for ENDED_OFF
         self.off_at = 0.0
@@ -276,8 +374,14 @@ class ParkedStepperMover:
         # MCU down (trsync.c:89-90), and a move queued behind an armed one would be dropped
         # with it on the trip unseen by the host
         self.armed: Set[str] = set()
-        # How many times the print has been paused, which ends every armed move
-        self.pauses = 0
+        # True while the mover swaps a stepper's queue for its own move: the held window's
+        # set_trapq wrapper lets these calls through (`AFCParkedSwap._hold`)
+        self.own_call = False
+        # Steppers a foreign move has claimed from a job, by name, with why: no move of the
+        # module is queued on them until the job's window ends (`AFCParkedSwap._foreign_move`)
+        self.claimed: Dict[str, str] = {}
+        # Foreign calls let through and still running, by stepper name
+        self.foreign_running: Dict[str, int] = {}
 
     def unsupported(self) -> str:
         """
@@ -372,8 +476,12 @@ class ParkedStepperMover:
         """
         enable = self.printer.lookup_object('stepper_enable').lookup_enable(stepper_name)
         if not enable.is_motor_enabled():
-            enable.motor_enable(max(print_time - ENABLE_LEAD, toolhead.print_time,
-                                    self.line_time.get(stepper_name, 0.)))
+            self.own_call = True
+            try:
+                enable.motor_enable(max(print_time - ENABLE_LEAD, toolhead.print_time,
+                                        self.line_time.get(stepper_name, 0.)))
+            finally:
+                self.own_call = False
             return True
         return False
 
@@ -405,6 +513,20 @@ class ParkedStepperMover:
                                                    if event[0] > start]
         return cut or not on
 
+    def enable_motor(self, stepper: Any) -> None:
+        """
+        Switch a stepper's motor on for a time a move could start at, as `_ensure_enabled`
+        switches it on before a move: after the last move and the last change on its line.
+
+        :param stepper: the MCU stepper
+        """
+        name = stepper.get_name()
+        if name in self.claimed:
+            return
+        self._private(name)
+        toolhead = self.printer.lookup_object('toolhead')
+        self._ensure_enabled(toolhead, name, self._schedule_start(toolhead, name))
+
     def disable_motor(self, stepper: Any) -> None:
         """
         Switch a stepper's motor off after its last move, as a stock unload ends with
@@ -416,12 +538,19 @@ class ParkedStepperMover:
         :param stepper: the MCU stepper
         """
         name = stepper.get_name()
+        if name in self.claimed:
+            # A foreign move has the stepper now; its enable line is no longer the job's
+            return
         self._private(name)
         enable = self.printer.lookup_object('stepper_enable').lookup_enable(name)
         if not enable.is_motor_enabled():
             return
         toolhead = self.printer.lookup_object('toolhead')
-        enable.motor_disable(self._schedule_start(toolhead, name))
+        self.own_call = True
+        try:
+            enable.motor_disable(self._schedule_start(toolhead, name))
+        finally:
+            self.own_call = False
 
     def moving(self) -> bool:
         """
@@ -482,7 +611,9 @@ class ParkedStepperMover:
         """
         Put one move of a stepper on its private queue at a given start time and generate
         its steps (ace_bg_swap.py:858-892). Whatever happens in between, the stepper's own
-        queue, kinematics and position are put back.
+        queue, kinematics and position are put back. The swap is marked as the mover's own
+        (`own_call`) for the held window's wrapper, and a stepper a foreign move has claimed
+        is refused (`ForeignMove`).
 
         :param toolhead: the Klipper toolhead, only told that an MCU has moves queued
         :param stepper: the MCU stepper
@@ -493,6 +624,8 @@ class ParkedStepperMover:
         :return tuple: print time of the end, and whether the motor had to be switched on
         """
         name = stepper.get_name()
+        if name in self.claimed:
+            raise ForeignMove(self.claimed[name])
         if name in self.armed:
             error_str = f"a move of {name} was queued while it is armed on a sensor"
             raise ValueError(error_str)
@@ -505,21 +638,25 @@ class ParkedStepperMover:
         trapq, kinematics = self._private(name)
         enabled_now = self._ensure_enabled(toolhead, name, start)
 
-        prev_pos = stepper.get_commanded_position()
-        prev_sk = stepper.set_stepper_kinematics(kinematics)
-        prev_trapq = stepper.set_trapq(trapq)
+        self.own_call = True
         try:
-            stepper.set_position((0., 0., 0.))
-            self.append_wrapper.trapq_append(self.trapq_append_fn, trapq, start, accel_t,
-                                             cruise_t, accel_t, 0., 0., 0., axis_r, 0., 0.,
-                                             0., cruise_v, accel)
-            stepper.generate_steps(end)
-            self.trapq_finalize_moves(trapq, end + LARGE_TIME_OFFSET,
-                                      end + LARGE_TIME_OFFSET)
+            prev_pos = stepper.get_commanded_position()
+            prev_sk = stepper.set_stepper_kinematics(kinematics)
+            prev_trapq = stepper.set_trapq(trapq)
+            try:
+                stepper.set_position((0., 0., 0.))
+                self.append_wrapper.trapq_append(self.trapq_append_fn, trapq, start, accel_t,
+                                                 cruise_t, accel_t, 0., 0., 0., axis_r, 0., 0.,
+                                                 0., cruise_v, accel)
+                stepper.generate_steps(end)
+                self.trapq_finalize_moves(trapq, end + LARGE_TIME_OFFSET,
+                                          end + LARGE_TIME_OFFSET)
+            finally:
+                stepper.set_trapq(prev_trapq)
+                stepper.set_stepper_kinematics(prev_sk)
+                stepper.set_position((prev_pos, 0., 0.))
         finally:
-            stepper.set_trapq(prev_trapq)
-            stepper.set_stepper_kinematics(prev_sk)
-            stepper.set_position((prev_pos, 0., 0.))
+            self.own_call = False
         # Keep the MCU flush running past these steps even when the toolhead is idle
         toolhead.note_mcu_movequeue_activity(end)
         self.last_end[name] = end
@@ -557,10 +694,9 @@ class ParkedStepperMover:
         sensor's endstop is armed with `home_start` (mcu.py:324-335) for the move's start,
         sampled once a step as Klipper's homing samples it (`_calc_endstop_rate`,
         homing.py:51-62), and the move queued in the same reactor step. The wait is the
-        reactor's alone, in short pauses on the trip's completion. A stop request, the
-        motor switched off under the move or a pause of the print (`pauses`) ends it at the
-        next trsync report with `home_wait` at the present time (mcu.py:185-190); `home_wait`
-        always runs, as it
+        reactor's alone, in short pauses on the trip's completion. A stop request or the
+        motor switched off under the move ends it at the next trsync report with
+        `home_wait` at the present time (mcu.py:185-190); `home_wait` always runs, as it
         disarms the endstop and puts the MCU's real position back in the stepper
         (mcu.py:215-224, stepper.py:192-217). The distance is read from the MCU's
         position, the trip point from the stepper's history (stepper.py:166-170). A move
@@ -580,11 +716,12 @@ class ParkedStepperMover:
         """
         toolhead = self.printer.lookup_object('toolhead')
         name = stepper.get_name()
+        if name in self.claimed:
+            raise ForeignMove(self.claimed[name])
         if name in self.armed:
             error_str = f"{name} is already on a move armed on a sensor"
             raise ValueError(error_str)
         result = SensorMove()
-        pauses = self.pauses
         start = self._schedule_start(toolhead, name)
         step_dist = stepper.get_step_dist()
         start_pos = stepper.get_mcu_position()
@@ -609,10 +746,6 @@ class ParkedStepperMover:
                     break
                 if should_stop():
                     result.ended = ENDED_STOPPED
-                    stop_at = max(est, start)
-                    break
-                if self.pauses != pauses:
-                    result.ended = ENDED_PAUSED
                     stop_at = max(est, start)
                     break
                 off = self.off_during(name, start, end)
@@ -650,17 +783,26 @@ class ParkedStepperMover:
         self.wait_end(stop_time + MOVE_SETTLE)
         return result
 
-    def wait_handed_back(self, steppers: List[Any]) -> None:
+    def wait_handed_back(self, steppers: List[Any], lines: bool = False) -> None:
         """
         Wait until every move of these steppers has ended as planned. A move armed on a
         sensor and ended early keeps sending its planned steps, which the MCU drops, and
         the stepper's reset follows them (stepcompress.c:559-568, 808): a move anyone else
         queued for an earlier time would reach the MCU behind the reset and too late. This
-        is waited for before the steppers are left to AFC.
+        is waited for before the steppers are left to AFC. With `lines`, every change
+        scheduled on their enable lines is waited for too, so a write made after can only
+        come after it (mcu.py:394-398).
 
         :param steppers: the MCU steppers
+        :param lines: also wait for the enable lines' last changes
         """
-        self.wait_move(max(self.last_end.get(stepper.get_name(), 0.0) for stepper in steppers))
+        end = 0.0
+        for stepper in steppers:
+            name = stepper.get_name()
+            end = max(end, self.last_end.get(name, 0.0))
+            if lines:
+                end = max(end, self.line_time.get(name, 0.0))
+        self.wait_move(end)
 
     def wait_end(self, end: float) -> None:
         """
@@ -755,16 +897,22 @@ class ParkedSwapJob:
         self.close_reason = ""
         # The outgoing lane's "tool unloaded" light, owed since the background pull-back
         self.led_pending = False
-        # True once another head has been picked up while the job runs
-        self.other_head_picked = False
-        # True once the job's own head has been picked up while the job runs
-        self.own_head_picked = False
-        # True once a finish or a pick has started waiting for the job
-        self.awaited = False
+        # What the background work is doing, for a refused AFC command
+        self.doing = ""
         # How each leg that ends on a sensor stopped: "mcu", or "chunks: " and why
         self.sensor_stops: Dict[str, str] = {}
         # Seconds the job's budget grew by, for legs that fell back to chunks as they ran
         self.extra_time = 0.0
+        # The held window (interfaces section 13): the Klipper steppers the job moves, by
+        # name, the methods wrapped on them, the G-code registry entries swapped, and the
+        # foreign move that claimed them, empty while none has
+        self.held: Dict[str, Any] = {}
+        self.wraps: List[InstanceWrap] = []
+        self.swaps: List[RegistrySwap] = []
+        self.foreign = ""
+        # AFC's own do_enable calls on a held AFC stepper object, held back until the
+        # hand-back: the object and the last state asked for, by its MCU stepper's name
+        self.enable_asked: Dict[str, Tuple[Any, bool]] = {}
 
     def get_status(self) -> Dict[str, Any]:
         """
@@ -846,14 +994,16 @@ class AFCParkedSwap:
 
         self.jobs: Dict[str, ParkedSwapJob] = {}
         self.mover = ParkedStepperMover(self.printer, self.logger)
+        # The lanes whose AFC commands a running job refuses, by name, and the plain
+        # commands swapped for them (`_guard_commands`)
+        self.guarded_lanes: Dict[str, ParkedSwapJob] = {}
+        self.plain_swaps: Dict[str, RegistrySwap] = {}
 
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
         self.printer.register_event_handler("klippy:disconnect", self._handle_disconnect)
         # Sent before the cancel's own CANCEL_PRINT, which waits for the G-code lock this
         # module may hold while it waits for a job (pause_resume.py:43-46)
         self.printer.register_event_handler("pause_resume:cancel", self._handle_print_cancel)
-        # A paused print lets AFC home a unit itself, its prep among others (AFC_lane.py:1369)
-        self.printer.register_event_handler("pause_resume:pause", self._handle_print_pause)
         # The same event AFC's own _handle_activate_extruder is tied to (AFC.py:108)
         self.printer.register_event_handler("extruder:activate_extruder",
                                             self._handle_activate_extruder)
@@ -1301,18 +1451,6 @@ class AFCParkedSwap:
                 self._request_stop(job, "the print was cancelled")
                 self._abort_unit(job.active_lane)
 
-    def _handle_print_pause(self) -> None:
-        """
-        The print is being paused (pause_resume.py:52). AFC's prep refuses to load a lane
-        only while print_stats reads printing (`is_printing`, AFC_lane.py:1369-1372), so in
-        a pause a spool put into another lane of a ViViD homes its drive and its selector
-        (AFC_vivid.py:225-258). A trsync still armed on either then shuts the MCU down
-        ("Can't add signal that is already active", trsync.c:86-90), so every move armed
-        on a sensor is ended at its next poll, and the rest of its leg runs in chunks
-        (`_sensor_leg`). No move is armed again until the print runs (`_sensor_refusal_now`).
-        """
-        self.mover.pauses += 1
-
     def _handle_activate_extruder(self) -> None:
         """
         A head was picked up. The finish command is the only planned pick of a job's head
@@ -1325,17 +1463,6 @@ class AFCParkedSwap:
         for job in list(self.jobs.values()):
             if not job.running:
                 self._flush_leds(job)
-            if (job.running
-                and job.extruder is not None
-                and not job.extruder.on_shuttle()):
-                # Another head: AFC's own handler of this event has run before this one
-                # (registered first, AFC.py:108), so its lanes are off and unsynced
-                job.other_head_picked = True
-            elif (job.running
-                  and job.extruder is not None):
-                # The job's own head: AFC's handler has switched its lanes off and unsynced
-                # them too, none being loaded in it (AFC_functions.py:668-677)
-                job.own_head_picked = True
             if (not job.docked
                 or job.picked
                 or job.extruder is None
@@ -1508,15 +1635,32 @@ class AFCParkedSwap:
         :param job: the job whose incoming lane was fed to the head
         :return str: why the lane could not be pulled back, empty when it was
         """
+        try:
+            return self._unstage_steps(job)
+        finally:
+            self._release_holds(job)
+
+    def _unstage_steps(self, job: ParkedSwapJob) -> str:
+        """
+        The steps of `_unstage`.
+
+        :param job: the job whose incoming lane was fed to the head
+        :return str: why the lane could not be pulled back, empty when it was
+        """
         lane = job.incoming
         job.active_lane = lane
         if job.gear_fed > 0:
-            reason = self._back_out_of_gears(job)
+            try:
+                reason = self._back_out_of_gears(job)
+            except ForeignMove as e:
+                reason = str(e)
             if reason:
                 return reason
         pull_back: Any = self._unit_method(lane.unit_obj, PULL_BACK_METHOD)
         try:
             ok, reason = pull_back(lane, job.extruder, lambda: self._should_stop(job))
+        except ForeignMove as e:
+            ok, reason = False, str(e)
         except Exception as e:
             ok, reason = False, f"unexpected error: {e}"
             self.logger.debug(f"Parked swap: pulling {lane.name} back raised:\n"
@@ -1548,6 +1692,9 @@ class AFCParkedSwap:
         follower = self._unit_method(lane.unit_obj, GEAR_FOLLOWER_METHOD)
         if follower is not None:
             steppers.append(follower(lane))
+        reason = self._hold(job, self._with_selector(lane, steppers))
+        if reason:
+            return reason
         distance = max(job.gear_fed, extruder.tool_stn_unload) + lane.short_move_dis
         self.logger.info(f"Parked swap on {job.key}: backing {lane.name} {distance:.0f}mm out "
                          f"of the gears of {extruder.name}")
@@ -1602,10 +1749,13 @@ class AFCParkedSwap:
 
     def _run_unstage(self, job: ParkedSwapJob) -> None:
         """
-        The greenlet of a background pull-back of a prestaged lane.
+        The greenlet of a background pull-back of a prestaged lane. AFC's commands for its
+        units are refused while it runs (`_guard_commands`).
 
         :param job: the job
         """
+        job.doing = f"pulling {job.incoming.name} back to its unit for the stock tool change"
+        self._guard_commands(job)
         try:
             why = self._unstage(job)
             if why:
@@ -1614,6 +1764,7 @@ class AFCParkedSwap:
                 self._close_ready_job(job, f"{job.close_reason}, {job.incoming.name} was "
                                            "pulled back to its unit")
         finally:
+            self._release_commands(job)
             job.running = False
 
     def _ready_job_stale(self, job: ParkedSwapJob) -> bool:
@@ -2064,6 +2215,10 @@ class AFCParkedSwap:
                         "support"), key
             if self._unit_busy(unit):
                 return f"a parked swap is already running on unit {unit.name}", key
+        record = ParkedSwapJob(key, extruder, outgoing, incoming, FEED_DOCKED)
+        activity = self._unit_activity(record)
+        if activity:
+            return f"{activity} is under way", key
         # What only the unit can say about one of its lanes
         for lane in (outgoing, incoming):
             refusal = self._unit_method(lane.unit_obj, REFUSAL_METHOD)
@@ -2517,6 +2672,10 @@ class AFCParkedSwap:
         if reason:
             return reason
         self._write_out_of_head(job)
+        # The tip form's steppers are held from here, so AFC's handler of the next pick
+        # finds them held: its switch-off of the lane is held back (`_wrap_do_enable`), and
+        # the job forms the tip at once instead of waiting for that pick
+        self._hold(job, self._docked_tip_steppers(job), False)
         return ""
 
     def _dock_leg(self, extruder: AFCExtruder, start: List[float]) -> Tuple[List[float], float]:
@@ -2713,23 +2872,36 @@ class AFCParkedSwap:
 
         :param job: the job
         """
+        self._guard_commands(job)
         try:
-            reason = ""
-            if job.tip_form == TIP_DOCKED:
-                reason = self._docked_tip_form(job)
-            if not reason:
-                reason = self._do_pull_back(job)
-            if (not reason
-                and job.feed_position == FEED_DOCKED):
-                job.phase = PHASE_FEED
-                reason = self._do_feed(job)
+            try:
+                reason = ""
+                if job.tip_form == TIP_DOCKED:
+                    job.doing = (f"forming the tip of {job.outgoing.name} on the docked "
+                                 f"{job.extruder.name}")
+                    reason = self._docked_tip_form(job)
                 if not reason:
-                    job.prestaged = True
-                    reason = self._gear_feed(job)
-        except Exception as e:
-            reason = f"unexpected error: {e}"
-            self.logger.debug(f"Parked swap job on {job.key} raised:\n{traceback.format_exc()}")
-        try:
+                    job.doing = f"pulling {job.outgoing.name} back"
+                    reason = self._do_pull_back(job)
+                if (not reason
+                    and job.feed_position == FEED_DOCKED):
+                    job.phase = PHASE_FEED
+                    job.doing = f"feeding {job.incoming.name} to {job.extruder.name}"
+                    reason = self._do_feed(job)
+                    if not reason:
+                        job.prestaged = True
+                        job.doing = (f"feeding {job.incoming.name} into the gears of "
+                                     f"{job.extruder.name}")
+                        reason = self._gear_feed(job)
+            except ForeignMove as e:
+                # A move of a stepper a foreign move has claimed: its cause is the reason
+                reason = str(e)
+            except Exception as e:
+                reason = f"unexpected error: {e}"
+                self.logger.debug(f"Parked swap job on {job.key} raised:\n"
+                                  f"{traceback.format_exc()}")
+            finally:
+                self._release_holds(job)
             if reason:
                 self._job_fail(job, reason)
             else:
@@ -2737,6 +2909,7 @@ class AFCParkedSwap:
                 self.logger.info(f"Parked swap on {job.key}: background work done, waiting "
                                  f"for CHANGE_TOOL_PARKED_FINISH for {job.incoming.name}")
         finally:
+            self._release_commands(job)
             # Whatever the last write did, the finish must not wait for a job that is over
             job.running = False
 
@@ -2895,6 +3068,9 @@ class AFCParkedSwap:
         steppers = [stepper]
         if follower is not None:
             steppers.append(follower(lane))
+        held = self._hold(job, self._with_selector(lane, steppers))
+        if held:
+            return held
         segment = distance / GEAR_FEED_SEGMENTS
         for _ in range(GEAR_FEED_SEGMENTS):
             if self._should_stop(job):
@@ -2924,13 +3100,15 @@ class AFCParkedSwap:
         sensor check (design 6.8), all on the head's own extruder with the toolhead-free
         move. A BMCU follows by itself in the mode its docked pre-tip set. A unit that names
         its lane's stepper (`parked_swap_gear_follower`, the ViViD's drive) has it moved in
-        step with every move, as AFC syncs the lane for its tip (AFC.py:2285). That stepper
-        is switched off by AFC's handler of the next head's pick (AFC_functions.py:670-677),
-        which comes seconds after the release in a print, so in a print the job waits for
-        that pick first (`_wait_for_other_pick`); a later pick that cuts a move fails the
-        job, as for every tip move. On a ramming toolhead the lane alone takes the buffer
-        back between the tip and `tool_stn_unload`, and there is no sensor check after
-        them, as in AFC's buffer branch (AFC.py:2293-2328, `_docked_buffer_retract`).
+        step with every move, as AFC syncs the lane for its tip (AFC.py:2285). AFC's
+        handler of the next head's pick, seconds after the release in a print, would switch
+        that stepper off (AFC_functions.py:670-677); the steppers are held from the release
+        on (`_release_steps_docked`), so that switch-off is held back until the hand-back and
+        the tip is formed at once. A move still cut under the tip, by anything else, fails
+        the job (`_docked_cut`), as for every tip move. On a ramming toolhead the lane alone
+        takes the buffer back between the tip and `tool_stn_unload`, and there is no sensor
+        check after them, as in AFC's buffer branch (AFC.py:2293-2328,
+        `_docked_buffer_retract`).
         The moves between two pauses are queued in one go, as AFC's tip form queues them
         without waiting (AFC_form_tip.py:60, AFC.py:1178-1193). A pause of the skinny dip
         (AFC_form_tip.py:208, 210) is timed from the end of the move before it: these
@@ -2954,14 +3132,12 @@ class AFCParkedSwap:
         """
         extruder = job.extruder
         lane = job.outgoing
-        steppers: List[Any] = [self._extruder_stepper(extruder)]
-        follower = self._unit_method(lane.unit_obj, GEAR_FOLLOWER_METHOD)
-        if follower is not None:
-            steppers.append(follower(lane))
-            if job.started_in_print:
-                reason = self._wait_for_other_pick(job)
-                if reason:
-                    return reason
+        steppers = self._docked_tip_steppers(job)
+        reason = self._hold(job, steppers)
+        if reason:
+            return reason
+        # The extruder's stepper and the follower's; the selector is only held
+        steppers = steppers[:2]
         detectors = self._entangle_detectors(extruder)
         for detector in detectors:
             detector.skip_entangle_check(True)
@@ -3006,32 +3182,21 @@ class AFCParkedSwap:
             for detector in detectors:
                 detector.skip_entangle_check(False)
 
-    def _wait_for_other_pick(self, job: ParkedSwapJob) -> str:
+    def _docked_tip_steppers(self, job: ParkedSwapJob) -> List[Any]:
         """
-        In a print, wait for the next pick of another head before a lane stepper is moved
-        in step: the engine's next `T<n>` comes right after the release, and AFC's handler
-        of the pick switches that stepper off (AFC_functions.py:670-677). The module's own
-        handler, which runs after AFC's, notes the pick (`_handle_activate_extruder`). A
-        stop ends the wait, and so does the print ending, after which no head is picked.
-        So does a pick of the job's own head, whose handler has done the same, and a finish
-        or a pick that waits for the job (`_wait_for_job`): the waiting command holds the
-        G-code, so no other head is picked before the job ends.
+        The steppers the docked tip form moves: the head's extruder, the lane's stepper of
+        a unit that names it (`parked_swap_gear_follower`, the ViViD's drive), and that
+        unit's selector, which holds the lane the drive moves.
 
-        :param job: the job, its head docked
-        :return str: the stop reason, empty once the job may move the lane
+        :param job: the job
+        :return list: the MCU steppers, the extruder's first, then the follower's
         """
-        while not job.other_head_picked:
-            reason = self._stop_check(job)
-            if reason:
-                return reason
-            if not self.afc.function.in_print():
-                return ""
-            if job.own_head_picked:
-                return ""
-            if job.awaited:
-                return ""
-            self.reactor.pause(self.reactor.monotonic() + JOB_WAIT_POLL_S)
-        return ""
+        lane = job.outgoing
+        steppers: List[Any] = [self._extruder_stepper(job.extruder)]
+        follower = self._unit_method(lane.unit_obj, GEAR_FOLLOWER_METHOD)
+        if follower is None:
+            return steppers
+        return self._with_selector(lane, steppers + [follower(lane)])
 
     def _docked_buffer_retract(self, job: ParkedSwapJob, stepper: Any, distance: float,
                                attempts: int) -> str:
@@ -3435,7 +3600,6 @@ class AFCParkedSwap:
 
         :param job: the running job
         """
-        job.awaited = True
         base = self._job_budget(job)
         start = self.reactor.monotonic()
         while job.running:
@@ -4155,6 +4319,10 @@ class AFCParkedSwap:
                 return moved, "", remaining
             if should_stop():
                 return moved, "stopped", 0.0
+            if sensor.job is not None:
+                reason = self._wait_units_free(sensor.job)
+                if reason:
+                    return moved, reason, 0.0
             refusal = self._sensor_refusal_now(sensor)
             if refusal:
                 self._note_sensor_stop(sensor, f"{SENSOR_STOP_CHUNKS}: {refusal}", remaining,
@@ -4177,11 +4345,6 @@ class AFCParkedSwap:
                 return moved, "", remaining
             if result.ended == ENDED_STOPPED:
                 return moved, "stopped", 0.0
-            if result.ended == ENDED_PAUSED:
-                remaining = max(remaining - result.moved, 0.0)
-                self._note_sensor_stop(sensor, f"{SENSOR_STOP_CHUNKS}: the print was paused",
-                                       remaining, speed, accel, chunk)
-                return moved, "", remaining
             if result.ended == ENDED_OFF:
                 remaining = max(remaining - result.moved, 0.0)
                 offs += 1
@@ -4226,20 +4389,14 @@ class AFCParkedSwap:
     def _sensor_refusal_now(self, sensor: SensorStop) -> str:
         """
         What keeps a leg from stopping in the MCU at the moment it moves (findings 7.2):
-        the print not running, when AFC's prep may home the unit itself (it refuses only
-        while print_stats reads printing, `is_printing`, AFC_lane.py:1369-1372,
-        AFC_functions.py:470-485) and a second trsync on the stepper shuts the MCU down
-        (trsync.c:86-90); its stepper synced to an extruder, whose steps a trip would stop
-        as well; or the endstop's own switch already in the state the leg stops on, on
-        which the MCU would stop at once.
+        its stepper synced to an extruder, whose steps a trip would stop as well; or the
+        endstop's own switch already in the state the leg stops on, on which the MCU would
+        stop at once. A paused or idle printer is no reason: AFC's own homing of a held
+        stepper waits for the job to disarm and hand the stepper back (`_foreign_move`).
 
         :param sensor: the leg's sensor
         :return str: why it moves in chunks, empty when it may stop in the MCU
         """
-        print_stats = self.printer.lookup_object("print_stats")
-        state = print_stats.get_status(self.reactor.monotonic())["state"]
-        if state != "printing":
-            return f"the printer is {state}, not printing, so AFC may home the unit itself"
         owner = sensor.owner
         if getattr(owner, "_synced_to_extruder", False):
             return f"{owner.name} is synced to an extruder"
@@ -4324,6 +4481,605 @@ class AFCParkedSwap:
         """
         found = getattr(owner, "_endstops", {}).get(ENDSTOP_ALIASES.get(key, key), (None, ""))
         return found[0]
+
+    # The guard against a foreign move of a held stepper (interfaces section 13)
+
+    def _job_of(self, extruder: AFCExtruder) -> Optional[ParkedSwapJob]:
+        """
+        :param extruder: an extruder
+        :return ParkedSwapJob: its job record, None when it has none
+        """
+        key = self._extruder_key(extruder)
+        if key is None:
+            return None
+        return self.jobs.get(key)
+
+    def _with_selector(self, lane: Any, steppers: List[Any]) -> List[Any]:
+        """
+        The steppers a job moves for a lane, with its unit's selector when the unit has one:
+        the ViViD's drive moves the lane the cam holds, so the cam is held with it.
+
+        :param lane: the lane
+        :param steppers: the MCU steppers moved
+        :return list: those and the unit's selector stepper
+        """
+        selector = getattr(lane.unit_obj, "selector_stepper_obj", None)
+        if selector is None:
+            return steppers
+        return steppers + [selector.extruder_stepper.stepper]
+
+    def _afc_stepper_of(self, stepper: Any) -> Any:
+        """
+        The AFC stepper object whose MCU stepper this is: a lane's drive or a unit's
+        selector (AFC_lane.py:836-864), where AFC's homing and enable writes enter.
+
+        :param stepper: the MCU stepper
+        :return Any: the AFC stepper object, None for one AFC does not wrap (a head's
+            extruder)
+        """
+        for lane in self.afc.lanes.values():
+            for owner in (getattr(lane, "drive_stepper", None),
+                          getattr(lane.unit_obj, "selector_stepper_obj", None)):
+                if getattr(getattr(owner, "extruder_stepper", None), "stepper", None) is stepper:
+                    return owner
+        return None
+
+    def _hold(self, job: Optional[ParkedSwapJob], steppers: List[Any],
+              wait: bool = True) -> str:
+        """
+        Hold the Klipper steppers a job is about to move, until its window ends
+        (`_release_holds`): on each MCU stepper `set_trapq`, through which every step source
+        passes first (u1-klipper stepper.py:220; AFC_stepper.py:223, 460; force_move.py:81;
+        extruder.py:324), and its enable line's `motor_enable` and `motor_disable`
+        (stepper_enable.py:55-68), which every enable write reaches; on its AFC stepper
+        object `do_homing_move`, which every AFC homing of it enters before Klipper's homing
+        reads its start time and arms (AFC_stepper.py:711-769; homing.py:85-89), and
+        `do_enable`, AFC's own enable writes (AFC_stepper.py:270-289). Before a window opens
+        it waits while the job's units are busy with an AFC operation (`_wait_units_free`).
+        Nothing is held for a job that has none, or once a foreign move has claimed its
+        steppers.
+
+        :param job: the job, None for none
+        :param steppers: the MCU steppers it moves
+        :param wait: False to hold at once, without the wait for the units
+        :return str: why the job must stop, empty once the steppers are held
+        """
+        if (job is None
+            or job.foreign):
+            return ""
+        if wait:
+            reason = self._wait_units_free(job)
+            if reason:
+                return reason
+        for stepper in steppers:
+            name = stepper.get_name()
+            if name in job.held:
+                continue
+            job.held[name] = stepper
+            self._wrap_set_trapq(job, stepper)
+            line = self.printer.lookup_object('stepper_enable').lookup_enable(name)
+            self._wrap_line_write(job, line, name, "motor_enable")
+            self._wrap_line_write(job, line, name, "motor_disable")
+            owner = self._afc_stepper_of(stepper)
+            if owner is None:
+                continue
+            self._wrap_homing(job, owner, name)
+            self._wrap_do_enable(job, owner, name)
+        return ""
+
+    def _wrap_set_trapq(self, job: ParkedSwapJob, stepper: Any) -> None:
+        """
+        The held stepper's `set_trapq`: a call that changes its motion queue is a foreign
+        move, unless it is the mover's own (`own_call`). Putting the current queue back,
+        as `set_stepper_kinematics` does (stepper.py:189), or none, as an unsync does
+        (extruder.py:316), changes nothing that steps.
+
+        :param job: the job
+        :param stepper: the MCU stepper
+        """
+        name = stepper.get_name()
+        wrap = InstanceWrap(stepper, "set_trapq", name)
+
+        def set_trapq(trapq: Any) -> Any:
+            """
+            :param trapq: the new motion queue
+            :return Any: the old one
+            """
+            if (not wrap.active
+                or self.mover.own_call
+                or trapq is None
+                or trapq is stepper.get_trapq()):
+                return wrap.original(trapq)
+            refusal = self._foreign_move(job, f"a move of {name}")
+            if refusal:
+                # Its callers are G-code commands, AFC's moves and syncs, which turn an
+                # error into a G-code error or a pause
+                raise self.printer.command_error(refusal)
+            return self._let_through(name, wrap.original, trapq)
+
+        wrap.install(set_trapq)
+        job.wraps.append(wrap)
+
+    def _wrap_homing(self, job: ParkedSwapJob, owner: Any, name: str) -> None:
+        """
+        The held AFC stepper's `do_homing_move`: the module never calls it, so every call
+        is a foreign homing move. Refused (`_foreign_move`), it returns what AFC's own homing
+        returns when it did not home, `(False, distance)` (AFC_stepper.py:788-797) with no
+        distance moved, instead of raising: prep homes the cam from a button callback
+        (AFC_vivid.py:209, 244), where an error would leave the reactor and shut Klipper
+        down (buttons.py:79-81, klippy.py:515-523). Its callers carry on with it:
+        `select_lane` returns it (AFC_vivid.py:209-220), `AFC_SELECT_LANE` logs that it
+        failed (AFC_unit.py:1112-1117), `home_to` returns it (AFC_stepper.py:846-857) and
+        `move_to` reports it as a short move (AFC_lane.py:1033-1046), after which prep logs
+        that the lane did not reach its load switch (AFC_vivid.py:257-274).
+
+        :param job: the job
+        :param owner: the AFC stepper object
+        :param name: its MCU stepper's name
+        """
+        wrap = InstanceWrap(owner, "do_homing_move", owner.name)
+
+        def do_homing_move(*args: Any, **kwargs: Any) -> Any:
+            """
+            :param args: AFC's arguments
+            :param kwargs: AFC's keyword arguments
+            :return Any: what AFC's homing move returns
+            """
+            if not wrap.active:
+                return wrap.original(*args, **kwargs)
+            if self._foreign_move(job, f"a homing move of {owner.name}"):
+                return False, 0.0
+            return self._let_through(name, wrap.original, *args, **kwargs)
+
+        wrap.install(do_homing_move)
+        job.wraps.append(wrap)
+
+    def _wrap_do_enable(self, job: ParkedSwapJob, owner: Any, name: str) -> None:
+        """
+        The held AFC stepper's `do_enable`. AFC's handler of every pick switches the lanes
+        of other heads off (AFC_functions.py:668-672), once per lane: four ViViD lanes are
+        four calls on one drive. While the stepper is held the module owns its enable line,
+        so the call is held back (logged at debug) and the module sets the last state AFC
+        asked for itself at the hand-back (`_apply_afc_enable`). Held back, the pick
+        neither cuts the job's move nor writes the line out of order.
+
+        :param job: the job
+        :param owner: the AFC stepper object
+        :param name: its MCU stepper's name
+        """
+        wrap = InstanceWrap(owner, "do_enable", owner.name)
+
+        def do_enable(enable: bool) -> Any:
+            """
+            :param enable: AFC's enable
+            :return Any: what AFC's do_enable returns, None when held back
+            """
+            if not wrap.active:
+                return wrap.original(enable)
+            job.enable_asked[name] = (owner, enable)
+            self.logger.debug(f"Parked swap: AFC's do_enable({enable}) of {owner.name} is held "
+                              f"back while the parked swap on {job.key} holds it")
+            return None
+
+        wrap.install(do_enable)
+        job.wraps.append(wrap)
+
+    def _wrap_line_write(self, job: ParkedSwapJob, line: Any, name: str,
+                         attribute: str) -> None:
+        """
+        A write on the held stepper's enable line, one level below AFC: FORCE_MOVE and
+        STEPPER_BUZZ (`_force_enable`, force_move.py:56-64), M84, M18 and the idle timeout
+        (`motor_off`, stepper_enable.py:90-97), SET_STEPPER_ENABLE (`motor_debug_enable`,
+        stepper_enable.py:98-110). One that would change the line is a foreign move: the
+        job is told to stop (`_foreign_enable`), and the write goes on at once, no earlier
+        than just after the module's last change on that line, so it reaches the pin in
+        order. It is not waited for: `motor_off` writes every line with one print time read
+        before its loop, and a wait inside it would leave the later lines' writes in the
+        past. The mover's own writes (`own_call`), and a write that changes nothing, pass.
+
+        :param job: the job
+        :param line: the stepper's enable tracking object
+        :param name: the MCU stepper's name
+        :param attribute: "motor_enable" or "motor_disable"
+        """
+        wrap = InstanceWrap(line, attribute, name)
+        enable = attribute == "motor_enable"
+
+        def write(print_time: float) -> Any:
+            """
+            :param print_time: when the caller wants the pin changed
+            :return Any: what the enable tracking returns
+            """
+            if (not wrap.active
+                or self.mover.own_call
+                or line.is_motor_enabled() == enable):
+                return wrap.original(print_time)
+            after = self._foreign_enable(job, name)
+            return wrap.original(max(print_time, after))
+
+        wrap.install(write)
+        job.wraps.append(wrap)
+
+    def _let_through(self, name: str, original: Callable[..., Any], *args: Any,
+                     **kwargs: Any) -> Any:
+        """
+        Run a foreign call the job has made way for, counted while it runs, so no window
+        opens on its stepper meanwhile (`_unit_activity`).
+
+        :param name: the MCU stepper's name
+        :param original: the call
+        :param args: its arguments
+        :param kwargs: its keyword arguments
+        :return Any: what it returns
+        """
+        running = self.mover.foreign_running
+        running[name] = running.get(name, 0) + 1
+        try:
+            return original(*args, **kwargs)
+        finally:
+            running[name] -= 1
+            if not running[name]:
+                del running[name]
+
+    def _foreign_move(self, job: ParkedSwapJob, what: str) -> str:
+        """
+        A foreign move of a stepper the job holds, in its caller's greenlet (foreign-move
+        findings 4): the job's steppers are claimed, so the mover queues and arms nothing
+        more on them and schedules no more enable writes, the job is told to stop with the
+        true cause, and the call waits until no move of the job is armed and the MCU's time
+        is past every planned end and enable change of those steppers, plus the settle.
+        Then the wraps are removed and the caller goes on. The job fails at its next check,
+        and its report says where its lanes are. Only a move still armed at the wait's bound
+        keeps the call from going on (`_wait_released`); the caller then refuses it.
+
+        :param job: the job
+        :param what: the foreign move, as the job's error names it
+        :return str: why the call must not go on, empty once it may
+        """
+        cause = self._claim(job, what)
+        names = list(job.held)
+        self.logger.info(f"Parked swap on {job.key}: {cause}. It goes on once the job's moves "
+                         f"of {', '.join(names)} have ended.")
+        refusal = self._wait_released(names)
+        if refusal:
+            return refusal
+        self._remove_wraps(job)
+        return ""
+
+    def _claim(self, job: ParkedSwapJob, what: str) -> str:
+        """
+        Claim a job's steppers for a foreign move: the mover queues, arms and switches
+        nothing more on them, and the job is told to stop with the true cause.
+
+        :param job: the job
+        :param what: the foreign move
+        :return str: the cause
+        """
+        cause = f"{what} while the parked swap held it"
+        for name in job.held:
+            self.mover.claimed[name] = cause
+        job.foreign = cause
+        self._request_stop(job, cause)
+        return cause
+
+    def _foreign_enable(self, job: ParkedSwapJob, name: str) -> float:
+        """
+        A foreign write on a held enable line (`_wrap_line_write`): the job's steppers are
+        claimed and the job told to stop; the write may go on once past the module's last
+        change on that line.
+
+        :param job: the job
+        :param name: the MCU stepper's name
+        :return float: print time the write may go at, at the earliest
+        """
+        cause = self._claim(job, f"an enable write of {name}")
+        self.logger.info(f"Parked swap on {job.key}: {cause}. It is written after the job's "
+                         "last change on that line.")
+        return self.mover.line_time.get(name, 0.0) + SCHEDULE_EPS
+
+    def _wait_released(self, names: List[str]) -> str:
+        """
+        Wait, with the reactor alone, until no move of these steppers is armed and the MCU's
+        time is past their planned ends and enable changes, plus the settle. The job ends an
+        armed move at its next poll once told to stop (`sensor_move`). The wait is bounded
+        by `STOP_WAIT_S` past the planned ends. A move still armed then, which only an MCU
+        that no longer answers leaves, is never let through, since a second arm on the
+        stepper shuts the MCU down (trsync.c:86-90): the caller refuses the foreign call.
+
+        :param names: the MCU steppers' names
+        :return str: why the call must not go on, empty once it may
+        """
+        mover = self.mover
+        toolhead = self.printer.lookup_object('toolhead')
+
+        def target() -> float:
+            """
+            :return float: print time the steppers are free at
+            """
+            return max(max(mover.last_end.get(name, 0.0), mover.line_time.get(name, 0.0))
+                       for name in names) + MOVE_SETTLE
+
+        now = self.reactor.monotonic()
+        est = toolhead.mcu.estimated_print_time(now)
+        deadline = now + max(target() - est, 0.0) + STOP_WAIT_S
+        while True:
+            now = self.reactor.monotonic()
+            est = toolhead.mcu.estimated_print_time(now)
+            armed = any(name in mover.armed for name in names)
+            if (not armed
+                and est >= target()):
+                return ""
+            if now >= deadline:
+                if armed:
+                    refusal = (f"a move of {', '.join(names)} is still armed on a sensor "
+                               f"{STOP_WAIT_S:.0f}s past its planned end, so the move that "
+                               "would arm it again is refused")
+                    self.logger.error(f"Parked swap: {refusal}")
+                    return refusal
+                self.logger.error(f"Parked swap: the moves of {', '.join(names)} did not end "
+                                  f"within {STOP_WAIT_S:.0f}s of their planned ends, the "
+                                  "foreign move goes on")
+                return ""
+            self.reactor.pause(now + MOVE_WAIT_POLL_S)
+
+    def _remove_wraps(self, job: ParkedSwapJob) -> None:
+        """
+        Put every method the job's window wrapped back, each only while it is still the
+        module's own wrapper.
+
+        :param job: the job
+        """
+        for wrap in job.wraps:
+            if not wrap.remove():
+                self.logger.warning(f"AFC_parked_swap: {wrap.attribute} of {wrap.label} was "
+                                    "replaced while the parked swap held it, it is left as "
+                                    "it is")
+        job.wraps.clear()
+
+    def _release_holds(self, job: ParkedSwapJob) -> None:
+        """
+        End a job's held window: hand its steppers back once their moves have ended as
+        planned (`wait_handed_back`), remove the wraps and the claims.
+
+        :param job: the job
+        """
+        if not job.held:
+            return
+        steppers = list(job.held.values())
+        if not job.foreign:
+            for name, (owner, enable) in job.enable_asked.items():
+                self._apply_afc_enable(owner, job.held[name], enable)
+        job.enable_asked.clear()
+        # Every planned end and every change scheduled on the lines, the hand-back's own
+        # among them, passes before anyone else may write them unwrapped
+        self.mover.wait_handed_back(steppers, True)
+        self._remove_wraps(job)
+        for name in job.held:
+            self.mover.claimed.pop(name, None)
+        job.held.clear()
+        job.foreign = ""
+
+    def _apply_afc_enable(self, owner: Any, stepper: Any, enable: bool) -> None:
+        """
+        At the hand-back, the last state AFC's held-back `do_enable` asked for, scheduled
+        after the module's last move and change on the line (`enable_motor`,
+        `disable_motor`). An off stays undone when one of the stepper's lanes is the active
+        head's loaded lane now, as AFC's pick leaves that lane on (AFC_functions.py:668-697).
+        After a foreign move the stepper is that move's, and nothing is written.
+
+        :param owner: the AFC stepper object
+        :param stepper: its MCU stepper
+        :param enable: the last state asked for
+        """
+        if enable:
+            self.mover.enable_motor(stepper)
+            return
+        current: Any = self.afc.function.get_current_lane_obj()
+        if current is not None:
+            if (getattr(current, "drive_stepper", None) is owner
+                or getattr(current.unit_obj, "selector_stepper_obj", None) is owner):
+                return
+        self.mover.disable_motor(stepper)
+
+    def _unit_activity(self, job: ParkedSwapJob) -> str:
+        """
+        Whether AFC is busy with an operation on the job's units: a prep of one of their
+        lanes (`prep_active`, set for the whole prep, AFC_lane.py:1346-1427, so the
+        several moves of a ViViD's `prep_load` are covered from its first to its last), a
+        `HUB_LOAD` (`HUB Loading`, AFC.py:1445-1469), an eject (`Ejecting`,
+        AFC.py:1527-1545) or a calibration (`Calibrating`, AFC_BoxTurtle.py:549) of one,
+        or a foreign call the module let through on one of their steppers or the head's
+        extruder, still running (`_let_through`). AFC sets those statuses back only once
+        its command has ended, with no `finally`: after one that raised the lane keeps
+        its status until `AFC_RECOVER_LANE` (AFC_lane.py:2428-2445), the lane's filament
+        taken out (`set_unloaded`, AFC_lane.py:1480, 1510) or a new prep
+        (AFC_lane.py:1382) clears it, which the text says. G-code operations cannot
+        overlap a window opened from G-code, and the module refuses AFC's lane commands
+        while its job runs (`_guard_commands`).
+
+        :param job: the job
+        :return str: the operation, empty when there is none
+        """
+        units = [job.outgoing.unit_obj, job.incoming.unit_obj]
+        # What AFC does while a lane reads each status, and the command that sets it
+        statuses = {AFCLaneState.HUB_LOADING: ("HUB_LOAD", "HUB_LOAD"),
+                    AFCLaneState.EJECTING: ("eject", "LANE_UNLOAD"),
+                    AFCLaneState.CALIBRATING: ("calibration", "calibration")}
+        # The steppers a window of this job could hold: its units' drives and selectors,
+        # and its head's extruder
+        names = set(job.held)
+        extruder_stepper = self._extruder_stepper(job.extruder)
+        if extruder_stepper is not None:
+            names.add(extruder_stepper.get_name())
+        for lane in self.afc.lanes.values():
+            if lane.unit_obj not in units:
+                continue
+            if getattr(lane, "prep_active", False):
+                return f"AFC's prep of {lane.name}"
+            if lane.status in statuses:
+                what, command = statuses[lane.status]
+                return (f"AFC's {what} of {lane.name} ({lane.name} reads {lane.status.value}; "
+                        f"AFC keeps that status after a {command} that failed, until "
+                        f"AFC_RECOVER_LANE LANE={lane.name}, taking its filament out or "
+                        "loading it again clears it)")
+            for owner in (getattr(lane, "drive_stepper", None),
+                          getattr(lane.unit_obj, "selector_stepper_obj", None)):
+                if owner is not None:
+                    names.add(owner.extruder_stepper.stepper.get_name())
+        for name in self.mover.foreign_running:
+            if name in names:
+                return f"a foreign move of {name}"
+        return ""
+
+    def _wait_units_free(self, job: ParkedSwapJob) -> str:
+        """
+        Wait while AFC is busy with an operation on the job's units (`_unit_activity`),
+        bounded by the job's budget, before a window opens and before each arm: the guard
+        sees a foreign move only once it reaches a held stepper, so one already under way
+        is waited for instead. A stop request ends the wait.
+
+        :param job: the job
+        :return str: why the job must stop, empty once the units are free
+        """
+        activity = self._unit_activity(job)
+        if not activity:
+            return ""
+        budget = self._job_budget(job) + job.extra_time
+        deadline = self.reactor.monotonic() + budget
+        self.logger.info(f"Parked swap on {job.key}: waiting for {activity} to end")
+        while activity:
+            reason = self._stop_check(job)
+            if reason:
+                return reason
+            now = self.reactor.monotonic()
+            if now >= deadline:
+                return f"{activity} did not end within {budget:.0f}s"
+            self.reactor.pause(now + JOB_WAIT_POLL_S)
+            activity = self._unit_activity(job)
+        return ""
+
+    def _guard_commands(self, job: ParkedSwapJob) -> None:
+        """
+        While the job runs, refuse AFC's own commands that move a lane or the steppers of a
+        unit it holds (`GUARDED_*_COMMANDS`): its lanes' and units' entries of the mux
+        commands, and the plain commands for those lanes, are swapped in Klipper's G-code
+        registry for the time the job runs, and put back after (`_release_commands`). The
+        mux commands AFC registers through `register_mux_command` carry a leading
+        underscore with `show_macros` (AFC_functions.py:961-969); both names are swapped.
+        Other lanes and units are not touched.
+
+        :param job: the job
+        """
+        units: List[Any] = []
+        for unit in (job.outgoing.unit_obj, job.incoming.unit_obj):
+            if unit not in units:
+                units.append(unit)
+        lanes = [lane.name for lane in self.afc.lanes.values() if lane.unit_obj in units]
+        mux = getattr(self.gcode, "mux_commands", {})
+        for command in GUARDED_LANE_COMMANDS:
+            self._swap_mux(job, mux, command, lanes)
+        for command in GUARDED_UNIT_COMMANDS:
+            self._swap_mux(job, mux, command, [unit.name for unit in units])
+        for lane_name in lanes:
+            self.guarded_lanes[lane_name] = job
+        handlers = getattr(self.gcode, "ready_gcode_handlers", {})
+        for command in GUARDED_PLAIN_COMMANDS:
+            if (command in handlers
+                and command not in self.plain_swaps):
+                swap = RegistrySwap(handlers, command, command)
+                swap.install(self._plain_guard(command, swap))
+                self.plain_swaps[command] = swap
+
+    def _swap_mux(self, job: ParkedSwapJob, mux: Dict[str, Any], command: str,
+                  values: List[str]) -> None:
+        """
+        Swap a mux command's entries for these values (gcode.py `register_mux_command`
+        keeps them in `mux_commands[cmd][1]`, read at every call by `_cmd_mux`).
+
+        :param job: the job
+        :param mux: Klipper's `mux_commands`
+        :param command: the command's name
+        :param values: the lane or unit names held
+        """
+        for name in (command, f"_{command}"):
+            entry = mux.get(name)
+            if entry is None:
+                continue
+            table = entry[1]
+            for value in values:
+                if value not in table:
+                    continue
+                swap = RegistrySwap(table, value, f"{name} {value}")
+                swap.install(lambda gcmd, value=value: self._refuse_command(job, command,
+                                                                           value))
+                job.swaps.append(swap)
+
+    def _plain_guard(self, command: str, swap: RegistrySwap) -> Callable[[Any], Any]:
+        """
+        The handler a plain command naming a lane has while a job runs: refused for a held
+        lane, AFC's own otherwise. Klipper stores a non traditional command wrapped in its
+        own extended parameter parsing (gcode.py:150-152), so that is run first to read
+        `LANE`, as AFC's handler does (AFC_functions.py:2575).
+
+        :param command: the command's name
+        :param swap: the registry swap, which keeps AFC's handler
+        :return callable: the handler
+        """
+        def handler(gcmd: Any) -> Any:
+            """
+            :param gcmd: the raw command
+            :return Any: what AFC's handler returns
+            """
+            gcode: Any = self.gcode
+            gcode._get_extended_params(gcmd)
+            lane = gcmd.get("LANE", None)
+            job = self.guarded_lanes.get(lane)
+            if job is None:
+                return swap.original(gcmd)
+            self._refuse_command(job, command, lane)
+            return None
+
+        return handler
+
+    def _refuse_command(self, job: ParkedSwapJob, command: str, what: str) -> None:
+        """
+        Refuse an AFC command for a lane or a unit a running job holds, as AFC refuses its
+        own commands (`AFC_error` without a pause, AFC.py:1114-1116).
+
+        :param job: the job
+        :param command: the command's name
+        :param what: the lane or unit it names
+        """
+        self.afc.error.AFC_error(f"{command} for {what} is refused: the parked swap on "
+                                 f"{job.key} is {job.doing} in the background. Wait for it "
+                                 "to end (AFC_PARKED_SWAP_STATUS), or stop it with "
+                                 f"AFC_PARKED_SWAP_CANCEL, then run {command} again.",
+                                 pause=False)
+
+    def _release_commands(self, job: ParkedSwapJob) -> None:
+        """
+        Put back the registry entries the job swapped, each only while it is still the
+        module's own; a plain command once no running job holds a lane any more.
+
+        :param job: the job
+        """
+        for swap in job.swaps:
+            self._restore_swap(swap)
+        job.swaps.clear()
+        for lane_name in [name for name, each in self.guarded_lanes.items() if each is job]:
+            del self.guarded_lanes[lane_name]
+        if self.guarded_lanes:
+            return
+        for command in list(self.plain_swaps):
+            self._restore_swap(self.plain_swaps.pop(command))
+
+    def _restore_swap(self, swap: RegistrySwap) -> None:
+        """
+        :param swap: a registry swap to put back
+        """
+        if not swap.restore():
+            self.logger.warning(f"AFC_parked_swap: {swap.label} was replaced in the G-code "
+                                "registry while the parked swap held it, it is left as it is")
 
     def _far_chunk(self, extruder: AFCExtruder, hub: Any) -> float:
         """
@@ -4595,6 +5351,12 @@ class AFCParkedSwap:
         :param should_stop: the job's stop poll
         :return tuple: ok and reason
         """
+        lane: Any = cur_lane
+        reason = self._hold(self._job_of(cur_extruder),
+                            self._with_selector(lane,
+                                                [lane.drive_stepper.extruder_stepper.stepper]))
+        if reason:
+            return False, reason
         try:
             return self._vivid_pull_back_steps(unit, cur_lane, cur_extruder, should_stop)
         finally:
@@ -4681,6 +5443,12 @@ class AFCParkedSwap:
         :param should_stop: the job's stop poll
         :return tuple: ok and reason
         """
+        lane: Any = cur_lane
+        reason = self._hold(self._job_of(cur_extruder),
+                            self._with_selector(lane,
+                                                [lane.drive_stepper.extruder_stepper.stepper]))
+        if reason:
+            return False, reason
         try:
             return self._vivid_feed_steps(unit, cur_lane, cur_extruder, should_stop)
         finally:
@@ -4831,7 +5599,9 @@ class AFCParkedSwap:
         (`_vivid_sensor`); each repeat after a motor was switched off under it costs one
         such move again, lead and travel, since it starts after the planned end of the
         move it repeats (`ParkedStepperMover.sensor_move`). A leg that falls back to
-        chunks as it runs grows the job's budget by them (`_note_sensor_stop`).
+        chunks as it runs grows the job's budget by them (`_note_sensor_stop`). The
+        hand-back waits for the drive's last switch-off, scheduled one lead after its last
+        move (`_release_holds`), which costs one lead more.
 
         :param unit: the ViViD unit
         :return float: seconds
@@ -4868,7 +5638,8 @@ class AFCParkedSwap:
                                                   lane.short_moves_speed,
                                                   lane.short_moves_accel)
             feed = max(feed, lane_feed)
-        return turn + pull_back + feed + GUARD_RETRIES * longest
+        hand_back = self.mover.move_time(0.0, selector_speed, selector_accel)
+        return turn + pull_back + feed + GUARD_RETRIES * longest + hand_back
 
     def _vivid_gear_follower(self, unit: Any, cur_lane: AFCLane) -> Any:
         """

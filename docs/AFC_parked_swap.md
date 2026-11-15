@@ -231,12 +231,11 @@ another head prints:
   lane for its own tip. The lane is synced for the opening retract in the
   release and unsynced before the dock. AFC switches the motor of every lane
   but the picked head's off at a pick, and the engine's next `T<n>` picks
-  another head seconds after the release: so in a print the job waits for
-  that pick before it moves anything (or for a stop, a cancel, the print
-  ending, a pick of its own head, whose handler switches the lane off as
-  well, or a finish or a pick that waits for the job and so holds the
-  G-code), and not in a print it starts at once. A later pick that cuts one
-  of these moves fails the job, as it does for any tip move.
+  another head seconds after the release. The tip's steppers are held from
+  the end of the release on (see "The guard against a foreign move"), so
+  that switch-off is held back until the job hands them back, and the job
+  forms the tip at once. A move still cut under the tip by anything else
+  fails the job, as it does for any tip move.
 - On a ramming toolhead (`tool_start: buffer`, the ViViD's), AFC's own buffer
   branch runs on the docked head: after the tip the drive alone takes the
   buffer back in the lane's short moves, each followed by 0.5 s, while the
@@ -405,11 +404,12 @@ that switch's endstop in the MCU, as Klipper's homing arms it, without the
 toolhead: the module arms AFC's own endstop of the switch, queues the leg's
 whole length (the move to the hub: one hub `move_dis`) in the same step, and
 the MCU stops the motor when the switch trips. The module waits with the
-reactor alone. A stop request, a cancel, a pause or another head's pick
-switching the motor off ends the move at the MCU's next report; after a pick
-the move is armed again from where the motor stopped, up to 20 times in one
-leg. A move is armed only while the print runs. Read from code, not yet run on
-hardware.
+reactor alone. A stop request, a cancel or another head's pick switching the
+motor off ends the move at the MCU's next report; after a pick the move is
+armed again from where the motor stopped, up to 20 times in one leg. A move
+is armed whatever the print does, paused or idle included: AFC's own homing
+of a held stepper waits for the job (see "The guard against a foreign move"
+below). Read from code, not yet run on hardware.
 
 | Leg | Switch it stops on |
 |---|---|
@@ -433,7 +433,6 @@ chunks, and `sensor_stops` says why:
 | Condition | Otherwise, in `sensor_stops` |
 |---|---|
 | The extruder's `sensor_stop` is `mcu` | `chunks: sensor_stop is chunks` |
-| The print is running (`print_stats` reads `printing`): only then does AFC's prep refuse to home the ViViD for a spool put into another lane, and AFC homing a stepper that a move holds armed shuts the MCU down | `chunks: the printer is <state>, not printing, so AFC may home the unit itself` |
 | The switch has one of AFC's MCU endstops (not a polled one, such as the U1 head's own filament sensor or an FPS buffer) | `chunks: its sensor is not an MCU endstop` |
 | That endstop stops this motor alone | `chunks: its endstop stops other steppers too` |
 | The motor is not synced to an extruder at that moment | `chunks: <stepper> is synced to an extruder` |
@@ -447,15 +446,6 @@ And while it moves:
 | The switch never trips | the move ends at the leg's limit and the leg fails as before |
 | "Communication timeout during homing", or any other error of the MCU side | the MCU has stopped the motor; nothing pauses or shuts down. The rest of that leg runs in chunks, logged, and `sensor_stops` says `chunks: ` and the error, `two MCUs, ` first when the switch is on another MCU than its motor (the load and buffer switches of the ViViD's buffer board). Klipper's own 50 ms window between two MCUs is kept |
 | The MCU stopped on the switch, but the host does not read it there | the rest of that leg runs in chunks |
-| The print is paused | the armed move is ended at once (at the next look, every 0.1 s, and the MCU's next report), and the rest of that leg runs in chunks; `chunks: the print was paused`. No move is armed again until the print runs |
-
-Some of AFC's own commands move the ViViD's steppers with no guard while a
-print runs, and must not be used on that ViViD while its job runs:
-`AFC_SELECT_LANE` and `AFC_UNSELECT_LANE` (the selector), `AFC_LANE_RESET`
-and the lane chosen in `AFC_RESET`'s prompt (the drive), and `LANE_MOVE` with
-`FORCE=1`. `LANE_MOVE` without `FORCE`, `LANE_UNLOAD` (the eject),
-`HUB_LOAD` and a spool put in (the prep) are refused while printing, and
-`CALIBRATE_AFC` while the active head has a lane loaded.
 
 A move the MCU stopped early keeps its planned length on the motor's queue,
 which the MCU drops; the next move of that motor starts after its planned
@@ -469,6 +459,134 @@ each with one lead, and each repeat after a pick as one more such move. A
 leg that falls back to chunks while the job runs adds its chunks to the
 job's budget, and the finish and a waiting pick wait on the budget as it is
 then.
+
+#### The guard against a foreign move
+
+While a job moves a Klipper stepper in the background, nothing else may move
+or home it: a second homing on a stepper the MCU holds armed shuts the MCU
+down ("Can't add signal that is already active"), and any foreign move that
+overlaps one of the job's queued moves breaks the step queue's time order or
+reaches the MCU late, which ends the print too. The module guards these
+steppers itself, without changing AFC.
+
+**What is held, and when.** From the job's first background move of a
+stepper until the job's work ends and the stepper is handed back (its last
+move over as planned): the ViViD's drive and selector, and the docked head's
+own extruder stepper on any unit (the docked tip form, the feed into the
+gears, the back-out). The docked tip's steppers are held from the end of the
+release, before the next head's pick. Chunked moves are held as armed ones
+are. The background pull-back of a lane no finish will run for, and one made
+in a pick or a finish, are held the same way.
+
+**Before a window opens, and before each move armed on a sensor,** the job
+waits while AFC is busy with an operation on its units: a prep of one of their
+lanes (AFC marks it for the whole prep, so a ViViD's prep, which homes and
+moves several times, is waited for from its first move to its last), a
+`HUB_LOAD`, an eject or a calibration of one, or a foreign call the module
+has let through on one of their steppers, or on the job's head, and that is
+still running. The wait is bounded by the job's budget; past it the job
+fails, saying what it waited for. A release is refused while such an
+operation is under way. AFC's G-code commands cannot run while a window opens
+from G-code, and are refused while the job runs.
+
+AFC shows a `HUB_LOAD`, an eject and a calibration by the lane's status
+(`HUB Loading`, `Ejecting`, `Calibrating`) and sets it back only once its
+command has ended. A command that failed leaves the status, and the unit then
+reads busy: the refusal and the job's failure name the lane and its status.
+`AFC_RECOVER_LANE LANE=<lane>`, taking the lane's filament out, or loading
+it again clears it, as does a restart.
+
+**What is wrapped.** For that window only, on those objects only, and put
+back in a `finally` (each only while it is still the module's own):
+
+| Method | On | Catches |
+|---|---|---|
+| `set_trapq` | each held MCU stepper | every way steps are made for it: AFC's lane moves and its homing drip, `FORCE_MOVE` / `STEPPER_BUZZ`, a sync to an extruder (AFC's, or `SYNC_EXTRUDER_MOTION`). It counts only when the stepper's queue changes and the call is not the module's own: the same queue again or none (an unsync) changes nothing that steps |
+| `motor_enable`, `motor_disable` | each held stepper's enable line | every write of that line: `FORCE_MOVE` / `STEPPER_BUZZ` switching it on first, `M84`, `M18` and the idle timeout, `SET_STEPPER_ENABLE`. A write that changes nothing, and the module's own, pass |
+| `do_homing_move` | the drive's and the selector's AFC stepper objects | every AFC homing of them (prep, `AFC_SELECT_LANE`, the pick's select, eject, `AFC_LANE_RESET`, `HUB_LOAD`, `AFC_STEPPER_HOME`), before Klipper's homing reads its start time and arms |
+| `do_enable` | the same objects | AFC's own enable writes, its pick's among them |
+
+**A foreign move or homing**, in its caller's greenlet: the job's steppers are
+claimed, so the job queues, arms and switches nothing more on them; the job is
+told to stop with the true cause ("a homing move of Vivid_1_selector while
+the parked swap held it"); the call waits until the job has ended its armed
+move (at its next poll) and the MCU's time is past every planned end and
+enable change of those steppers; then the wraps are removed and the call goes
+on as AFC or Klipper made it. The job then fails at its next check, and its
+report at the finish (or in a pick) says where its lanes are. The wait is
+bounded at 10 s past the planned ends. It stalls the caller, a print's G-code
+included, for up to the rest of the job's current move. While the call waits,
+the job's claimed steppers take no move of the job; once let through, and for as
+long as it runs, the job's units count as busy, so no new window opens under
+it.
+
+A move still armed at the bound is never let through, since a second arm
+shuts the MCU down. Only a move armed 10 s past its planned end does that,
+which means its MCU no longer answers. The refusal is logged. An AFC homing
+then gets AFC's own "not homed" answer, with nothing moved, which its callers
+carry on with: prep logs that the lane did not reach its load switch,
+`AFC_SELECT_LANE` that it failed. Any other call (a move, a sync,
+`FORCE_MOVE`) gets an error: in a G-code command a G-code error, under AFC's
+own moves a pause.
+
+**AFC's own `do_enable`** on a held stepper is held back, logged at debug,
+and not written: AFC's handler of every pick switches the lanes of the other
+heads off, once per lane, and four ViViD lanes are four calls on one drive.
+Written during a job, such a switch-off would cut the job's move, and could
+reach the pin before the job's own pending switch-on, out of order. At the
+hand-back the module sets the last state AFC asked for itself, after its own
+last change: off, as the pick asks, unless one of its lanes is then the
+active head's loaded lane, or on. It waits for that change to be on the pin
+before it removes the wraps. Picks come during a job, so this stops nothing.
+
+**Any other write of a held enable line** (`FORCE_MOVE` switching the motor
+on, `M84`, `M18`, the idle timeout, `SET_STEPPER_ENABLE`) is a foreign move:
+the job is told to stop, and the write goes on at once, no earlier than just
+after the job's last change on that line, so it reaches the pin in order. It
+is not made to wait: `M84` writes every line with one print time it reads
+first, so a wait inside it would leave the other lines' writes in the past.
+
+**AFC's lane commands** for a unit a running job holds are refused, with why
+and what to do: wait for the job (`AFC_PARKED_SWAP_STATUS`) or stop it with
+`AFC_PARKED_SWAP_CANCEL`, then run the command again. Left alone they would
+move the job's lane, or the cam or drive under it, and strand the job's
+filament:
+
+| Command | Registered by AFC as |
+|---|---|
+| `LANE_MOVE`, with or without `FORCE` | mux on `LANE` (AFC refuses it while printing, but not in a pause or with `FORCE`) |
+| `LANE_UNLOAD` (the eject) | mux on `LANE` |
+| `HUB_LOAD` | mux on `LANE` (not registered for ViViD lanes) |
+| `AFC_SELECT_LANE` | mux on `LANE`, `_AFC_SELECT_LANE` with `show_macros` |
+| `AFC_UNSELECT_LANE` | mux on `UNIT`, `_AFC_UNSELECT_LANE` with `show_macros` |
+| `AFC_LANE_RESET` | plain command naming `LANE` |
+
+`AFC_RESET` is a prompt and is left alone; the `AFC_LANE_RESET` its buttons
+run is refused. Commands for other units go to AFC untouched.
+
+The refusals swap entries of Klipper's G-code registry for the time the job
+runs: the job's lanes' and units' values in those mux commands' tables
+(`mux_commands`), and the plain command's handler (`ready_gcode_handlers`),
+exactly as Klipper's `gcode.py` keeps them. This is fragile in two ways, and
+both are contained:
+
+- It relies on how Klipper stores its registry. Both Klipper and the U1's
+  Klipper keep it this way, and the test suite swaps and restores against
+  Klipper's own `GCodeDispatch`. A registry without those tables is not
+  swapped, so the commands then run as AFC has them.
+- Another module may replace the same entry while the job runs. Each entry is
+  put back only while it is still the module's own wrapper; otherwise it is
+  left, and a warning is logged. The same rule holds for the wrapped methods.
+
+**Not covered.** A change of the drive's rotation distance (the buffer,
+`SET_EXTRUDER_ROTATION_DISTANCE`) spoils the job's distances without breaking
+the step order. A ready job waiting for its finish holds nothing: AFC's
+commands may then move its waiting lane, and the finish still loads as if the
+lane were where the job left it. Klipper's toolhead calls `generate_steps`
+through a method it stored at start-up, which cannot be wrapped; every step
+source sets the stepper's queue first, which is wrapped. The enable line's
+re-enable on the next steps is kept the same way; once a window ends, a
+wrapper Klipper kept there calls the line itself.
 
 #### Tuning the ViViD's speed (`far_chunk`, `selector_chunk`)
 
@@ -600,6 +718,10 @@ left, which is true, and stops at AFC's own checks where it must.
 | A motor is found switched off during the feed into the gears | the feed ends there, the unit is told how far it got, and the job still ends ready: the finish moves `tool_stn` less that length |
 | The unit cannot take the filament up for the feed into the gears | the job fails; nothing was fed into the gears |
 | Emergency stop | the job stops at its next check |
+| AFC or Klipper moves or homes a stepper the job holds (a spool put into another ViViD lane in a pause, `FORCE_MOVE`, a sync to an extruder), or writes its enable line (`M84`, `SET_STEPPER_ENABLE`) | that command waits until the job has ended its move and handed the stepper back, then runs (an enable write goes on at once, after the job's last change on the line); the job fails with the cause, and its report says where its lanes are. See "The guard against a foreign move" |
+| AFC's pick of another head switches the job's lanes off | held back while the job holds them; the module switches them off when it hands them back, and the job is not cut |
+| AFC is busy with a prep, an eject, a `HUB_LOAD` or a calibration of a lane of the job's units | a release is refused; a running job waits for it before its next window and its next armed move, up to its budget, then fails |
+| One of AFC's lane commands for a unit a running job holds (`LANE_MOVE`, `LANE_UNLOAD`, `HUB_LOAD`, `AFC_SELECT_LANE`, `AFC_UNSELECT_LANE`, `AFC_LANE_RESET`) | refused with AFC's error, no pause, which says what the job is doing (pulling a lane back, forming a tip, feeding a lane, pulling a lane back for the stock change): wait for the job or stop it with `AFC_PARKED_SWAP_CANCEL`, then run it again |
 | A move toward a switch meets "Communication timeout during homing" or another error of the MCU side | the MCU has stopped the motor, nothing pauses; the rest of that leg runs in chunks, the job's budget grows by them, and `sensor_stops` says why |
 | The unit no longer holds the record of the lane the feed left at the head (`parked_swap_holds`, the BMCU after `AFC_BMCU_STOP` or a restart) | the finish loads nothing: it fails with AFC's lane error, which says where the filament is, read from the head's sensor: at it (and how far into the gears, when the job fed it there), or short of it in the tube when the feed met resistance there; and how to clear it, out of the gears with the extruder first; once it is cleared the tool change loads the lane. A job that stopped or failed after its feed is reported the same way at the finish, logged in a pick, and only logged after a cancelled print. A ready job closed with no finish (a pick without one, the finish asked for another lane) logs the same, without a pause |
 
