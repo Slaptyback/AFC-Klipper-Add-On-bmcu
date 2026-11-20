@@ -395,13 +395,14 @@ class WorldToolchanger:
         """
         self.world = world
 
-    def tool_swap(self, lane: Any, set_start_time: bool = True) -> None:
+    def tool_swap(self, lane: Any, set_start_time: bool = True, gcmd: Any = None) -> None:
         """
         Pick the lane's head: the select script, the activate event, AFC's second call
         of its handler, the wait, and the states tool_swap writes.
 
         :param lane: lane whose head to pick
         :param set_start_time: unused
+        :param gcmd: unused
         """
         afc = self.world.afc
         extruder = lane.extruder_obj
@@ -427,6 +428,12 @@ class WorldExtruder(FakeExtruder):
         self.fila_tool_start: Any = HeadSensor(wire)
         self.tool_start_state = False
         self.tc_unit_obj: Any = None
+        # AFCExtruder's own members the BMCU unit reads. No u1_filament_sensor_name: the
+        # world drives AFC's stock load and unload through the unit's plain head path, the
+        # U1 one (feeder takeover, coil check, unload assist) has its own unit tests.
+        self.th_extruder_name = name
+        self.filament_sensor_name: Optional[str] = None
+        self.custom_unselect: Optional[str] = None
         self.lanes: Dict[str, Any] = {}
         self.set_status_led = Recorder()
 
@@ -475,6 +482,7 @@ class WorldLane:
         self.spool_id = 7
         self.color = "FF0000"
         self.material = "PLA"
+        self.extruder_temp: Optional[int] = None
         self.map = [f"T{name[-1]}"]
         self.led_index: Optional[str] = None
         self.led_spool_index: Optional[str] = None
@@ -650,13 +658,16 @@ class World:
         self.run_background()
         assert self.unit._conn is not None and self.unit._conn.connected, self.logger.messages
 
-        # PREP's outcome: each lane with filament is LOADED and staged at the hub
-        # (prep_post_load, load_to_hub on as AFC defaults it).
+        # PREP's outcome: each lane with filament is LOADED and staged at the merger
+        # (prep_post_load, load_to_hub on as AFC defaults it); lane4, in the head, is not fed.
         for lane in self.lanes.values():
             lane.status = AFCLaneState.LOADED
-            self.wire.op_script.append({"state": OP_STATE_DONE, "reason": 1,
-                                        "measured_mm": 60.0})
+            if not lane.tool_loaded:
+                self.wire.op_script.append({"state": OP_STATE_DONE, "reason": 1,
+                                            "measured_mm": 60.0})
             self.unit.prep_post_load(lane)  # type: ignore[arg-type]
+        # AFC's PREP is done (AFC_prep.py sets prep_done): the unit's records are saved.
+        self.afc.prep_done = True
         # lane4 loaded the stock way and printing.
         self.wire.op_script.append({"state": OP_STATE_DONE, "reason": 10,
                                     "measured_mm": 870.0})
@@ -749,6 +760,10 @@ class World:
         A Klipper restart: a new afcBMCU on the same firmware, AFC's lanes as they were
         saved, and PREP's test of each lane (AFC_prep.py, system_Test per lane).
         """
+        # klippy:disconnect: the old unit ends its writer thread once its saves are written
+        # (afcBMCU._handle_klippy_disconnect), and the new AFC has not run PREP yet.
+        self.unit._handle_klippy_disconnect()
+        self.afc.prep_done = False
         unit_config = MockConfig(name="AFC_BMCU BMCU_1", printer=self.printer,
                                  values={"serial_port": "/dev/ttyACM0", "hub": "BMCU_1_hub",
                                          "extruder": "extruder2"})
@@ -761,6 +776,7 @@ class World:
         self.run_background()
         for lane in self.lanes.values():
             self.unit.system_Test(lane, 0.0, False, True)  # type: ignore[arg-type]
+        self.afc.prep_done = True
         self.run_background()
 
     def run_background(self) -> None:
@@ -868,6 +884,22 @@ def lane_state(lane: WorldLane) -> Tuple[Any, bool, bool, bool, bool]:
     """
     return (lane.status, lane.tool_loaded, lane.loaded_to_hub, lane.raw_load_state,
             lane.load_state)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_var_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """
+    Point every MockAFC's VarFile into the test's own directory, so the BMCU unit's state
+    file (next to the var file) never leaks between tests or onto the machine.
+    """
+    original = MockAFC.__init__
+    # AFC's variables folder exists on a printer; the units' state file is written into it.
+    (tmp_path / "vars").mkdir(exist_ok=True)
+
+    def init(self: Any, *args: Any, **kwargs: Any) -> None:
+        original(self, *args, **kwargs)
+        self.VarFile = str(tmp_path / "vars" / "AFC.var")
+    monkeypatch.setattr(MockAFC, "__init__", init)
 
 
 @pytest.fixture
@@ -1202,6 +1234,9 @@ class TestABmcuStopBeforeTheFinish:
         assert world.wire.head_channel is None
         assert world.channel(1)[0] == ROUTE_EMPTY
         assert world.new.load_state is False
+        # The failed finish left AFC in its error state (AFC_error.set_error_state, which the
+        # world's error stand-in does not run), not loading: the unit stages again.
+        world.afc.current_state = State.ERROR
         # The spool loaded again: PREP stages it at the hub, as at the start of the world
         world.wire.present[1] = 1
         world.new.status = AFCLaneState.LOADED
@@ -1391,7 +1426,8 @@ class TestTheTipFormedDocked:
         world.clear()
         assert world.stock_tool_load(world.old) == "unit_load_lane failed"
         assert world.afc.error.lane_failures[0][1].startswith(
-            "Toolhead sensor detects filament before the BMCU feed for lane4.")
+            "The head sensor of extruder2 detects filament before lane4 loads, and it is not "
+            "known to be lane4's.")
         assert [event for event in world.trace() if event[0] == "afc.move_e_pos"] == []
         assert world.extruder.lane_loaded is None
 
@@ -1421,7 +1457,8 @@ class TestTheTipFormedDocked:
         world.clear()
         assert world.stock_tool_load(world.third) == "unit_load_lane failed"
         assert world.afc.error.lane_failures[0][1].startswith(
-            "Toolhead sensor detects filament before the BMCU feed for lane6.")
+            "The head sensor of extruder2 detects filament before lane6 loads, and lane4 holds "
+            "that head.")
         assert [event for event in world.trace() if event[0] == "afc.move_e_pos"] == []
         assert lane_state(world.old)[:2] == (AFCLaneState.TOOL_UNLOADING, False)
 
@@ -1717,7 +1754,7 @@ class TestFallbackToTheStockLoad:
             ("wire", "SET_MOTION", 1, MOTION_PULL_BACK),
             ("wire", "RUNTIME_SYNC"),
             ("wire", "MARK_UNLOADED", 1),
-            # then lane6 loads
+            # then lane6 loads: staged at the merger, 900 + 100
             ("wire", "FEED_TO_CONTACT", 2, 1000.0, 82),
             ("wire", "MARK_LOADED", 2),
             ("wire", "SET_MOTION", 2, MOTION_ON_USE),

@@ -17,6 +17,15 @@ from installer.unit_registry.options import NameOption, UnitOption
 from installer.unit_registry.selection import UnitSelection
 
 
+# Serial access for Klipper's lava user on a Snapmaker U1 (BMCU-Klipper's installer,
+# scripts/bmcu_lifecycle.py u1_serial_rule_bytes).
+U1_SERIAL_RULE = "/etc/udev/rules.d/99-afc-bmcu.rules"
+U1_SERIAL_RULE_LINES = (
+    'SUBSYSTEM=="tty", KERNEL=="ttyUSB*", GROUP="lava", MODE="0660"',
+    'SUBSYSTEM=="tty", KERNEL=="ttyCH343USB*", GROUP="lava", MODE="0660"',
+)
+
+
 class Bmcu(UnitType):
     """
     BMCU is not an MCU: no board/motor type, no pins or steppers file.
@@ -81,20 +90,42 @@ class Bmcu(UnitType):
 
     def message(self, ctx: Context, sel: UnitSelection) -> str:
         """
-        Point the user at the serial port, the firmware and the buffer calibration.
+        Point the user at the serial port, the firmware and the buffer calibration, and on
+        a Snapmaker U1 at tool_stn and the serial access rule for Klipper's lava user.
 
         :param ctx: installer context
         :param sel: the user's unit choices
         :return str: the message
         """
-        return (
+        message = (
             f"\n- Set serial_port in the {ctx.afc_config_dir}/AFC_BMCU_1.cfg file to the "
             "BMCU's /dev/serial/by-id/ path.\n\n"
-            "- The BMCU must run the BMCU-Klipper firmware (1.0.2 or 1.0.4), and its own "
+            "- The BMCU must run BMCU-Klipper's firmware 1.0.4, and BMCU-Klipper's own "
             "[bmcu] Klipper module must not be loaded alongside AFC.\n\n"
-            "- After the first boot run AFC_BMCU_CALIBRATE_BUFFER UNIT=BMCU_1 once, then "
-            "CALIBRATE_AFC BOWDEN=<lane> with a spool inserted.\n  "
         )
+        if ctx.is_snapmaker:
+            message += (
+                "- On the Snapmaker U1, set tool_stn: 70 in the [AFC_extruder] the BMCU "
+                "feeds (e2 in the template).\n\n"
+                "- Klipper runs as lava on the U1, which cannot open the BMCU's USB serial "
+                "port by default. As root, put these two lines in "
+                f"{U1_SERIAL_RULE}:\n"
+                f"  {U1_SERIAL_RULE_LINES[0]}\n"
+                f"  {U1_SERIAL_RULE_LINES[1]}\n"
+                "  then run udevadm control --reload-rules and udevadm trigger, or replug "
+                "the BMCU.\n\n"
+            )
+        message += (
+            "- After the first boot, with the BMCU's channels empty, run "
+            "AFC_BMCU_CALIBRATE_BUFFER UNIT=BMCU_1 once and follow the steps it prints.\n\n"
+            "- Then insert the spools and run CALIBRATE_AFC LANE=<lane> on each lane. It "
+            "measures the lane's dist_hub, the distance from the BMCU to the merger. If it "
+            "cannot find the merger, measure that distance and run AFC_SET_MERGER_DIST "
+            "LANE=<lane> DISTANCE=<mm>. Staged filament stops at the merger, dist_hub from "
+            "the BMCU.\n\n"
+            "- Last, run CALIBRATE_AFC BOWDEN=<lane> on one lane with a spool inserted.\n  "
+        )
+        return message
 
     def additional_options(self) -> List[UnitOption]:
         """

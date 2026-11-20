@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 import json
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, List
 
 if TYPE_CHECKING:
     from extras.AFC import afc
@@ -18,6 +18,9 @@ if TYPE_CHECKING:
     from extras.AFC import afc
 
 class afcPrep:
+    # Most seconds PREP waits for Spoolman lookups to be applied before any unit moves
+    SPOOL_DATA_WAIT = 30.0
+
     def __init__(self, config):
         self.printer = config.get_printer()
         self.printer.register_event_handler("klippy:connect", self.handle_connect)
@@ -94,6 +97,24 @@ class afcPrep:
                                 break
                     self.logger.info("Done capturing TD-1 data")
 
+    def _wait_for_spool_data(self, pending: List[str]) -> None:
+        """
+        Waits until the Spoolman lookups started by PREP have been applied, so that no unit
+        moves while their results are applied on the reactor. Applying them takes long enough
+        to starve a homing move of steps, which shuts its MCU down with "Timer too close".
+        Gives up after SPOOL_DATA_WAIT seconds and lets PREP carry on.
+
+        :param pending: Names of the lanes whose spool data has not been applied yet, emptied
+                        by each lookup's on_done callback
+        """
+        deadline = self.afc.reactor.monotonic() + self.SPOOL_DATA_WAIT
+        while (pending
+               and self.afc.reactor.monotonic() < deadline):
+            self.afc.reactor.pause(self.afc.reactor.monotonic() + 0.1)
+        if pending:
+            self.logger.info(f"Spoolman data for {', '.join(pending)} not applied after "
+                             f"{self.SPOOL_DATA_WAIT:.0f}s, continuing PREP")
+
     def PREP(self, gcmd):
         overrall_status = True
         while self.printer.state_message != 'Printer is ready':
@@ -130,8 +151,8 @@ class afcPrep:
             if extruder_obj.on_shuttle():
                 # Calls ACTIVATE_EXTRUDER if current toolhead on shuttle is not the active extruder
                 if self.afc.function.get_current_extruder() != extruder_obj.th_extruder_name:
-                    self.afc.gcode.run_script_from_command(
-                        f"ACTIVATE_EXTRUDER EXTRUDER={extruder_obj.th_extruder_name}"
+                    self.afc.run_script(
+                        f"ACTIVATE_EXTRUDER EXTRUDER={extruder_obj.th_extruder_name}", gcmd
                     )
             if 'system' in units and "extruders" in units["system"]:
                 # Check to see if lane_loaded is in dictionary and its not an empty string
@@ -154,6 +175,7 @@ class afcPrep:
         if self.afc.snapmaker_printer:
             self.logger.info("Snapmaker Printer Detected")
 
+        pending_spool_data: List[str] = []
         for lane in self.afc.lanes.keys():
             cur_lane = self.afc.lanes[lane]
 
@@ -165,12 +187,19 @@ class afcPrep:
                 if cur_lane.name in units[cur_lane.unit]:
                     if 'spool_id' in units[cur_lane.unit][cur_lane.name]: cur_lane.spool_id = units[cur_lane.unit][cur_lane.name]['spool_id']
                     if self.afc.spoolman is not None and cur_lane.spool_id:
-                        self.afc.spool.set_spoolID(cur_lane, cur_lane.spool_id, save_vars=False)
+                        pending_spool_data.append(cur_lane.name)
+                        self.afc.spool.set_spoolID(
+                            cur_lane, cur_lane.spool_id, save_vars=False,
+                            on_done=lambda name=cur_lane.name: pending_spool_data.remove(name))
                     else:
                         if 'material' in units[cur_lane.unit][cur_lane.name]:
                             cur_lane.material = units[cur_lane.unit][cur_lane.name]['material']
                         if 'color' in units[cur_lane.unit][cur_lane.name]:
                             cur_lane.color = units[cur_lane.unit][cur_lane.name]['color']
+                        if 'filament_name' in units[cur_lane.unit][cur_lane.name]:
+                            cur_lane.filament_name = units[cur_lane.unit][cur_lane.name]['filament_name']
+                        if 'spool_vendor' in units[cur_lane.unit][cur_lane.name]:
+                            cur_lane.spool_vendor = units[cur_lane.unit][cur_lane.name]['spool_vendor']
                         if 'weight' in units[cur_lane.unit][cur_lane.name]:
                             cur_lane.weight = units[cur_lane.unit][cur_lane.name]['weight']
                         if 'density' in units[cur_lane.unit][cur_lane.name]:
@@ -223,6 +252,8 @@ class afcPrep:
                     # Commenting out until there is better handling of this variable as it could cause someone to not be able to load their lane if klipper crashes
                     # if 'status' in units[cur_lane.unit][cur_lane.name]: cur_lane.status = units[cur_lane.unit][cur_lane.name]['status']
 
+        self._wait_for_spool_data(pending_spool_data)
+
         for unit in self.afc.units.keys():
             try: cur_unit = self.afc.units[unit]
             except:
@@ -262,7 +293,7 @@ class afcPrep:
         # have selectors to make sure the selector is on the correct lane
         current_lane = self.afc.function.get_current_lane_obj()
         if current_lane is not None:
-            current_lane.unit_obj.select_lane(current_lane, True)
+            current_lane.unit_obj.select_lane(current_lane)
             current_lane.sync_to_extruder()
 
         # Restore previous bypass state if virtual bypass is active

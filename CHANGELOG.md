@@ -5,9 +5,134 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [11-15-2026]
+### Added
+- Added support for Creality CFS (Creality Filament System) units with `[AFC_CFS]`: up to four boxes on one
+  RS-485 chain sharing the 4-in-1 buffer as their hub, loads and unloads driven by the box through
+  `unit_load_lane`/`unit_unload_lane`, RFID tag reading and an optional cutter switch. Example config in
+  `templates/AFC_CFS_1.cfg`.
+
+## [11-14-2026]
+### Added
+- Added a Compensator buffer, with support in the installer and an `adc_min_val`/`adc_max_val` pair so PSF-type buffers whose ADC values don't span the full 0.0-1.0 range are scaled to the correct FPS value.
+
+### Changed
+- `QUERY_BUFFER` now reports the raw, prescaled ADC value for PSF-type buffers.
+
+### Fixed
+- A buffer's filament fault detection now follows the extruder of its own lane. On a toolchanger it previously counted the moves of whichever tool was active, so loading another tool could report a clog for a lane that was not moving.
+- A buffer fault found outside a print is now reported without pausing. Previously the pause failed because no print was running, and the error raised from the fault timer shut Klipper down.
+
+## [11-13-2026]
+### Updated
+- Updated the way `run_script_by_command` was being called to work correctly with Kalico's PR 1052 changes and also work correctly with older Klipper versions.
+
+### Fixed
+- Fixed Cut.cfg's rip-length sync using the AFC_extruder section name instead of the
+  real toolhead extruder name for `SYNC_EXTRUDER_MOTION`'s `MOTION_QUEUE`, which broke
+  for custom `extruder_name` mappings (e.g. `e1` mapped to `extruder1`). (#784)
+- Fixed `sync_to_extruder`'s guard only tracking whether a lane was synced, not which
+  extruder it was synced to, so a resync to a different extruder could be silently
+  skipped. (#775)
+- Fixed a `TypeError` during a toolchange when the newly selected extruder had no lane
+  loaded, by guarding TOOL_UNLOAD's unload block against a missing current lane. (#773)
+- Fixed an `UnboundLocalError` in CHANGE_TOOL when adjusting extruder temperature on a
+  lane that hadn't completed prep. (#781)
+- Fixed PREP passing an incorrect selection-direction flag to `select_lane`, which is
+  meant for lane loads, not prep. (#778)
+
+### Changed
+- `select_lane` now has the same parameters (`sel_dir`, `disable_selector`) across all
+  unit types, instead of each unit accepting a different, inconsistent set. (#778)
+
+## [11-12-2026]
+### Fixed
+- `CHANGE_TOOL LANE=<lane>` now loads a lane that has no T command (map `NONE`, for example after its T commands were remapped to other lanes) when the printer is not in a print, instead of failing with "I did not understand the change". In a print it is still refused.
+- PREP now waits (up to 30 s) for the Spoolman lookups it starts to be applied before any unit moves. Applying them during a selector's homing move could delay its steps long enough to shut the unit's MCU down with "Timer too close", seen on ViViD after a Klipper restart with Spoolman reachable.
+
+## [11-10-2026]
+### Fixed
+- On a Snapmaker U1, a tool change that fails during a print now runs again on resume. Previously the print file continued past the `T(n)` line with the old toolhead active, which could stop the print with a cold extrude error on that toolhead.
+
+## [11-09-2026]
+### Fixed
+- fix Cut.cfg macro to honor the safe_move_first when heading to safe park location
+
+## [11-08-2026]
+### Changed
+- The `afc-debug.sh` script now runs completely on python and no longer requires any 3rd party dependencies.
+- `afc-debug.sh` now saves a zip archive of the logs if the upload to termbin.com fails, instead of discarding them.
+
+### Added
+- `afc-debug.sh` now redacts secrets (API keys, passwords, tokens, credentials in URLs) and public IP addresses before uploading or zipping. Private and reserved addresses such as `192.168.x.x` and `10.x.x.x` are kept. Use `--no-redact` to disable.
+- Added support for the BMCU running the BMCU-Klipper firmware 1.0.4 as the `AFC_BMCU` unit type. AFC talks to the firmware over the BMCU's serial port and needs no Klipper MCU or steppers for it. It includes the installer entry, the `templates/AFC_BMCU_1.cfg` template and the `AFC_BMCU_STATUS`, `AFC_BMCU_CALIBRATE_BUFFER` and `AFC_BMCU_STOP` commands.
+- On a Snapmaker U1 head (`u1_filament_sensor_name`), BMCU lanes load and unload the way BMCU-Klipper's `snapmaker_u1` preset does:
+  - **Load:** feed to the head's filament sensor, hold load pressure while the extruder bites and pushes the rest of `tool_stn` to the nozzle, confirm the filament with the head's coil, then let the BMCU follow the extruder.
+  - **Unload:** the extruder retracts in short steps until the head sensor clears, the head parks with its `custom_unselect` macro, then the BMCU pulls the filament back.
+  - The head's own U1 feeder channel is switched to manual (`FEED_AUTO AUTO=0`) before the BMCU moves filament into it.
+- Added the BMCU options `rewind_on_unload` (default `False`) and `lane_change_retract` (`ask` or `unit`, default `ask`). A BMCU lane's tip is at the unit (parked at its channel switch), at the merger (staged), at the head sensor, in the nozzle or ejected. With rewind off an unload stops with the tip just out of the head, for lanes behind passive rewinders: the lane is Unloaded, its tip still in the shared path. With rewind on the BMCU pulls the tip back to its channel switch and stages it at the merger. A lane staged at the merger (`load_to_hub`) is clear of a swap. An Unloaded lane is not staged, its own next load carries on from there, and loading another lane on that unit first retracts it. The BMCU does that by itself with `rewind_on_unload` or `lane_change_retract: unit`; otherwise a prompt names the lanes in the way and offers to retract them, to always retract, or to confirm they were pulled back by hand (`AFC_CLEAR_LANE`, comma separated lanes), and the load stops without moving anything. `get_status` lists them as `unretracted_lanes`. The lane records are kept in one file for every BMCU unit next to AFC's var file (`<VarFile>.bmcu`), written in the background once AFC's PREP is done, so a Klipper restart keeps them. `state_file` names the per-unit file of earlier builds (`AFC_BMCU_<unit>.state.json`): it is imported once, when the shared file holds nothing for the unit, and left as it is. `dist_hub` of a BMCU lane is its distance to the merger and `afc_bowden_length` the merger to the toolhead.
+- A BMCU eject now aborts the firmware's retract when the host's wait (`unload_timeout`) ends, so both stop together; a failed eject keeps the lane's hub and unretracted records.
+- `AFC_BMCU_CALIBRATE_BUFFER` now starts the BMCU's buffer calibration and returns, as BMCU-Klipper's `BMCU_CALIBRATE` does. It prints the procedure once, then each step with the lane it is at (BLUE light: press the lit buffer fully down and let go, RED light: pull it fully up and let go, about 30 s per step), and the result with the lane, the step and the reason in plain words. Calibration needs an empty route and no filament detected in each selected channel; a channel that still detects filament is named and the calibration is not started. Added `AFC_BMCU_CALIBRATE_CANCEL` to cancel a running calibration.
+- BMCU lanes now load from wherever the filament is, with no reset or retract first: in the unit, staged, unloaded but not retracted, at the head sensor or in the nozzle. A BMCU lane's AFC load state follows the filament in its channel. The unit keeps its own saved record of where each strand is (`staged_lanes`, `unretracted_lanes`, `at_head_lanes` and `in_tool_lanes` in its status). When the head sensor already reads the lane's own filament the load carries on from the head, or from the nozzle after a failed coil check; filament that is not known to be the lane's is refused.
+- `CALIBRATE_AFC LANE=<lane>` on a BMCU lane now measures and saves that lane's `dist_hub`, the distance from the BMCU to the merger. It feeds to the head sensor, reads where the merger's bend shows in the buffer, and saves the result only when the rise is clear and agrees with the lanes already measured; otherwise it asks, and `AFC_SET_MERGER_DIST LANE=<lane> DISTANCE=<mm>` saves the user's measure. Staging feeds `dist_hub`, so a staged tip stops at the merger, just before the shared path. The buffer calibration stays `AFC_BMCU_CALIBRATE_BUFFER`. Re-run `CALIBRATE_AFC BOWDEN=<lane>` after setting `dist_hub`.
+- Every U1 coil check now logs its baseline, final reading, delta, threshold and reads, on a pass and on a failure.
+- Added `AFC_SET_LANE_AT_HEAD LANE=<lane>` to record a lane's filament at its head sensor. `SET_LANE_LOADED` on a BMCU lane now also commits the BMCU's route and sets the channel following the extruder; AFC shows the lane loaded and flags a purge (`need_purge`), which the next load or a short extrude covers. `AFC_CLEAR_LANE` now also takes a staged or at-head lane, or one whose route still reads occupied.
+- `AFC_BMCU_STATUS` and the unit's status now show the BMCU's running or last operation, its automatic calibration (stage, progress, selected and done channels, state, reason) and the connected channels.
+- BMCU lanes take part in the Snapmaker U1 parked lane swap (`[AFC_parked_swap]`): the unit pulls the outgoing lane back, feeds the incoming lane to its parked head and hands it to the extruder, with the head docked or picked. A lane the swap fed and the unit no longer holds the record of, after `AFC_BMCU_STOP` or a Klipper restart, is kept in the unit's `state_file`; a load on that head is refused while its sensor reads filament, and the refusal says how to pull the lane back. `AFC_BMCU_CALIBRATE_BUFFER` and `CALIBRATE_AFC` are refused for a lane the swap left waiting at its head.
+- Inserting a spool into a BMCU lane while another lane is loading, unloading, swapping or being moved, or while a parked lane swap waits for its finish, no longer fails that move with `busy`: the inserted lane's staging feed waits and runs once the move has ended. An insert during the unit's own load is no longer missed.
+- A BMCU load whose feed the buffer stops short of the head sensor (the merger's small stop) now feeds the rest of its distance again instead of failing, up to `feed_retries` times (new option, `0` to `5`, default `2`), each once the buffer is off its stops. It fails only when a retry moves less than 5 mm or the retries run out, and each retry is logged with the distance and the buffer percentage. A load that still fails short of the head sensor records the lane Unloaded, its tip in the shared path, not staged.
+- Fixed a BMCU load refused with "<lane> holds that head" for a lane that was never at the head: a channel's uncommitted route (left by PREP's pull and push, a staging feed or a feed that stopped at the merger) no longer counts as holding the head, and PREP's pull and push commit the route as it was. A lane whose tip was pushed to the head sensor by hand now loads from there when it is the lane requested, running the push and coil check; a route reading alone never counts as filament in the nozzle.
+- Fixed PREP taking a BMCU lane that AFC saved as loaded in its toolhead as in the nozzle while the head's sensors read no filament (an unload that failed after its extruder assist, then a restart). As AFC's own units judge it, the toolhead pre sensor and tool_end decide; instead of AFC's toolhead error the lane is now recorded Unloaded, with no error or fault: the channel stops following the extruder, its route stays committed occupied, AFC's lane and extruder are set unloaded, and one console line says so. Its next load carries on from there; another lane's load retracts it first (`lane_change_retract`). A head without a presence sensor, and a lane a parked swap holds, keep the old behaviour.
+- `UNSET_LANE_LOADED` on a BMCU lane now leaves its state consistent with no `AFC_CLEAR_LANE` afterwards: the hub reads clear, the channel stops following, and the lane is recorded at the head sensor when that sensor still reads filament, otherwise Unloaded (still in the shared path, retracted before another lane loads by `lane_change_retract`).
+- A BMCU feed or pull-back that fails while its channel stayed at motor PWM 0 now names the firmware's closed motion gate and the buffers that hold it closed (each must sit within 5-65 % and stay still for 2 s); the BMCU's connect reports the same buffers.
+### Fixed
+- Fixed the BMCU never answering after AFC opened its serial port. The port is now opened the way BMCU-Klipper's own transport opens it: flow control off, DTR held on and RTS off before and after the open, HUPCL cleared so closing the port leaves the lines alone, and a 1.5 s settle before the first command. The CH340's DTR and RTS lines drive the BMCU's reset and boot pins, so the old open could hold the board in reset.
+- The `serial port not available` retry message now includes the error the open raised.
+- Fixed a BMCU unload with rewind off leaving the lane reading empty on the BMCU and not loaded in AFC, which stopped it loading again. The route stays committed as occupied, with the channel not following the extruder, until the strand is pulled back or loaded.
+- Fixed BMCU pull-backs stopping at `unload_retract` and reporting the lane clear. The rewind-on unload, `AFC_CLEAR_LANE` and an eject now pull up to the firmware's 2000 mm limit and report the lane back at its switch only when the pull ended short of that length; otherwise the lane stays Unloaded and the figures are logged. Staging commits the route empty afterwards, so a staged lane no longer reads UNCERTAIN.
+- A BMCU load on a U1 head now moves to the purge chute with Snapmaker's `MOVE_TO_DISCARD_FILAMENT_POSITION` once the filament is at the head sensor, before the extruder grips it, so nothing the push extrudes lands on the plate.
+- BMCU PREP now gives each present lane AFC doesn't have loaded a short pull and push (`prep_pull_distance`, default 100 mm, never more than the lane's `dist_hub` or its staged position), which leaves the strand where it was. A strand held by the extruder's gears draws the buffer negative and the lane is marked loaded.
+- Fixed a BMCU channel emptying under a lane still held by a head clearing that lane's `tool_loaded` but not its extruder's `lane_loaded`, which left Fluidd offering Load while AFC answered that the lane was already loaded.
+- Fixed a failed U1 coil check on a BMCU lane being recorded as filament in the nozzle, which let the next load skip the coil check and purge nothing. A coil check below its threshold now retries within the same load: the extruder takes back what it moved, the channel is stopped and fed to the head sensor if it reads clear, then the bite, push and coil check run again, up to the new `bite_retries` option (`1` to `3`, default `2`), before the load stops as a lane failure. A later load runs the push and coil check again. Each attempt logs its number, coil figures, the buffer at the bite and what the feed reported. The `AFC_BMCU_1.cfg` template now sets `load_pressure_pct: 95`.
+- Fixed `AFC_BMCU_CALIBRATE_BUFFER` answering `busy` when the BMCU firmware still held an earlier operation: it now stops the unit first, as BMCU-Klipper does, and refuses only while a calibration is running.
+
+## [11-07-2026]
+### Fixed
+- Fixed unload retries getting stuck on OAMS units by stopping the unit's motor via the bay error-LED state and retracting the extruder repeatedly to help free the jam between attempts.
+- Fixed a stuck OAMS unit continuing to drive filament after all unload retries were exhausted, by force-aborting and stopping the unit's motor on final give-up.
+- Fixed the OAMS unload operation's fixed 40-second timeout always reporting "MCU unresponsive" even when filament was simply jammed, by replacing it with encoder-stall detection plus a separate overall timeout backstop.
+- Fixed OpenAMS engagement verification sometimes reporting a false failure (and false jam) by reading the "before" encoder count after the FPS-settle pause instead of before it.
+- Fixed OpenAMS clog detection sometimes falsely triggering during tip-forming/cutting by stopping the clog monitor before that step during unload.
+- Fixed the OpenAMS follower being left stopped and fighting the extruder before unload begins, by running it in reverse so filament pulled back during cut/park/tip-forming is taken up into the buffer.
+- Fixed chattery OpenAMS f1s/hub-HES sensor readings being able to fire spurious runout/insert or load-state events, by debouncing both signals.
+
+### Added
+- Added a new `OAMS_SET_LED_ERROR` gcode command to manually set or clear a bay's error LED; setting the error state also stops the unit's motor for that bay, and clearing it does not restart the motor.
+- Added `engagement_min_fps_drop` and `engagement_min_clicks` config options so OpenAMS engagement verification can be tuned per setup.
+- Added extended `get_status()` fields exposing live OpenAMS state (connection, spool, sensors, action, clog/stuck detection) for macros and dashboards.
+
+## [11-06-2026]
+### Fixed
+- Fixed unload so that ACE units are no longer fighting toolhead extruder when unloading
+- Fixed ACE bowden calibration adding an unneeded 100mm pad to the measured unload distance
+- Fixed ACE 2 turning its factory per-slot identify back on after every reset by resetting it
+  on every connect and reconnect
+### Added
+- Added retries to ACE unload for a buffer that won't collapse to trailing and for a toolhead
+  sensor that doesn't clear, matching the stepper-based unload's existing retry behavior
+- Added ACE 2 rollback assist during the unload cut/tip-form so the unit reels in filament the
+  extruder pushes back instead of fighting it
+- Added `skip_factory_autostage`, `stage_initial_dist` and `eject_buffer` settings for ACE 2
+  staging, migrated from the legacy `AFC_ACE2_rfid` section when present
+
 ## [11-04-2026]
 ### Added
-- Added support for the BMCU running the BMCU-Klipper firmware (`[AFC_BMCU]`). AFC talks to the firmware over the BMCU's own serial port: loads feed until the toolhead sensor triggers, the BMCU follows the extruder with its pressure buffer while printing, and unloads hand the filament back to the BMCU's pull-back. Adds `AFC_BMCU_STATUS`, `AFC_BMCU_CALIBRATE_BUFFER` and `AFC_BMCU_STOP`, a `templates/AFC_BMCU_1.cfg` template and a BMCU entry in the installer.
+- Added a `SET_FILAMENT_INFO` macro to optionally set filament vendor and name when not using spoolman. 
+
+## [11-02-2026]
+### Fixed
+- Fixed a bug where a lane without an extruder stepper could error out if the `QUERY_BUFFER` macro was run. 
+- An error will be thrown at startup if the led configuration is invalid, instead of erroring during a print.
 
 ## [11-01-2026]
 ### Added

@@ -6,6 +6,7 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 from __future__ import annotations
 
+import math
 import traceback
 
 from configparser import Error as config_error
@@ -14,7 +15,9 @@ from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
+    from gcode import GCodeCommand
     from extras.AFC_lane import AFCLane, AFCMoveWarning
+    from extras.AFC_extruder import AFCExtruder
     from extras.AFC_stepper import AFCExtruderStepper
     from extras.stepper_enable import PrinterStepperEnable
 
@@ -29,7 +32,8 @@ except:
     err_str = ERROR_STR.format(import_lib="AFC_BoxTurtle", trace=traceback.format_exc())
     raise config_error(err_str)
 
-try: from extras.AFC_lane import SpeedMode, AssistActive, AFCLaneState, MoveDirection
+try: from extras.AFC_lane import (SpeedMode, AssistActive, AFCLaneState, MoveDirection,
+                                  AFCMoveWarning)
 except:
     err_str = ERROR_STR.format(import_lib="AFC_lane", trace=traceback.format_exc())
     raise config_error(err_str)
@@ -54,6 +58,18 @@ class AFC_vivid(afcBoxTurtle):
     VALID_CAM_ANGLES = [30,45,60]
     CALIBRATION_DISTANCE = 5000
     LANE_OVERSHOOT = 200
+
+    # AFC_BMCU's U1 load: its defaults for the coil check and the retry
+    U1_COIL_THRESHOLD_HARD = 1500.0
+    U1_COIL_THRESHOLD_SOFT = 800.0
+    U1_COIL_SETTLE_S = 0.1
+    U1_SOFT_MATERIALS = ("TPE", "FLEX")
+    U1_CHUTE_MOVE = "MOVE_TO_DISCARD_FILAMENT_POSITION\nM400"
+    U1_BITE_MM = 8.0
+    U1_BITE_FEED = 180
+    U1_CAPTURE_MM = 28.0
+    U1_CAPTURE_FEED = 300
+    U1_BITE_RETRIES = 2
 
     # Redeclaring these here so mypy does not complain about these being None since for
     # ViViD, drive stepper and selector stepper are not optional: handle_connect validates
@@ -83,6 +99,8 @@ class AFC_vivid(afcBoxTurtle):
         self.selector_homing_accel  = config.getfloat("selector_homing_accel", 150)
         self.max_selector_movement  = config.getfloat("max_selector_movement", 800)
         self._eject_to_calibrate    = True
+        self.u1_coil_check          = config.getboolean("u1_coil_check", False)                                     # Set to True to confirm tool loads on a Snapmaker U1 head with its coil, retrying as AFC_BMCU does
+        self._coil_baseline: Optional[float] = None
 
         self._lookup_objects(config)
 
@@ -180,44 +198,51 @@ class AFC_vivid(afcBoxTurtle):
                 pass
         return enabled
 
-    def select_lane( self, lane: AFCLane, sel_prep:bool=False ) -> tuple[bool, float|int]:
+    def select_lane( self, lane: AFCLane, sel_dir:bool=False,
+                     disable_selector:bool=False ) -> tuple[bool, float|int]:
         """
         Helper method to use homing to rotate cam until lanes selector
         is triggered.
 
         :param lane: Lane to select for moving filament
-        :param sel_prep: When set to True, cam is rotated in the negative direction
-                         this is useful when loading filament so the filament properly
-                         goes into the PTFE
+        :param sel_dir: When set to True, cam is rotated in the negative direction
+                        this is useful when loading filament so the filament properly
+                        goes into the PTFE
+        :param disable_selector: When True disables selectors motor after selecting a lane
         :return tuple: Returns tuple of homed(True/False) and distance moved
         """
         if lane.selector_endstop_name:
-            sel_dir = MoveDirection.NEG if sel_prep else MoveDirection.POS
-            selector_state = self._get_lane_selector_state(lane)
-            selector_enabled= self._get_selector_enabled()
+            try:
+                move_dir = MoveDirection.NEG if sel_dir else MoveDirection.POS
+                selector_state = self._get_lane_selector_state(lane)
+                selector_enabled= self._get_selector_enabled()
 
-            if (selector_state
-                and selector_enabled):
-                self.logger.debug(f"{lane.name} already selected")
-                return True, 0.0
-            else:
-                if (not selector_enabled
-                    and selector_state):
-                    self.unselect_lane()
+                if (selector_state
+                    and selector_enabled):
+                    self.logger.debug(f"{lane.name} already selected")
+                    return True, 0.0
+                else:
+                    if (not selector_enabled
+                        and selector_state):
+                        self.unselect_lane()
 
-                self.logger.debug(f"{self.type}: Selecting {lane.name}")
-                homed, distance = self.selector_stepper_obj.do_homing_move(
-                    movepos=self.max_selector_movement * sel_dir,
-                    speed=self.selector_homing_speed,
-                    accel=self.selector_homing_accel,
-                    endstop_spec=lane.selector_endstop_name,
-                    assist_active=False
-                )
-                # Applying selector_cal_dis move if specified in users config
-                self._selector_cal_dis_adjust(lane)
+                    self.logger.debug(f"{self.type}: Selecting {lane.name}")
+                    homed, distance = self.selector_stepper_obj.do_homing_move(
+                        movepos=self.max_selector_movement * move_dir,
+                        speed=self.selector_homing_speed,
+                        accel=self.selector_homing_accel,
+                        endstop_spec=lane.selector_endstop_name,
+                        assist_active=False
+                    )
+                    # Applying selector_cal_dis move if specified in users config
+                    self._selector_cal_dis_adjust(lane)
 
-                self.logger.debug(f"{self.type}: Homing done, success:{homed}, distance:{distance}")
-                return homed, round(distance, 2)
+                    self.logger.debug(
+                        f"{self.type}: Homing done, success:{homed}, distance:{distance}")
+                    return homed, round(distance, 2)
+            finally:
+                if disable_selector:
+                    self.selector_stepper_obj.do_enable(False)
         # No selector endstop configured for this lane: nothing to home, so
         # there's no distance moved to report.
         return False, 0
@@ -241,7 +266,7 @@ class AFC_vivid(afcBoxTurtle):
         :param lane: AFCLane object for which to activate and load filament to load sensor
         """
         self.lane_loading(lane)
-        self.select_lane(lane, sel_prep=True)
+        self.select_lane(lane, sel_dir=True)
         num_tries = 0
         distance: float
         if not lane.calibrated_lane:
@@ -352,7 +377,8 @@ class AFC_vivid(afcBoxTurtle):
                                              endstop=lane.load_es, use_homing=use_homing)
         return homed, distance, warn
 
-    def calibrate_lane(self, cur_lane: AFCLane, tol: float) -> tuple[bool, str, float]:
+    def calibrate_lane(self, cur_lane: AFCLane, tol: float,
+                      gcmd: GCodeCommand) -> tuple[bool, str, float]:
         """
         Method to calibrate lane for ViViD units. Since ViViD units are unique, this method ejects
         filament and sets calibration flag to False. Once user reinserts filament lane will be
@@ -360,6 +386,7 @@ class AFC_vivid(afcBoxTurtle):
 
         :param cur_lane: Lane object to eject
         :param tol: Unused for this method
+        :param gcmd: command context, unused here but accepted for interface parity
         :return tuple: Always returns True, lane name, 0
         """
         self.eject_lane(cur_lane)
@@ -379,6 +406,272 @@ class AFC_vivid(afcBoxTurtle):
         msg = "\nThe following lanes ({lanes}) were ejected and calibration flag set to false. "
         msg += "Please reinsert filament into ViViD to automatically calibrate distance.\n"
         return msg
+
+    def lane_tool_loaded_gears(self, lane: AFCLane) -> None:
+        """
+        Sets the lane's led as the base class does and, when the coil check applies, reads the
+        head's coil before the load pushes `tool_stn`, the check's baseline.
+
+        :param lane: Lane loaded to the toolhead gears
+        """
+        super().lane_tool_loaded_gears(lane)
+        if self._u1_coil_applies(lane.extruder_obj):
+            self._coil_baseline = self._coil_signal(lane.extruder_obj)
+
+    def _u1_coil_applies(self, extruder: AFCExtruder) -> bool:
+        """
+        Whether a tool load into this extruder runs the coil check: `u1_coil_check` is on and
+        the extruder is a Snapmaker U1 head, which AFC marks with `u1_filament_sensor_name`.
+
+        :param extruder: Extruder the lane loads into
+        :return bool: True when the coil check applies
+        """
+        return (self.u1_coil_check
+                and extruder.filament_sensor_name is not None)
+
+    def _coil_signal(self, extruder: AFCExtruder) -> Optional[float]:
+        """
+        The U1 head's inductance coil reading, through the klipper extruder's binding probe.
+
+        :param extruder: The U1 head
+        :return Optional[float]: The coil frequency, None when it cannot be read
+        """
+        probe = getattr(extruder.toolhead_extruder, "binding_probe", None)
+        sensor = getattr(probe, "sensor", None)
+        if (sensor is None
+            or not hasattr(sensor, "get_coil_freq")):
+            return None
+        try:
+            value = float(sensor.get_coil_freq())
+        except Exception as e:
+            self.logger.debug(f"ViViD {self.name}: U1 coil read failed: {e}")
+            return None
+        return value if math.isfinite(value) else None
+
+    @staticmethod
+    def _coil_text(value: Optional[float]) -> str:
+        """
+        A coil reading for the check's log line.
+
+        :param value: The reading, None when it could not be read
+        :return str: The value to one decimal, or `unavailable`
+        """
+        return "unavailable" if value is None else f"{value:.1f}"
+
+    def _is_soft(self, material: Optional[str]) -> bool:
+        """
+        Whether a material is soft, as AFC_BMCU's U1 load treats it (TPU*, TPE, FLEX).
+
+        :param material: The lane's material
+        :return bool: True for a soft material
+        """
+        name = str(material or "").upper()
+        return (name.startswith("TPU")
+                or name in self.U1_SOFT_MATERIALS)
+
+    def _u1_push_speed(self, lane: AFCLane, extruder: AFCExtruder) -> float:
+        """
+        AFC_BMCU's speed for the push to the nozzle after the bite and the capture.
+
+        :param lane: Lane being loaded
+        :param extruder: Its U1 head
+        :return float: The speed in mm/min
+        """
+        soft = self._is_soft(lane.material)
+        nozzle = float(getattr(extruder.toolhead_extruder, "nozzle_diameter", 0.4) or 0.4)
+        if nozzle < 0.3:
+            return 60.0 if soft else 210.0
+        return 200.0 if soft else 360.0
+
+    def _u1_coil_check(self, lane: AFCLane, extruder: AFCExtruder, total: float,
+                       attempt: int) -> Optional[str]:
+        """
+        Judges the coil against the baseline read before the push, as AFC_BMCU's U1 load does:
+        two settled reads, the larger delta kept, against the material's threshold.
+
+        :param lane: Lane being loaded
+        :param extruder: Its U1 head
+        :param total: The head's `tool_stn` in mm
+        :param attempt: 1-based attempt number
+        :return Optional[str]: Why the check failed, None once confirmed
+        """
+        soft = self._is_soft(lane.material)
+        threshold = (self.U1_COIL_THRESHOLD_SOFT / 3.0 if soft
+                     else self.U1_COIL_THRESHOLD_HARD / 3.75)
+        threshold = max(100.0, threshold)
+        baseline = self._coil_baseline
+        delta: Optional[float] = None
+        final_end: Optional[float] = None
+        reads = 0
+        for _ in range(2):
+            self.reactor.pause(self.reactor.monotonic() + self.U1_COIL_SETTLE_S)
+            final = self._coil_signal(extruder)
+            reads += 1
+            if reads == 1:
+                final_end = final
+            if (baseline is not None
+                and final is not None):
+                read = abs(final - baseline)
+                if (delta is None
+                    or read > delta):
+                    delta = read
+                    final_end = final
+            if (delta is not None
+                and delta >= threshold):
+                break
+        confirmed = (delta is not None
+                     and delta >= threshold)
+        self.logger.info(
+            f"ViViD {self.name}: {extruder.name} coil check for {lane.name}: "
+            f"attempt={attempt}/{self.U1_BITE_RETRIES} total={total:.1f}mm "
+            f"material={lane.material or 'UNKNOWN'} soft={1 if soft else 0} "
+            f"path_start={self._coil_text(baseline)} final_end={self._coil_text(final_end)} "
+            f"path_delta={self._coil_text(delta)} gentle_threshold={threshold:.1f} "
+            f"confirmed={1 if confirmed else 0} final_reads={reads}")
+        if not confirmed:
+            return (f"ViViD {self.name}: filament did not reach the gears of {extruder.name}, "
+                    f"no coil response after the {total:.1f}mm push for {lane.name} "
+                    f"(delta {self._coil_text(delta)}, needs {threshold:.1f})")
+        self.logger.info(f"ViViD {self.name}: {lane.name} reached the nozzle of "
+                         f"{extruder.name} (coil delta {delta:.1f})")
+        return None
+
+    def _u1_feed_to_sensor(self, lane: AFCLane, extruder: AFCExtruder) -> Optional[str]:
+        """
+        Feeds the unsynced lane to the toolhead sensor or buffer, as the load's own last step
+        to the toolhead does, unless the sensor already reads filament.
+
+        :param lane: Lane being loaded
+        :param extruder: Its U1 head
+        :return Optional[str]: Why the feed failed, None with the tip at the sensor
+        """
+        afc = self.afc
+        homing = (afc.homing_enabled
+                  and afc.home_to_tool)
+        distance = lane.short_move_dis
+        attempts = int(afc.tool_homing_distance / lane.short_move_dis)
+        if homing:
+            distance = (lane.dist_hub if lane.is_direct_dist()
+                        else lane.hub_obj.afc_bowden_length)
+            attempts = 2
+        for _ in range(attempts):
+            if lane.get_toolhead_pre_sensor_state():
+                return None
+            _, _, warn = lane.move_to(distance, SpeedMode.SHORT,
+                                      endstop=lane.get_toolhead_endstop(), use_homing=homing)
+            if warn == AFCMoveWarning.ERROR:
+                return (f"ViViD {self.name}: filament did not reach the gears of "
+                        f"{extruder.name}, homing error on the retry feed for {lane.name}")
+        if lane.get_toolhead_pre_sensor_state():
+            return None
+        return (f"ViViD {self.name}: filament did not reach the gears of {extruder.name}, "
+                f"the retry feed did not reach the toolhead sensor for {lane.name}")
+
+    def _u1_release_buffer(self, lane: AFCLane, extruder: AFCExtruder) -> Optional[str]:
+        """
+        The load's ram check after a retry's push: unsync, retract the lane off the advance
+        switch, sync. Only on a head that loads against the buffer.
+
+        :param lane: Lane being loaded
+        :param extruder: Its U1 head
+        :return Optional[str]: Why the buffer did not release, None once it has
+        """
+        if extruder.tool_start != "buffer":
+            return None
+        lane.unsync_to_extruder()
+        checks = 0
+        while lane.get_toolhead_pre_sensor_state():
+            lane.move_advanced(lane.short_move_dis * -1, SpeedMode.SHORT)
+            checks += 1
+            self.reactor.pause(self.reactor.monotonic() + 0.1)
+            if checks > self.afc.tool_max_load_checks:
+                return (f"ViViD {self.name}: buffer did not release after "
+                        f"{self.afc.tool_max_load_checks} short moves for {lane.name}")
+        lane.sync_to_extruder()
+        return None
+
+    def _u1_retry_push(self, lane: AFCLane, extruder: AFCExtruder, total: float,
+                       remaining: float) -> Optional[str]:
+        """
+        One retry, as AFC_BMCU's U1 load: the extruder takes back the last push, the tip is
+        fed back to the sensor if it reads clear, then a fresh baseline and the bite, capture
+        and push to the nozzle. The lane is synced for the extruder moves, the ViViD's own
+        drive follows them. The buffer is released as the load's ram check does.
+
+        :param lane: Lane being loaded
+        :param extruder: Its U1 head
+        :param total: The head's `tool_stn` in mm
+        :param remaining: Mm of `tool_stn` left after the bite and the capture
+        :return Optional[str]: Why the retry could not run, None once the push is done
+        """
+        afc = self.afc
+        afc.move_e_pos(-total, self.U1_BITE_FEED / 60.0, "ViViD undo push", wait_tool=True)
+        lane.unsync_to_extruder()
+        failure = self._u1_feed_to_sensor(lane, extruder)
+        if failure is not None:
+            return failure
+        lane.sync_to_extruder()
+        lane.activate_toolhead_extruder()
+        self._coil_baseline = self._coil_signal(extruder)
+        afc.move_e_pos(self.U1_BITE_MM, self.U1_BITE_FEED / 60.0, "ViViD bite", wait_tool=True)
+        afc.move_e_pos(self.U1_CAPTURE_MM, self.U1_CAPTURE_FEED / 60.0, "ViViD capture",
+                       wait_tool=True)
+        afc.move_e_pos(remaining, self._u1_push_speed(lane, extruder) / 60.0, "ViViD to nozzle",
+                       wait_tool=True)
+        return self._u1_release_buffer(lane, extruder)
+
+    def _u1_confirm_load(self, lane: AFCLane, extruder: AFCExtruder) -> Optional[str]:
+        """
+        The coil check on the load just done and, when it fails, AFC_BMCU's retries. The head
+        moves to the purge chute once, before the first retry. A confirmed coil is never
+        retried.
+
+        :param lane: Lane being loaded
+        :param extruder: Its U1 head
+        :return Optional[str]: Why the load failed, None once confirmed
+        """
+        total = float(extruder.tool_stn or 0)
+        remaining = total - self.U1_BITE_MM - self.U1_CAPTURE_MM
+        name = lane.name
+        failure = self._u1_coil_check(lane, extruder, total, 1)
+        if failure is None:
+            return None
+        if remaining <= 0:
+            return (f"{failure}. {extruder.name} tool_stn {total:.1f}mm leaves no push to the "
+                    f"nozzle after the {self.U1_BITE_MM:.1f}mm bite and the "
+                    f"{self.U1_CAPTURE_MM:.1f}mm capture, so it cannot be retried")
+        self.gcode.run_script_from_command(self.U1_CHUTE_MOVE)
+        for attempt in range(2, self.U1_BITE_RETRIES + 1):
+            self.logger.raw(f"{failure}: retrying {name}, attempt {attempt} of "
+                            f"{self.U1_BITE_RETRIES}")
+            retry_failure = self._u1_retry_push(lane, extruder, total, remaining)
+            if retry_failure is not None:
+                return retry_failure
+            failure = self._u1_coil_check(lane, extruder, total, attempt)
+            if failure is None:
+                return None
+        return (f"{failure}, attempt {self.U1_BITE_RETRIES} of {self.U1_BITE_RETRIES}. "
+                f"Load {name} again to run the push and the coil check again, or "
+                f"SET_LANE_LOADED LANE={name} if it is loaded.")
+
+    def unit_confirm_tool_load(self, lane: AFCLane, extruder: AFCExtruder) -> bool:
+        """
+        Called by the load after its own steps, before the lane is reported loaded. When the
+        coil check applies the load passes it or, after the retries, fails as a lane failure.
+
+        :param lane: Lane being loaded
+        :param extruder: Extruder the lane loaded into
+        :return bool: True when the load stands, False after reporting a lane failure
+        """
+        if not self._u1_coil_applies(extruder):
+            return True
+        self.afc.toolhead.wait_moves()
+        failure = self._u1_confirm_load(lane, extruder)
+        if failure is None:
+            return True
+        lane.unsync_to_extruder()
+        self.afc.error.handle_lane_failure(lane, failure, pause=self.afc.function.in_print())
+        return False
 
 def load_config_prefix(config: ConfigWrapper) -> AFC_vivid:
     """

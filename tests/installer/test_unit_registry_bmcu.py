@@ -95,9 +95,29 @@ class TestMessage:
         message = unit().message(ctx, UnitSelection(installation_type=BMCU))
         assert f"{ctx.afc_config_dir}/AFC_BMCU_1.cfg" in message
         assert "serial_port" in message
-        assert "BMCU-Klipper firmware (1.0.2 or 1.0.4)" in message
+        assert "BMCU-Klipper's firmware 1.0.4" in message
         assert "AFC_BMCU_CALIBRATE_BUFFER UNIT=BMCU_1" in message
         assert "CALIBRATE_AFC BOWDEN=<lane>" in message
+        assert "AFC_SET_MERGER_DIST LANE=<lane> DISTANCE=<mm>" in message
+        assert "Staged filament stops at the merger, dist_hub from the BMCU." in message
+        assert (message.index("AFC_BMCU_CALIBRATE_BUFFER")
+                < message.index("CALIBRATE_AFC LANE=<lane>")
+                < message.index("CALIBRATE_AFC BOWDEN=<lane>"))
+        assert "tool_stn" not in message
+        assert "udevadm" not in message
+
+    def test_on_a_u1_adds_tool_stn_and_the_serial_rule(self, printer_tree: PrinterTree) -> None:
+        ctx = make_ctx(printer_tree)
+        ctx.is_snapmaker = True
+        message = unit().message(ctx, UnitSelection(installation_type=BMCU))
+        assert ("- On the Snapmaker U1, set tool_stn: 70 in the [AFC_extruder] the BMCU "
+                "feeds (e2 in the template).") in message
+        assert "/etc/udev/rules.d/99-afc-bmcu.rules:\n" in message
+        assert '  SUBSYSTEM=="tty", KERNEL=="ttyUSB*", GROUP="lava", MODE="0660"\n' in message
+        assert ('  SUBSYSTEM=="tty", KERNEL=="ttyCH343USB*", GROUP="lava", MODE="0660"\n'
+                in message)
+        assert "udevadm control --reload-rules and udevadm trigger" in message
+        assert message.index("udevadm") < message.index("AFC_BMCU_CALIBRATE_BUFFER")
 
 
 class TestAdditionalOptions:

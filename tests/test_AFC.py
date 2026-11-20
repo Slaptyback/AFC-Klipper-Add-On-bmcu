@@ -173,7 +173,81 @@ def _make_afc():
     obj.disable_print_temp_check = False
     obj.enable_multiple_mapping = False
     obj.active_led_effects = []
+    obj.manual_home_has_probe_pos_param = False
+    obj.manual_home_requires_gcmd = False
     return obj
+
+
+# ── _detect_manual_home_signature ───────────────────────────────────────────────
+
+class TestDetectManualHomeSignature:
+    def test_legacy_signature_sets_both_flags_false(self):
+        """Neither probe_pos nor gcmd exist: both flags stay False."""
+        class FakePhoming:
+            def manual_home(self, toolhead, endstops, pos, speed, triggered, check_triggered):
+                pass
+
+        obj = _make_afc()
+        obj._detect_manual_home_signature(FakePhoming())
+        assert obj.manual_home_has_probe_pos_param is False
+        assert obj.manual_home_requires_gcmd is False
+
+    def test_probe_pos_param_sets_only_that_flag(self):
+        """Upstream Klipper's probe_pos addition, without Kalico's gcmd."""
+        class FakePhoming:
+            def manual_home(self, toolhead, endstops, pos, speed, triggered,
+                            check_triggered, probe_pos=False):
+                pass
+
+        obj = _make_afc()
+        obj._detect_manual_home_signature(FakePhoming())
+        assert obj.manual_home_has_probe_pos_param is True
+        assert obj.manual_home_requires_gcmd is False
+
+    def test_required_gcmd_param_sets_only_that_flag(self):
+        """Kalico PR #1052: gcmd is required (no default), probe_pos absent."""
+        class FakePhoming:
+            def manual_home(self, toolhead, endstops, pos, speed, triggered,
+                            check_triggered, gcmd):
+                pass
+
+        obj = _make_afc()
+        obj._detect_manual_home_signature(FakePhoming())
+        assert obj.manual_home_has_probe_pos_param is False
+        assert obj.manual_home_requires_gcmd is True
+
+    def test_gcmd_param_with_default_does_not_set_requires_flag(self):
+        """A gcmd parameter with a default is optional, not required."""
+        class FakePhoming:
+            def manual_home(self, toolhead, endstops, pos, speed, triggered,
+                            check_triggered, gcmd=None):
+                pass
+
+        obj = _make_afc()
+        obj._detect_manual_home_signature(FakePhoming())
+        assert obj.manual_home_requires_gcmd is False
+
+    def test_both_probe_pos_and_required_gcmd_set_both_flags(self):
+        """Both flags are independent: both can be True at once."""
+        class FakePhoming:
+            def manual_home(self, toolhead, endstops, pos, speed, triggered,
+                            check_triggered, probe_pos, gcmd):
+                pass
+
+        obj = _make_afc()
+        obj._detect_manual_home_signature(FakePhoming())
+        assert obj.manual_home_has_probe_pos_param is True
+        assert obj.manual_home_requires_gcmd is True
+
+    def test_uninspectable_manual_home_leaves_flags_unset(self):
+        """If manual_home isn't inspectable, both flags keep their defaults."""
+        class FakePhoming:
+            manual_home = object()
+
+        obj = _make_afc()
+        obj._detect_manual_home_signature(FakePhoming())
+        assert obj.manual_home_has_probe_pos_param is False
+        assert obj.manual_home_requires_gcmd is False
 
 
 # ── _remove_after_last ────────────────────────────────────────────────────────
@@ -370,6 +444,66 @@ def _make_afc_for_check_extruder_temp(
     )
 
     return obj, heater, extruder, pheaters, lane
+
+
+class TestRunScript:
+    """Covers afc.run_script's three-way mutex dispatch.
+
+    `gcmd.run_script` (newer Kalico) is preferred whenever `gcmd` has it.
+    Otherwise, whether the gcode mutex is already held decides between
+    `run_script_from_command` (reentrant: must not re-acquire it, or it
+    deadlocks) and `self.gcode.run_script` (not reentrant: must acquire it,
+    or a legacy/unprotected call can fail outright -- e.g. a macro that
+    itself calls other macros).
+    """
+
+    def test_gcmd_with_run_script_uses_it(self):
+        obj = _make_afc()
+        gcmd = MagicMock(spec=["run_script"])
+
+        obj.run_script("G28", gcmd)
+
+        gcmd.run_script.assert_called_once_with("G28")
+        obj.gcode.run_script_from_command.assert_not_called()
+        obj.gcode.run_script.assert_not_called()
+
+    def test_gcmd_without_run_script_and_mutex_held_uses_run_script_from_command(self):
+        obj = _make_afc()
+        obj.gcode.get_mutex.return_value.test.return_value = True
+        gcmd = MagicMock(spec=[])
+
+        obj.run_script("G28", gcmd)
+
+        obj.gcode.run_script_from_command.assert_called_once_with("G28")
+        obj.gcode.run_script.assert_not_called()
+
+    def test_gcmd_without_run_script_and_mutex_not_held_uses_gcode_run_script(self):
+        obj = _make_afc()
+        obj.gcode.get_mutex.return_value.test.return_value = False
+        gcmd = MagicMock(spec=[])
+
+        obj.run_script("G28", gcmd)
+
+        obj.gcode.run_script.assert_called_once_with("G28")
+        obj.gcode.run_script_from_command.assert_not_called()
+
+    def test_no_gcmd_and_mutex_held_uses_run_script_from_command(self):
+        obj = _make_afc()
+        obj.gcode.get_mutex.return_value.test.return_value = True
+
+        obj.run_script("PAUSE")
+
+        obj.gcode.run_script_from_command.assert_called_once_with("PAUSE")
+        obj.gcode.run_script.assert_not_called()
+
+    def test_no_gcmd_and_mutex_not_held_uses_gcode_run_script(self):
+        obj = _make_afc()
+        obj.gcode.get_mutex.return_value.test.return_value = False
+
+        obj.run_script("PAUSE")
+
+        obj.gcode.run_script.assert_called_once_with("PAUSE")
+        obj.gcode.run_script_from_command.assert_not_called()
 
 
 class TestCheckExtruderTemp:
@@ -1235,7 +1369,7 @@ class TestChangeTool_SameLane:
         """_handle_activate_extruder(0) is called to re-sync the lane."""
         obj, cur_lane = self._make()
         obj.CHANGE_TOOL(cur_lane)
-        obj.function._handle_activate_extruder.assert_called_once_with(0)
+        obj.function._handle_activate_extruder.assert_called_once_with(0, None)
 
     def test_save_pos_not_called(self):
         """save_pos is NOT called when the lane is already loaded."""
@@ -1400,6 +1534,55 @@ class TestChangeTool_UnloadPath:
 
 
 # ── CHANGE_TOOL: load path outcomes ───────────────────────────────────────────
+
+class TestReplayFileLineOnResume:
+    """Tests for afc._replay_file_line_on_resume."""
+
+    @staticmethod
+    def _build(snapmaker=True, sdcard_present=True, from_file=True):
+        from tests.conftest import MockConfig, MockLogger, MockPrinter
+
+        printer = MockPrinter()
+        obj = afc(MockConfig(name="AFC", printer=printer, values={}))
+        obj.logger = MockLogger()
+        obj.snapmaker_printer = snapmaker
+        sdcard = MagicMock()
+        sdcard.file_position = 7693080
+        sdcard.is_cmd_from_sd.return_value = from_file
+        if sdcard_present:
+            printer._objects["virtual_sdcard"] = sdcard
+        return obj, sdcard
+
+    def test_rewinds_to_start_of_current_line(self):
+        obj, sdcard = self._build()
+        obj._replay_file_line_on_resume(False)
+        sdcard.set_file_position.assert_called_once_with(7693080)
+        assert obj.logger.messages == [
+            ("info", "Tool change did not finish, it will run again when the print resumes")]
+
+    def test_not_a_snapmaker_printer_does_not_rewind(self):
+        obj, sdcard = self._build(snapmaker=False)
+        obj._replay_file_line_on_resume(False)
+        sdcard.set_file_position.assert_not_called()
+        assert obj.logger.messages == []
+
+    def test_infinite_runout_does_not_rewind(self):
+        obj, sdcard = self._build()
+        obj._replay_file_line_on_resume(True)
+        sdcard.set_file_position.assert_not_called()
+        assert obj.logger.messages == []
+
+    def test_no_virtual_sdcard_does_not_log(self):
+        obj, _ = self._build(sdcard_present=False)
+        obj._replay_file_line_on_resume(False)
+        assert obj.logger.messages == []
+
+    def test_command_not_from_file_does_not_rewind(self):
+        obj, sdcard = self._build(from_file=False)
+        obj._replay_file_line_on_resume(False)
+        sdcard.set_file_position.assert_not_called()
+        assert obj.logger.messages == []
+
 
 class TestChangeTool_LoadPath:
     """Tests for the TOOL_LOAD call and its success/failure outcomes."""
@@ -1667,6 +1850,36 @@ class TestChangeTool_InfiniteRunout:
         obj.LANE_UNLOAD.assert_not_called()
 
 
+class TestChangeTool_PrepNotDoneAdjustingTemperature:
+    """Regression test for GH #781: current_lane_name/unload_lane must be
+    defined even when cur_lane._afc_prep_done is False, since the sibling
+    adjusting_temperature block references them unconditionally and would
+    otherwise raise UnboundLocalError."""
+
+    def test_no_unbound_local_error_and_park_wipe_skipped(self):
+        """infinite_runout (with differing extruders) makes adjusting_temperature
+        True without needing TOOL_UNLOAD to run, so prep_done=False alone
+        exercises the gap between the two sibling blocks."""
+        obj, cur_lane, current_lane = _make_afc_for_change_tool(
+            next_extruder_name="extruder1", current_extruder_name="extruder0",
+        )
+        cur_lane.status = AFCLaneState.INFINITE_RUNOUT
+        cur_lane._afc_prep_done = False
+        obj.park = True
+        obj.park_cmd = "PARK_MACRO"
+        obj.wipe = True
+        obj.wipe_cmd = "WIPE_MACRO"
+
+        obj.CHANGE_TOOL(cur_lane)
+
+        # CHANGE_TOOL catches all exceptions broadly, so an UnboundLocalError
+        # on current_lane_name/unload_lane would surface here as this generic
+        # error.AFC_error call, not as a raised exception in this test.
+        obj.error.AFC_error.assert_not_called()
+        obj.TOOL_UNLOAD.assert_not_called()
+        obj.gcode.run_script_from_command.assert_not_called()
+
+
 # ── CHANGE_TOOL: exception handling ──────────────────────────────────────────
 
 class TestChangeTool_ExceptionHandling:
@@ -1715,6 +1928,35 @@ class TestChangeTool_ExceptionHandling:
         obj, cur_lane = self._make_raising_fixture()
         obj.CHANGE_TOOL(cur_lane)
         assert obj.next_lane_load is None
+
+    ERROR_MSG = ("An unexpected error occurred during CHANGE_TOOL. "
+                 "Please check the logs and report this issue to developers.")
+
+    def _make_replay_fixture(self, in_print=True):
+        """Return a raising fixture with the file rewind stubbed so its calls can be checked."""
+        obj, cur_lane = self._make_raising_fixture()
+        obj.function.in_print.return_value = in_print
+        obj._replay_file_line_on_resume = MagicMock()
+        return obj, cur_lane
+
+    def test_in_print_replays_line_and_pauses(self):
+        obj, cur_lane = self._make_replay_fixture()
+        obj.CHANGE_TOOL(cur_lane)
+        obj._replay_file_line_on_resume.assert_called_once_with(False)
+        obj.error.AFC_error.assert_called_once_with(self.ERROR_MSG, pause=True)
+
+    def test_not_in_print_does_not_replay_line(self):
+        obj, cur_lane = self._make_replay_fixture(in_print=False)
+        obj.CHANGE_TOOL(cur_lane)
+        obj._replay_file_line_on_resume.assert_not_called()
+        obj.error.AFC_error.assert_called_once_with(self.ERROR_MSG, pause=False)
+
+    def test_infinite_runout_state_is_captured_before_status_changes(self):
+        obj, cur_lane = self._make_replay_fixture()
+        cur_lane.status = AFCLaneState.INFINITE_RUNOUT
+        obj.CHANGE_TOOL(cur_lane)
+        assert cur_lane.status == AFCLaneState.LOADED
+        obj._replay_file_line_on_resume.assert_called_once_with(True)
 
     def test_afc_error_pause_arg_reflects_in_print(self):
         """error.AFC_error is called with pause= matching function.in_print()."""
@@ -1825,6 +2067,92 @@ class TestCmdChange_ToolCheckBypass_CheckHomed():
 
         ret = obj.cmd_CHANGE_TOOL(gcmd)
         assert not ret
+
+class TestCmdChangeTool_UnmappedLane:
+    """cmd_CHANGE_TOOL with LANE= naming a lane that has no T command (map NONE)."""
+
+    @staticmethod
+    def _make_afc_for_cmd(in_print=False):
+        from tests.conftest import MockConfig, MockLogger, MockPrinter
+        obj = afc(MockConfig(name="AFC", printer=MockPrinter(), values={}))
+        obj.logger = MockLogger()
+        obj.error = MagicMock()
+        obj.function = MagicMock()
+        obj.function.check_homed.return_value = True
+        obj.function.in_print.return_value = in_print
+        obj._check_bypass = MagicMock(return_value=False)
+        obj.CHANGE_TOOL = MagicMock()
+        obj.unmapped = MagicMock(name="B1")
+        obj.unmapped.current_map = ""
+        obj.mapped = MagicMock(name="B3")
+        obj.mapped.current_map = ""
+        obj.lanes = {"B1": obj.unmapped, "B3": obj.mapped}
+        obj.tool_cmds = {"T4": "B3"}
+        return obj
+
+    @staticmethod
+    def _make_gcmd(lane, extra=None):
+        params = {"LANE": lane, "PURGE_LENGTH": None, "NEW_EXTRUDER_TEMP": None}
+        params.update(extra or {})
+        commandline = "CHANGE_TOOL" if lane is None else f"CHANGE_TOOL LANE={lane}"
+        return _build_gcmd(params, commandline=commandline)
+
+    def test_unmapped_lane_outside_print_loads_it_by_name(self):
+        obj = self._make_afc_for_cmd()
+        gcmd = self._make_gcmd("B1")
+        obj.cmd_CHANGE_TOOL(gcmd)
+        obj.CHANGE_TOOL.assert_called_once_with(obj.unmapped, None, new_extruder_temp=None,
+                                                gcmd=gcmd)
+        obj.error.AFC_error.assert_not_called()
+        assert obj.unmapped.current_map == ""
+        assert obj.logger.messages == [("debug", "CHANGE_TOOL: cmd-CHANGE_TOOL LANE=B1")]
+
+    def test_unmapped_lane_name_matches_case_insensitively(self):
+        obj = self._make_afc_for_cmd()
+        gcmd = self._make_gcmd("b1")
+        obj.cmd_CHANGE_TOOL(gcmd)
+        obj.CHANGE_TOOL.assert_called_once_with(obj.unmapped, None, new_extruder_temp=None,
+                                                gcmd=gcmd)
+        obj.error.AFC_error.assert_not_called()
+
+    def test_unmapped_lane_passes_purge_length_and_temperature(self):
+        obj = self._make_afc_for_cmd()
+        gcmd = self._make_gcmd("B1", {"PURGE_LENGTH": "80", "NEW_EXTRUDER_TEMP": "215"})
+        obj.cmd_CHANGE_TOOL(gcmd)
+        obj.CHANGE_TOOL.assert_called_once_with(obj.unmapped, 80.0, new_extruder_temp=215.0,
+                                                gcmd=gcmd)
+
+    def test_unmapped_lane_in_print_is_refused(self):
+        obj = self._make_afc_for_cmd(in_print=True)
+        obj.cmd_CHANGE_TOOL(self._make_gcmd("B1"))
+        obj.CHANGE_TOOL.assert_not_called()
+        obj.error.AFC_error.assert_called_once_with(
+            "I did not understand the change -- CHANGE_TOOL LANE=B1", pause=True)
+        assert obj.logger.messages == [("debug", "CHANGE_TOOL: cmd-CHANGE_TOOL LANE=B1")]
+
+    def test_mapped_lane_outside_print_still_uses_its_t_command(self):
+        obj = self._make_afc_for_cmd()
+        gcmd = self._make_gcmd("B3")
+        obj.cmd_CHANGE_TOOL(gcmd)
+        obj.CHANGE_TOOL.assert_called_once_with(obj.mapped, None, new_extruder_temp=None,
+                                                gcmd=gcmd)
+        assert obj.mapped.current_map == "T4"
+        obj.error.AFC_error.assert_not_called()
+
+    def test_unknown_lane_outside_print_is_refused(self):
+        obj = self._make_afc_for_cmd()
+        obj.cmd_CHANGE_TOOL(self._make_gcmd("B9"))
+        obj.CHANGE_TOOL.assert_not_called()
+        obj.error.AFC_error.assert_called_once_with(
+            "I did not understand the change -- CHANGE_TOOL LANE=B9", pause=False)
+        assert obj.logger.messages == [("debug", "CHANGE_TOOL: cmd-CHANGE_TOOL LANE=B9")]
+
+    def test_no_lane_outside_print_is_refused(self):
+        obj = self._make_afc_for_cmd()
+        obj.cmd_CHANGE_TOOL(self._make_gcmd(None))
+        obj.CHANGE_TOOL.assert_not_called()
+        obj.error.AFC_error.assert_called_once_with(
+            "I did not understand the change -- CHANGE_TOOL", pause=False)
 
 class TestCmdChangeTool_SnapmakerPath:
     def _make_gcmd(self, tcmd="T0"):
@@ -1944,7 +2272,7 @@ class TestToolLoad_DestExtruderAlreadyLoaded:
         and since it succeeds, no unload error is recorded."""
         obj, target_lane, loaded_lane, dest_extruder = _make_afc_for_dest_extruder_loaded()
         obj.TOOL_LOAD(target_lane)
-        obj.TOOL_UNLOAD.assert_called_once_with(loaded_lane, set_start_time=False)
+        obj.TOOL_UNLOAD.assert_called_once_with(loaded_lane, set_start_time=False, gcmd=None)
         obj.afc_stats.increase_unload_error_count.assert_not_called()
 
     def test_aborts_if_unload_fails(self):
@@ -1993,7 +2321,7 @@ class TestToolLoad_DestExtruderAlreadyLoaded:
         target_lane.tool_swap = MagicMock()
 
         call_order = []
-        target_lane.tool_swap.side_effect = lambda: call_order.append("swap")
+        target_lane.tool_swap.side_effect = lambda gcmd=None: call_order.append("swap")
         obj.TOOL_UNLOAD.side_effect = lambda *a, **kw: (call_order.append("unload"), True)[1]
 
         obj.TOOL_LOAD(target_lane)
@@ -2003,7 +2331,7 @@ class TestToolLoad_DestExtruderAlreadyLoaded:
         assert call_order.index("swap") < call_order.index("unload"), (
             f"tool_swap must precede TOOL_UNLOAD; order was {call_order}"
         )
-        obj.TOOL_UNLOAD.assert_called_once_with(loaded_lane, set_start_time=False)
+        obj.TOOL_UNLOAD.assert_called_once_with(loaded_lane, set_start_time=False, gcmd=None)
 
 
 # ── td1_present property ─────────────────────────────────────────────────────
@@ -2219,7 +2547,7 @@ class TestCmdToolLoad_LaneLoadedGuard:
         obj.cmd_TOOL_LOAD(gcmd)
 
         obj.error.AFC_error.assert_not_called()
-        obj.TOOL_LOAD.assert_called_once_with(lane, None)
+        obj.TOOL_LOAD.assert_called_once_with(lane, None, gcmd=gcmd)
 
     def test_increase_load_error_count_called_with_afc_instance(self):
         """increase_load_error_count() now takes the afc instance itself (it,
@@ -2246,7 +2574,7 @@ class TestCmdToolLoad_LaneLoadedGuard:
         obj.cmd_TOOL_LOAD(gcmd)
 
         obj.error.AFC_error.assert_not_called()
-        obj.TOOL_LOAD.assert_called_once_with(lane, None)
+        obj.TOOL_LOAD.assert_called_once_with(lane, None, gcmd=gcmd)
 
 
 class TestCmdToolLoad_UnknownLane:
@@ -3712,7 +4040,7 @@ class TestLoadSequenceDefaultPathSuccess:
     def test_sync_to_extruder_called(self):
         afc, lane, hub, extruder = self._make()
         afc.load_sequence(lane, hub, extruder)
-        lane.sync_to_extruder.assert_called_once_with()
+        lane.sync_to_extruder.assert_called_once_with(gcmd=None)
 
     def test_status_set_to_tool_loaded(self):
         """status passes through TOOL_LOADED right after sync_to_extruder,
@@ -3822,7 +4150,7 @@ class TestToolLoadNeedPurge:
         afc._check_extruder_temp.assert_called_once_with(lane)
         afc.afcDeltaTime.log_with_time.assert_called_once_with("Done heating toolhead")
         afc.do_poop_kick_wipe.assert_called_once_with(cur_lane=lane, cur_extruder=lane.extruder_obj,
-                                                      purge_length=purge_length)
+                                                      purge_length=purge_length, gcmd=None)
         afc.restore_toolhead_temp.assert_called_once_with(100)
         afc.save_vars.assert_called_once_with()
         afc.gcode.run_script_from_command.assert_not_called()
@@ -3840,7 +4168,7 @@ class TestToolLoadNeedPurge:
         afc._check_extruder_temp.assert_called_once_with(lane)
         afc.afcDeltaTime.log_with_time.assert_called_once_with("Done heating toolhead")
         afc.do_poop_kick_wipe.assert_called_once_with(cur_lane=lane, cur_extruder=lane.extruder_obj,
-                                                      purge_length=purge_length)
+                                                      purge_length=purge_length, gcmd=None)
         afc.restore_toolhead_temp.assert_called_once_with(100)
         afc.save_vars.assert_called_once_with()
         afc.gcode.run_script_from_command.assert_not_called()
@@ -3855,7 +4183,7 @@ class TestToolLoadNeedPurge:
         afc._check_extruder_temp.assert_called_once_with(lane)
         afc.afcDeltaTime.log_with_time.assert_not_called()
         afc.do_poop_kick_wipe.assert_called_once_with(cur_lane=lane, cur_extruder=lane.extruder_obj,
-                                                      purge_length=purge_length)
+                                                      purge_length=purge_length, gcmd=None)
         afc.restore_toolhead_temp.assert_called_once_with(100)
         afc.save_vars.assert_called_once_with()
         afc.gcode.run_script_from_command.assert_not_called()
@@ -3871,7 +4199,7 @@ class TestToolLoadNeedPurge:
         afc._check_extruder_temp.assert_called_once_with(lane)
         afc.afcDeltaTime.log_with_time.assert_called_once_with("Done heating toolhead")
         afc.do_poop_kick_wipe.assert_called_once_with(cur_lane=lane, cur_extruder=lane.extruder_obj,
-                                                      purge_length=purge_length)
+                                                      purge_length=purge_length, gcmd=None)
         afc.restore_toolhead_temp.assert_called_once_with(100)
         afc.save_vars.assert_called_once_with()
         afc.gcode.run_script_from_command.assert_called_once_with(afc.post_load_macro)
@@ -4090,7 +4418,7 @@ class TestLoadSequenceUnitLoadLane:
         result = afc.load_sequence(lane, hub, extruder)
 
         assert result is True
-        lane.unit_obj.unit_load_lane.assert_called_once_with(lane, extruder)
+        lane.unit_obj.unit_load_lane.assert_called_once_with(lane, extruder, gcmd=None)
         lane.set_tool_loaded.assert_called_once_with(normal_toolchange=True)
         lane.enable_buffer.assert_called_once_with(disable_fault=True)
         afc.save_vars.assert_called_once_with()
@@ -4102,7 +4430,7 @@ class TestLoadSequenceUnitLoadLane:
         result = afc.load_sequence(lane, hub, extruder)
 
         assert result is False
-        lane.unit_obj.unit_load_lane.assert_called_once_with(lane, extruder)
+        lane.unit_obj.unit_load_lane.assert_called_once_with(lane, extruder, gcmd=None)
         lane.set_tool_loaded.assert_not_called()
         afc.save_vars.assert_not_called()
 
@@ -4163,7 +4491,7 @@ class TestLoadSequenceUnitLoadLane:
         result = afc.load_sequence(lane, hub, extruder, load_to_gears=True)
 
         assert result is True
-        lane.sync_to_extruder.assert_called_once_with()
+        lane.sync_to_extruder.assert_called_once_with(gcmd=None)
         afc.move_e_pos.assert_not_called()
         lane.set_tool_loaded.assert_called_once_with(normal_toolchange=True)
         lane.enable_buffer.assert_called_once_with(disable_fault=True)
@@ -4192,7 +4520,7 @@ class TestUnloadSequenceUnitUnloadLane:
         result = afc.unload_sequence(lane, hub, extruder)
 
         assert result is False
-        lane.unit_obj.unit_unload_lane.assert_called_once_with(lane, extruder)
+        lane.unit_obj.unit_unload_lane.assert_called_once_with(lane, extruder, gcmd=None)
 
     def test_unit_unload_lane_success_does_not_return_false(self):
         afc, lane, hub, extruder = self._make()
@@ -4202,7 +4530,7 @@ class TestUnloadSequenceUnitUnloadLane:
 
         result = afc.unload_sequence(lane, hub, extruder)
 
-        lane.unit_obj.unit_unload_lane.assert_called_once_with(lane, extruder)
+        lane.unit_obj.unit_unload_lane.assert_called_once_with(lane, extruder, gcmd=None)
         assert result is True
         lane.disable_buffer.assert_called_once_with()
 
@@ -4417,7 +4745,7 @@ class TestToolLoadDisplayStatusLifecycle:
 
         events = []
         afc._set_display_status = MagicMock(
-            side_effect=lambda var, val: events.append(('display', var, val)))
+            side_effect=lambda var, val, gcmd=None: events.append(('display', var, val)))
         return afc, lane, events
 
     def test_pushing_true_then_false_around_successful_load(self):
@@ -4456,7 +4784,7 @@ class TestToolLoadDisplayStatusLifecycle:
         assert afc.TOOL_LOAD(lane, load_to_gears=True)
 
         afc.load_sequence.assert_called_once_with(
-            lane, lane.hub_obj, lane.extruder_obj, True)
+            lane, lane.hub_obj, lane.extruder_obj, True, gcmd=None)
         lane.espooler.do_assist_move.assert_not_called()
         afc.do_poop_kick_wipe.assert_not_called()
         lane.get_td1_data_load.assert_not_called()
@@ -4473,10 +4801,10 @@ class TestToolLoadDisplayStatusLifecycle:
         assert afc.TOOL_LOAD(lane)
 
         afc.load_sequence.assert_called_once_with(
-            lane, lane.hub_obj, lane.extruder_obj, False)
+            lane, lane.hub_obj, lane.extruder_obj, False, gcmd=None)
         lane.espooler.do_assist_move.assert_called_once_with()
         afc.do_poop_kick_wipe.assert_called_once_with(
-            cur_lane=lane, cur_extruder=lane.extruder_obj, purge_length=None)
+            cur_lane=lane, cur_extruder=lane.extruder_obj, purge_length=None, gcmd=None)
         lane.get_td1_data_load.assert_called_once_with()
         lane.extruder_obj.estats.tc_tool_load.increase_count.assert_called_once_with()
         lane.lane_load_count.increase_count.assert_called_once_with()
@@ -4524,7 +4852,7 @@ class TestToolUnloadDisplayStatusLifecycle:
 
         events = []
         afc._set_display_status = MagicMock(
-            side_effect=lambda var, val: events.append(('display', var, val)))
+            side_effect=lambda var, val, gcmd=None: events.append(('display', var, val)))
         return afc, lane, events
 
     def test_retraction_true_then_false_around_successful_unload(self):
@@ -4576,6 +4904,129 @@ class TestToolUnloadDisplayStatusLifecycle:
         afc.restore_toolhead_temp.assert_not_called()
 
 
+class TestToolUnload_CurLaneNoneAfterToolSwap:
+    """Regression test for GH #773: a tool_swap triggered inside TOOL_UNLOAD (because
+    the active extruder differs from the lane's extruder) can leave cur_lane as None
+    when the newly active extruder reports nothing loaded. The unload block must not
+    dereference cur_lane in that case."""
+
+    def _make(self):
+        afc, lane, _ = TestToolUnloadDisplayStatusLifecycle()._make()
+        lane.extruder_obj.th_extruder_name = "extruder1"
+        lane.tool_swap = MagicMock()
+        afc.function.get_current_extruder.return_value = "extruder0"
+        empty_extruder = MagicMock()
+        empty_extruder.lane_loaded = None
+        afc.function.get_current_extruder_obj.return_value = empty_extruder
+        afc.unload_sequence = MagicMock(return_value=True)
+        return afc, lane
+
+    def test_no_attribute_error_and_unload_sequence_skipped(self):
+        afc, lane = self._make()
+
+        result = afc.TOOL_UNLOAD(lane, force_unload=False)
+
+        assert result is True
+        lane.tool_swap.assert_called_once()
+        afc.unload_sequence.assert_not_called()
+
+    def test_state_is_idle_after_no_lane_path(self):
+        afc, lane = self._make()
+        afc.TOOL_UNLOAD(lane, force_unload=False)
+        assert afc.current_state == State.IDLE
+
+    def test_unload_sequence_still_runs_when_cur_lane_survives_swap(self):
+        """Control: when the post-swap extruder DOES still have a lane loaded,
+        cur_lane is resolved (not None) and the unload block runs as before."""
+        afc, lane = self._make()
+        survivor_lane = _make_afc_lane("AFC_stepper lane_survivor")
+        survivor_extruder = MagicMock()
+        survivor_extruder.lane_loaded = survivor_lane.name
+        afc.function.get_current_extruder_obj.return_value = survivor_extruder
+        afc.function.get_current_lane_obj.return_value = survivor_lane
+
+        result = afc.TOOL_UNLOAD(lane, force_unload=False)
+
+        assert result is True
+        afc.unload_sequence.assert_called_once()
+
+
+class TestToolLoadFailureState:
+    """TOOL_LOAD leaves LOADING when load_sequence fails without pausing."""
+
+    def _make(self):
+        return TestToolLoadDisplayStatusLifecycle()._make()
+
+    def test_unpaused_failure_returns_state_to_idle(self):
+        afc, lane, _ = self._make()
+        afc.load_sequence = MagicMock(return_value=False)
+
+        assert not afc.TOOL_LOAD(lane)
+
+        assert afc.current_state == State.IDLE
+
+    def test_paused_failure_keeps_error_state(self):
+        afc, lane, _ = self._make()
+
+        def fail_with_pause(*args, **kwargs):
+            afc.current_state = State.ERROR
+            return False
+        afc.load_sequence = MagicMock(side_effect=fail_with_pause)
+
+        assert not afc.TOOL_LOAD(lane)
+
+        assert afc.current_state == State.ERROR
+
+    def test_state_is_loading_while_load_sequence_runs(self):
+        afc, lane, _ = self._make()
+        seen = []
+        afc.load_sequence = MagicMock(
+            side_effect=lambda *args, **kwargs: seen.append(afc.current_state) or False)
+
+        assert not afc.TOOL_LOAD(lane)
+
+        assert seen == [State.LOADING]
+        assert afc.current_state == State.IDLE
+
+
+class TestToolUnloadFailureState:
+    """TOOL_UNLOAD leaves UNLOADING when unload_sequence fails without pausing."""
+
+    def _make(self):
+        return TestToolUnloadDisplayStatusLifecycle()._make()
+
+    def test_unpaused_failure_returns_state_to_idle(self):
+        afc, lane, _ = self._make()
+        afc.unload_sequence = MagicMock(return_value=False)
+
+        assert not afc.TOOL_UNLOAD(lane, force_unload=True)
+
+        assert afc.current_state == State.IDLE
+
+    def test_paused_failure_keeps_error_state(self):
+        afc, lane, _ = self._make()
+
+        def fail_with_pause(*args, **kwargs):
+            afc.current_state = State.ERROR
+            return False
+        afc.unload_sequence = MagicMock(side_effect=fail_with_pause)
+
+        assert not afc.TOOL_UNLOAD(lane, force_unload=True)
+
+        assert afc.current_state == State.ERROR
+
+    def test_state_is_unloading_while_unload_sequence_runs(self):
+        afc, lane, _ = self._make()
+        seen = []
+        afc.unload_sequence = MagicMock(
+            side_effect=lambda *args, **kwargs: seen.append(afc.current_state) or False)
+
+        assert not afc.TOOL_UNLOAD(lane, force_unload=True)
+
+        assert seen == [State.UNLOADING]
+        assert afc.current_state == State.IDLE
+
+
 class TestBypassUnloadDisplayStatus:
     """The manual bypass-unload path (_check_bypass) doesn't go through
     TOOL_UNLOAD's normal unload_sequence wrapping, so it needs its own
@@ -4588,19 +5039,19 @@ class TestBypassUnloadDisplayStatus:
 
         events = []
         afc._set_display_status = MagicMock(
-            side_effect=lambda var, val: events.append(('display', var, val)))
+            side_effect=lambda var, val, gcmd=None: events.append(('display', var, val)))
         return afc, events
 
     def test_retraction_true_then_false_around_bypass_unload(self):
         afc, events = self._make()
         afc.gcode.run_script_from_command = MagicMock(
-            side_effect=_recorder(events, 'run_script_from_command'))
+            side_effect=_recorder(events, 'run_script'))
 
         result = afc._check_bypass(unload=True)
 
         assert result is True
         assert events == [
-            ('display', 'retraction', True), 'run_script_from_command', ('display', 'retraction', False)]
+            ('display', 'retraction', True), 'run_script', ('display', 'retraction', False)]
         afc.gcode.run_script_from_command.assert_called_once_with(afc.RENAMED_UNLOAD_FILAMENT)
 
     def test_retraction_false_still_called_when_bypass_unload_raises(self):
@@ -4608,13 +5059,13 @@ class TestBypassUnloadDisplayStatus:
         # returns False - the inner finally must still fire before that happens.
         afc, events = self._make()
         afc.gcode.run_script_from_command = MagicMock(
-            side_effect=_recorder(events, 'run_script_from_command', exc=Exception("boom")))
+            side_effect=_recorder(events, 'run_script', exc=Exception("boom")))
 
         result = afc._check_bypass(unload=True)
 
         assert result is False
         assert events == [
-            ('display', 'retraction', True), 'run_script_from_command', ('display', 'retraction', False)]
+            ('display', 'retraction', True), 'run_script', ('display', 'retraction', False)]
 
 
 # ── LANE_UNLOAD: eject paths and refusal reporting ────────────────────────────
@@ -5039,3 +5490,41 @@ class TestJoinThreads:
         obj._var_write_thread.join.side_effect = lambda *a, **kw: order.append("join")
         obj.join_threads()
         assert order == ["put_nowait", "join"]
+
+
+class TestAFCLedColorValidation:
+    OPTIONS = {
+        "led_fault": "led_fault",
+        "led_ready": "led_ready",
+        "led_not_ready": "led_not_ready",
+        "led_loading": "led_loading",
+        "led_unloading": "led_unloading",
+        "led_tool_loaded": "led_tool_loaded",
+        "led_tool_loaded_idle": "led_tool_loaded_idle",
+        "led_tool_unloaded": "led_tool_unloaded",
+        "led_buffer_advancing": "led_buffer_advancing",
+        "led_buffer_trailing": "led_buffer_trailing",
+        "led_buffer_neutral": "led_buffer_neutral",
+        "led_buffer_disable": "led_buffer_disabled",
+        "led_spool_illuminate": "led_spool_illum",
+    }
+
+    @staticmethod
+    def _build(values):
+        from tests.conftest import MockConfig, MockPrinter
+        config = MockConfig(name="AFC", printer=MockPrinter(), values=values)
+        return afc(config)
+
+    @pytest.mark.parametrize("option", list(OPTIONS))
+    def test_invalid_color_raises_at_init(self, option):
+        from configfile import error
+        with pytest.raises(error) as exc:
+            self._build({option: "0.1.0,0,0"})
+        assert str(exc.value) == (
+            f"[AFC] option '{option}' has invalid LED color '0.1.0,0,0', "
+            f"expected 3 or 4 comma separated numbers from 0 to 1 (R,G,B[,W])")
+
+    @pytest.mark.parametrize("option", list(OPTIONS))
+    def test_valid_color_stored_on_attribute(self, option):
+        obj = self._build({option: "0.2,0.4,0.6,0.8"})
+        assert getattr(obj, self.OPTIONS[option]) == "0.2,0.4,0.6,0.8"

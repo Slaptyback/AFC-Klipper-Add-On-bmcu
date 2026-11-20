@@ -17,20 +17,23 @@ from __future__ import annotations
 
 import struct
 import sys
+import termios
+import types
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import pytest
 
 import extras.AFC_BMCU as bmcu_module
 from extras.AFC_BMCU import (
-    CHANNELS, MOTION_IDLE, MSG_ABORT_OP, MSG_ACK, MSG_CAL_AUTO_START,
+    CHANNELS, MOTION_IDLE, MOTION_ON_USE, MSG_ABORT_OP, MSG_ACK, MSG_CAL_AUTO_START,
     MSG_CALIBRATION, MSG_CHANNEL_RETRACT, MSG_FEED_DISTANCE, MSG_FEED_TO_CONTACT,
     MSG_GET_OP_RESULT, MSG_GET_SNAPSHOT, MSG_GET_STATUS, MSG_HELLO, MSG_HELLO_ACK,
     MSG_MARK_LOADED, MSG_MARK_UNLOADED, MSG_OP_RESULT, MSG_PING, MSG_PONG, MSG_RESET_ERROR,
     MSG_RUNTIME_SYNC, MSG_SESSION_CONFIRM, MSG_SET_MOTION, MSG_SET_SLOT_INFO, MSG_SLOT_INFO,
     MSG_SNAPSHOT, MSG_STATUS, MSG_STOP_ALL, OP_BUFFER_CALIBRATION, OP_CHANNEL_RETRACT,
     OP_FEED_DISTANCE, OP_FEED_TO_CONTACT, OP_STATE_ABORTED, OP_STATE_DONE, OP_STATE_IDLE,
-    OP_STATE_RUNNING, ROUTE_EMPTY, ROUTE_LOADED, BMCUConnection, afcBMCU, encode_packet,
+    OP_STATE_RUNNING, ROUTE_EMPTY, ROUTE_LOADED, ROUTE_UNCERTAIN, BMCUConnection, afcBMCU,
+    encode_packet,
 )
 from tests.conftest import MockAFC, MockConfig, MockLogger, MockPrinter
 
@@ -431,6 +434,10 @@ class BmcuWire:
         self.motion = [MOTION_IDLE] * 4
         self.buffer_pct = [50] * 4
         self.meters = [0.0] * 4
+        self.pwm = [0] * 4
+        # Whether a feed leaves the route UNCERTAIN as the firmware does (off for the tests
+        # written before it was modelled).
+        self.feeds_begin_route_changes = False
         self.cal_mask = 0x0F
         self.error_flags = 0
         self.event_counter = 1
@@ -482,7 +489,8 @@ class BmcuWire:
         return status_payload(
             route=list(self.route), motion=list(self.motion), present=list(self.present),
             buffer_pct=list(self.buffer_pct), cal_mask=self.cal_mask,
-            error_flags=self.error_flags, meters=list(self.meters), session=self.session,
+            error_flags=self.error_flags, meters=list(self.meters), pwm=list(self.pwm),
+            session=self.session,
             event_counter=self.event_counter,
             op_id=op["op_id"] if op else 0, op_type=op["op_type"] if op else 0,
             op_channel=op["channel"] if op else 0,
@@ -525,6 +533,12 @@ class BmcuWire:
         """
         self.running_op = {"op_id": cmd_id, "op_type": op_type, "channel": channel,
                            "target_mm": target_mm, "msg_type": msg_type}
+        # A feed begins a route change (firmware main.cpp ams_state_begin_change, called by
+        # bmcu_protocol.cpp start_distance_op for every feed): the route reads UNCERTAIN
+        # until the host commits it.
+        if (self.feeds_begin_route_changes
+            and msg_type in (MSG_FEED_TO_CONTACT, MSG_FEED_DISTANCE)):
+            self.route[channel] = ROUTE_UNCERTAIN
         if self.on_op_start is not None:
             self.on_op_start(self.running_op)
         out = [self._frame(MSG_ACK, cmd_id, ack_payload(cmd_id))]
@@ -573,6 +587,9 @@ class BmcuWire:
             return [self._frame(MSG_PONG, cmd_id, payload)]
         if msg_type == MSG_SET_MOTION:
             self.motion[payload[0]] = payload[1]
+            # Firmware 1.0.4 commits the route LOADED on ON_USE.
+            if payload[1] == bmcu_module.MOTION_ON_USE:
+                self.route[payload[0]] = ROUTE_LOADED
             if payload[1] == bmcu_module.MOTION_PULL_BACK:
                 self._pullback_channel = payload[0]
                 self._pullback_polls = 0
@@ -666,6 +683,19 @@ class FakeSerial:
         """
         return 7
 
+    def open(self) -> None:
+        """pyserial's open() after the settings are set: nothing to do on the fake."""
+
+    def setDTR(self, value: bool = True) -> None:
+        """
+        :param value: the DTR level, not modelled
+        """
+
+    def setRTS(self, value: bool = True) -> None:
+        """
+        :param value: the RTS level, not modelled
+        """
+
     def reset_input_buffer(self) -> None:
         """Count the reset."""
         self.resets += 1
@@ -743,14 +773,45 @@ class FakeSerialModule:
         return self.ports[-1]
 
 
+_REAL_SETTLE = bmcu_module.BMCUConnection._settle
+
+
+class FakeTermios:
+    """termios stand-in: the port's descriptor is a fake, so no real tty is ever touched."""
+
+    HUPCL = 0o2000
+    TCSANOW = 0
+
+    def tcgetattr(self, fd: int) -> List[Any]:
+        """
+        :param fd: the descriptor
+        :return list: an attribute list with HUPCL set
+        """
+        return [0, 0, self.HUPCL, 0, 0, 0, []]
+
+    def tcsetattr(self, fd: int, when: int, attrs: List[Any]) -> None:
+        """
+        :param fd: the descriptor
+        :param when: TCSANOW
+        :param attrs: the attribute list
+        """
+
+
 def install_serial(monkeypatch: pytest.MonkeyPatch, module: FakeSerialModule) -> None:
     """
-    Make `import serial` inside the driver return the fake module.
+    Make `import serial` inside the driver return the fake module, give the driver a fake
+    termios for the fake port, and skip the settle after the open (the connect tests run
+    the settle themselves).
 
     :param monkeypatch: pytest monkeypatch
     :param module: the fake
     """
     monkeypatch.setitem(sys.modules, "serial", module)
+    # A test that installed its own fakes for these keeps them.
+    if bmcu_module.termios is termios:
+        monkeypatch.setattr(bmcu_module, "termios", FakeTermios())
+    if bmcu_module.BMCUConnection._settle is _REAL_SETTLE:
+        monkeypatch.setattr(bmcu_module.BMCUConnection, "_settle", lambda self: None)
 
 
 def deliver(reactor: BmcuReactor, port: FakeSerial) -> Callable[[], None]:
@@ -771,7 +832,7 @@ def deliver(reactor: BmcuReactor, port: FakeSerial) -> Callable[[], None]:
 
 
 def make_connection(monkeypatch: pytest.MonkeyPatch, wire: Optional[BmcuWire] = None,
-                    connect: bool = True, firmware_check: bool = True,
+                    connect: bool = True,
                     open_error: Optional[Exception] = None,
                     runtime_payload: Any = "default", name: str = "BMCU_1",
                     port: str = "/dev/ttyACM0") -> Tuple[BMCUConnection, BmcuReactor, BmcuLogger,
@@ -782,7 +843,6 @@ def make_connection(monkeypatch: pytest.MonkeyPatch, wire: Optional[BmcuWire] = 
     :param monkeypatch: pytest monkeypatch
     :param wire: firmware model
     :param connect: run connect()
-    :param firmware_check: the connection's firmware_check
     :param open_error: Serial() failure
     :param runtime_payload: the payload to set; "default" builds a valid one
     :param name: unit name
@@ -793,7 +853,7 @@ def make_connection(monkeypatch: pytest.MonkeyPatch, wire: Optional[BmcuWire] = 
     logger = BmcuLogger()
     module = FakeSerialModule(wire, open_error)
     install_serial(monkeypatch, module)
-    conn = BMCUConnection(reactor, port, logger, 115200, name, firmware_check)  # type: ignore
+    conn = BMCUConnection(reactor, port, logger, 115200, name)  # type: ignore
     if runtime_payload == "default":
         runtime_payload = default_runtime_payload()
     conn.runtime_payload = runtime_payload
@@ -835,6 +895,8 @@ class FakeHub:
         self.fullname = f"AFC_hub {name}"
         self.afc_bowden_length = bowden
         self.afc_unload_bowden_length = bowden + 100
+        # AFC_hub.hub_clear_move_dis, as the BMCU template sets it.
+        self.hub_clear_move_dis = 30.0
         self._virtual = virtual
         # What the real AFC_hub.state reads: its switch, and for a virtual hub its lanes.
         self._state = False
@@ -864,7 +926,12 @@ class FakeExtruder:
         :param lane_loaded: lane the extruder reports loaded
         """
         self.name = name
+        self.th_extruder_name = name
         self.tool_start = tool_start
+        self.filament_sensor_name: Optional[str] = None
+        self.custom_unselect: Optional[str] = None
+        self.park_detector_obj: Any = None
+        self.toolhead_extruder: Any = types.SimpleNamespace(nozzle_diameter=0.4)
         self.tool_stn = tool_stn
         self.tool_stn_unload = tool_stn_unload
         self.tool_load_speed = 25.0
@@ -872,6 +939,8 @@ class FakeExtruder:
         self.lane_loaded = lane_loaded
         # A U1 head's own motion sensor (u1_filament_sensor_name), None without one.
         self.fila_tool_start: Any = None
+        # The tool_end sensor's reading (AFCExtruder.tool_end_state).
+        self.tool_end_state = False
         # Whether the head is picked up; False is docked.
         self.picked = False
         self.prep_on_shuttle_check = Recorder(result="")
@@ -941,6 +1010,8 @@ class FakeLane:
         self.short_move_dis = 10.0
         self.color = "FF0000"
         self.material = "PLA"
+        # AFC_lane.extruder_temp: the lane's one extruder temperature, None without one.
+        self.extruder_temp: Optional[int] = None
         self.spool_id = 7
         self.map = ["T0"]
         self.sensor = sensor
@@ -1146,6 +1217,8 @@ def make_unit(monkeypatch: pytest.MonkeyPatch, lanes: Iterable[Tuple[str, int]] 
     module: Optional[FakeSerialModule] = None
     if connect_handler:
         unit.handle_connect()
+        # The rigs are past the one-time staged record migration; its own tests re-arm it.
+        unit._migrate_staged.clear()
 
     def hook() -> None:
         # Deliver for whichever fake serial module is installed, also one a test

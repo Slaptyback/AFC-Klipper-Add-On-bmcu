@@ -168,3 +168,273 @@ class TestTd1Prep:
         prep.afc.lanes = {"lane1": lane}
         prep._td1_prep(overrall_status=False)
         lane.get_td1_data.assert_not_called()
+
+
+class TestPrepRestoreFilamentInfo:
+    def _run_prep(self, lane_vars, spoolman=None, tmp_path=None, current_lane_obj=None):
+        from tests.conftest import MockConfig, MockPrinter, MockAFC
+
+        afc = MockAFC()
+        printer = MockPrinter(afc=afc)
+        printer.state_message = "Printer is ready"
+        prep = afcPrep(MockConfig(name="AFC_prep", printer=printer))
+        prep.handle_connect = MagicMock()
+        prep.afc = afc
+        prep.logger = afc.logger
+        prep._rename_macros = MagicMock()
+        prep._td1_prep = MagicMock()
+        prep._wait_for_spool_data = MagicMock()
+
+        (tmp_path / "vars.unit").write_text(json.dumps({"unit1": {"lane1": lane_vars}}))
+        afc.VarFile = str(tmp_path / "vars")
+        afc.spoolman = spoolman
+        afc.tools = {}
+        afc.buffers = {}
+        afc.snapmaker_printer = False
+        afc.current = "lane1"
+        afc.bypass = MagicMock()
+        afc.bypass.name = "bypass"
+        afc.bypass.filament_present = False
+        for attr in ("handle_moonraker_connect", "print_version", "save_vars",
+                     "get_bypass_state", "spool"):
+            setattr(afc, attr, MagicMock())
+        afc.verify_macro_positions = MagicMock(return_value="")
+
+        lane_stub = MagicMock()
+        lane_stub.multi_hubs_found = False
+
+        class _Lanes(dict):
+            def append(self, name):
+                self[name] = lane_stub
+
+        unit = MagicMock()
+        unit.lanes = _Lanes()
+        unit.full_name = ["unit1"]
+        unit.system_Test.return_value = True
+        lane = MagicMock()
+        lane.name = "lane1"
+        lane.unit = "unit1"
+        lane.spool_id = None
+        lane.spool_vendor = ""
+        lane.filament_name = ""
+        lane.runout_lane = None
+        lane.map = None
+        lane.unit_obj = unit
+        afc.units = {"unit1": unit}
+        afc.lanes = {"lane1": lane}
+        afc.function.get_current_lane_obj.return_value = (
+            lane if current_lane_obj is True else current_lane_obj)
+
+        prep.PREP(MagicMock())
+        return lane, afc
+
+    def test_restores_vendor_and_name_without_spoolman(self, tmp_path):
+        lane, _ = self._run_prep({"spool_vendor": "Polymaker",
+                               "filament_name": "PolyTerra PLA"}, tmp_path=tmp_path)
+        assert lane.spool_vendor == "Polymaker"
+        assert lane.filament_name == "PolyTerra PLA"
+
+    def test_missing_keys_leave_vendor_and_name_unchanged(self, tmp_path):
+        lane, _ = self._run_prep({"material": "PLA"}, tmp_path=tmp_path)
+        assert lane.spool_vendor == ""
+        assert lane.filament_name == ""
+
+    def test_vendor_key_alone_does_not_set_name(self, tmp_path):
+        lane, _ = self._run_prep({"spool_vendor": "Elegoo"}, tmp_path=tmp_path)
+        assert lane.spool_vendor == "Elegoo"
+        assert lane.filament_name == ""
+
+    def test_name_key_alone_does_not_set_vendor(self, tmp_path):
+        lane, _ = self._run_prep({"filament_name": "PLA"}, tmp_path=tmp_path)
+        assert lane.spool_vendor == ""
+        assert lane.filament_name == "PLA"
+
+    def test_spoolman_with_spool_id_defers_to_spoolman(self, tmp_path):
+        lane, afc = self._run_prep({"spool_id": 5, "spool_vendor": "Stale",
+                                    "filament_name": "Stale"},
+                                   spoolman=MagicMock(), tmp_path=tmp_path)
+        afc.spool.set_spoolID.assert_called_once()
+        args, kwargs = afc.spool.set_spoolID.call_args
+        assert args == (lane, 5)
+        assert kwargs["save_vars"] is False
+        assert callable(kwargs["on_done"])
+        assert lane.spool_vendor == ""
+        assert lane.filament_name == ""
+
+    def test_spoolman_without_spool_id_restores_saved_values(self, tmp_path):
+        lane, afc = self._run_prep({"spool_vendor": "Elegoo", "filament_name": "PLA"},
+                                   spoolman=MagicMock(), tmp_path=tmp_path)
+        afc.spool.set_spoolID.assert_not_called()
+        assert lane.spool_vendor == "Elegoo"
+        assert lane.filament_name == "PLA"
+
+
+def _make_prep_for_wait():
+    from tests.conftest import MockConfig, MockAFC, MockLogger, MockPrinter
+    afc = MockAFC()
+    prep = afcPrep(MockConfig(name="AFC_prep", printer=MockPrinter(afc=afc)))
+    prep.afc = afc
+    prep.logger = MockLogger()
+    pauses = []
+
+    def _pause(until):
+        pauses.append(until)
+        afc.reactor._monotonic = until
+
+    afc.reactor.pause = _pause
+    return prep, afc, pauses
+
+
+class TestPrepWaitForSpoolData:
+    def test_nothing_pending_returns_without_pausing(self):
+        prep, afc, pauses = _make_prep_for_wait()
+        pending = []
+        prep._wait_for_spool_data(pending)
+        assert pauses == []
+        assert afc.reactor.monotonic() == 100.0
+        assert prep.logger.messages == []
+
+    def test_waits_until_the_lookups_are_applied(self):
+        prep, afc, pauses = _make_prep_for_wait()
+        pending = ["lane1", "lane2"]
+
+        def _pause(until):
+            pauses.append(until)
+            afc.reactor._monotonic = until
+            pending.pop(0)
+
+        afc.reactor.pause = _pause
+        prep._wait_for_spool_data(pending)
+        assert pending == []
+        assert len(pauses) == 2
+        assert prep.logger.messages == []
+
+    def test_gives_up_after_the_wait_and_logs_the_lanes(self):
+        prep, afc, pauses = _make_prep_for_wait()
+        pending = ["lane1", "lane3"]
+        prep._wait_for_spool_data(pending)
+        assert pending == ["lane1", "lane3"]
+        assert afc.reactor.monotonic() >= 100.0 + 30.0
+        assert pauses[-2] < 130.0
+        assert prep.logger.messages == [
+            ("info", "Spoolman data for lane1, lane3 not applied after 30s, continuing PREP")]
+
+    def test_wait_limit_is_thirty_seconds(self):
+        assert afcPrep.SPOOL_DATA_WAIT == 30.0
+
+
+class TestPrepWaitsForSpoolDataBeforeUnits:
+    """PREP: the Spoolman lookups are applied before any unit's system_Test moves it."""
+
+    def _run_prep(self, tmp_path, spoolman, spool_id, set_spool_side_effect=None):
+        from tests.conftest import MockConfig, MockPrinter, MockAFC
+
+        afc = MockAFC()
+        printer = MockPrinter(afc=afc)
+        printer.state_message = "Printer is ready"
+        prep = afcPrep(MockConfig(name="AFC_prep", printer=printer))
+        prep.afc = afc
+        prep.logger = afc.logger
+        prep._rename_macros = MagicMock()
+        prep._td1_prep = MagicMock()
+        order = []
+        seen = {}
+
+        def _wait(pending):
+            order.append("wait")
+            seen["pending"] = list(pending)
+            seen["list"] = pending
+
+        prep._wait_for_spool_data = MagicMock(side_effect=_wait)
+
+        lane_vars = {"spool_id": spool_id} if spool_id is not None else {}
+        (tmp_path / "vars.unit").write_text(json.dumps({"unit1": {"lane1": lane_vars}}))
+        afc.VarFile = str(tmp_path / "vars")
+        afc.spoolman = spoolman
+        afc.tools = {}
+        afc.buffers = {}
+        afc.snapmaker_printer = False
+        afc.current = "lane1"
+        afc.bypass = MagicMock()
+        afc.bypass.filament_present = False
+        for attr in ("handle_moonraker_connect", "print_version", "save_vars",
+                     "get_bypass_state", "spool"):
+            setattr(afc, attr, MagicMock())
+        afc.verify_macro_positions = MagicMock(return_value="")
+        afc.function.get_current_lane_obj.return_value = None
+        if set_spool_side_effect is not None:
+            afc.spool.set_spoolID.side_effect = set_spool_side_effect
+
+        lane = MagicMock()
+        lane.name = "lane1"
+        lane.unit = "unit1"
+        lane.spool_id = None
+        lane.runout_lane = None
+        lane.map = None
+        lane.multi_hubs_found = False
+
+        class _Lanes(dict):
+            def append(self, name):
+                self[name] = lane
+
+        unit = MagicMock()
+        unit.lanes = _Lanes()
+        unit.full_name = ["unit1"]
+
+        def _system_test(*args, **kwargs):
+            order.append("system_Test")
+            return True
+
+        unit.system_Test.side_effect = _system_test
+        lane.unit_obj = unit
+        afc.units = {"unit1": unit}
+        afc.lanes = {"lane1": lane}
+
+        prep.PREP(MagicMock())
+        return afc, order, seen
+
+    def test_lookup_pending_waits_before_the_units_move(self, tmp_path):
+        afc, order, seen = self._run_prep(tmp_path, MagicMock(), 5)
+        assert seen["pending"] == ["lane1"]
+        assert order == ["wait", "system_Test"]
+
+    def test_on_done_removes_the_lane_from_the_wait(self, tmp_path):
+        def _apply_now(cur_lane, spool_id, save_vars, on_done):
+            on_done()
+
+        afc, order, seen = self._run_prep(tmp_path, MagicMock(), 5, _apply_now)
+        assert seen["pending"] == []
+        assert order == ["wait", "system_Test"]
+
+    def test_on_done_after_prep_started_waiting_empties_the_same_list(self, tmp_path):
+        afc, order, seen = self._run_prep(tmp_path, MagicMock(), 5)
+        on_done = afc.spool.set_spoolID.call_args.kwargs["on_done"]
+        on_done()
+        assert seen["list"] == []
+
+    def test_without_spoolman_nothing_is_waited_for(self, tmp_path):
+        afc, order, seen = self._run_prep(tmp_path, None, 5)
+        afc.spool.set_spoolID.assert_not_called()
+        assert seen["pending"] == []
+        assert order == ["wait", "system_Test"]
+
+    def test_without_spool_id_nothing_is_waited_for(self, tmp_path):
+        afc, order, seen = self._run_prep(tmp_path, MagicMock(), None)
+        afc.spool.set_spoolID.assert_not_called()
+        assert seen["pending"] == []
+
+
+class TestPrepSelectCurrentLane(TestPrepRestoreFilamentInfo):
+    """Regression test for GH #778: PREP's select_lane call must not pass
+    sel_dir (formerly sel_prep) as True -- that flag means "selection is
+    happening as part of loading a lane", which is not what PREP is doing."""
+
+    def test_select_lane_called_with_no_direction_flag(self, tmp_path):
+        lane, _ = self._run_prep({}, tmp_path=tmp_path, current_lane_obj=True)
+
+        lane.unit_obj.select_lane.assert_called_once_with(lane)
+
+    def test_select_lane_not_called_when_no_current_lane(self, tmp_path):
+        lane, _ = self._run_prep({}, tmp_path=tmp_path, current_lane_obj=None)
+
+        lane.unit_obj.select_lane.assert_not_called()

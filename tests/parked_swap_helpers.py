@@ -1158,6 +1158,15 @@ class FakeAFC:
             self.forbidden_calls.append(name)
         return call
 
+    def run_script(self, script: str, gcmd: Any = None) -> None:
+        """
+        AFC's run_script inside a command: the script goes through the gcode dispatch.
+
+        :param script: gcode script to run
+        :param gcmd: unused
+        """
+        self.gcode.run_script_from_command(script)
+
     def save_pos(self) -> None:
         """
         As afc.save_pos: saves unless it cannot.

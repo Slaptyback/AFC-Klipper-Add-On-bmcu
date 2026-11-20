@@ -7,17 +7,19 @@ Covers:
   - _get_selector_enabled: returns stepper enabled status
   - calibration_lane_message: returns informative string
   - cmd_AFC_SELECT_LANE: dispatches to select_lane or gcmd.error
+  - unit_confirm_tool_load and its helpers: the U1 coil check and retry
 """
 
 from __future__ import annotations
 
 import configparser
-from unittest.mock import MagicMock, patch, PropertyMock
+from unittest.mock import MagicMock, call, patch, PropertyMock
 import pytest
 
 from extras.AFC_vivid import AFC_vivid
 from extras.AFC_BoxTurtle import afcBoxTurtle
-from extras.AFC_lane import AFCLane
+from extras.AFC_lane import AFCLane, AFCMoveWarning, SpeedMode
+from tests.test_AFC import _make_afc
 from tests.test_AFC_lane import _make_afc_lane
 
 
@@ -558,6 +560,78 @@ class TestSelectLane:
         unit.select_lane(lane)
         unit.unselect_lane.assert_called_once()
 
+    def test_sel_dir_false_homes_in_positive_direction(self):
+        """sel_dir defaults to False, which must home using MoveDirection.POS."""
+        from extras.AFC_lane import MoveDirection
+        unit = _make_vivid()
+        unit._selector_cal_dis_adjust = MagicMock()
+        lane = _make_lane("lane1", has_selector=True)
+        lane.fila_selector.get_status.return_value = {"filament_detected": False}
+        unit.printer._objects = {}
+        unit.selector_stepper_obj.do_homing_move.return_value = (True, 15.0)
+        unit.select_lane(lane, sel_dir=False)
+        movepos = unit.selector_stepper_obj.do_homing_move.call_args.kwargs["movepos"]
+        assert movepos == unit.max_selector_movement * MoveDirection.POS
+
+    def test_sel_dir_true_homes_in_negative_direction(self):
+        """sel_dir=True (set during a lane load) must home using MoveDirection.NEG."""
+        from extras.AFC_lane import MoveDirection
+        unit = _make_vivid()
+        unit._selector_cal_dis_adjust = MagicMock()
+        lane = _make_lane("lane1", has_selector=True)
+        lane.fila_selector.get_status.return_value = {"filament_detected": False}
+        unit.printer._objects = {}
+        unit.selector_stepper_obj.do_homing_move.return_value = (True, 15.0)
+        unit.select_lane(lane, sel_dir=True)
+        movepos = unit.selector_stepper_obj.do_homing_move.call_args.kwargs["movepos"]
+        assert movepos == unit.max_selector_movement * MoveDirection.NEG
+
+    def test_disable_selector_true_disables_motor_after_homing(self):
+        """disable_selector=True disables the selector stepper after a successful select."""
+        unit = _make_vivid()
+        unit._selector_cal_dis_adjust = MagicMock()
+        lane = _make_lane("lane1", has_selector=True)
+        lane.fila_selector.get_status.return_value = {"filament_detected": False}
+        unit.printer._objects = {}
+        unit.selector_stepper_obj.do_homing_move.return_value = (True, 15.0)
+        unit.select_lane(lane, disable_selector=True)
+        unit.selector_stepper_obj.do_enable.assert_called_once_with(False)
+
+    def test_disable_selector_false_leaves_motor_enabled(self):
+        """disable_selector defaults to False: do_enable must not be called."""
+        unit = _make_vivid()
+        unit._selector_cal_dis_adjust = MagicMock()
+        lane = _make_lane("lane1", has_selector=True)
+        lane.fila_selector.get_status.return_value = {"filament_detected": False}
+        unit.printer._objects = {}
+        unit.selector_stepper_obj.do_homing_move.return_value = (True, 15.0)
+        unit.select_lane(lane, disable_selector=False)
+        unit.selector_stepper_obj.do_enable.assert_not_called()
+
+    def test_disable_selector_true_disables_motor_even_when_already_selected(self):
+        """The disable_selector finally block covers the early 'already selected'
+        return path too, not just the homing path."""
+        unit = _make_vivid()
+        lane = _make_lane("lane1", has_selector=True)
+        lane.fila_selector.get_status.return_value = {"filament_detected": True}
+        stepper_enable = MagicMock()
+        stepper_enable.get_status.return_value = {
+            "steppers": {f"AFC_stepper {unit.selector_stepper}": True}
+        }
+        unit.printer._objects["stepper_enable"] = stepper_enable
+        unit.select_lane(lane, disable_selector=True)
+        unit.selector_stepper_obj.do_enable.assert_called_once_with(False)
+
+    def test_disable_selector_true_has_no_effect_without_selector_endstop(self):
+        """When the lane has no selector endstop, the homing/disable branch is
+        never entered at all, regardless of disable_selector."""
+        unit = _make_vivid()
+        lane = _make_lane("lane1", has_selector=False)
+        lane.selector_endstop_name = None
+        result = unit.select_lane(lane, disable_selector=True)
+        assert result == (False, 0)
+        unit.selector_stepper_obj.do_enable.assert_not_called()
+
 
 # ── calibrate_lane ────────────────────────────────────────────────────────────
 
@@ -567,35 +641,35 @@ class TestCalibrateLane:
         unit = _make_vivid()
         lane = MagicMock()
         unit.eject_lane = MagicMock()
-        result = unit.calibrate_lane(lane, 0)
+        result = unit.calibrate_lane(lane, 0, MagicMock())
         assert result == (True, "calibration_lane", 0)
 
     def test_sets_loaded_to_hub_false(self):
         unit = _make_vivid()
         lane = MagicMock()
         unit.eject_lane = MagicMock()
-        unit.calibrate_lane(lane, 0)
+        unit.calibrate_lane(lane, 0, MagicMock())
         assert lane.loaded_to_hub is False
 
     def test_sets_calibrated_lane_false(self):
         unit = _make_vivid()
         lane = MagicMock()
         unit.eject_lane = MagicMock()
-        unit.calibrate_lane(lane, 0)
+        unit.calibrate_lane(lane, 0, MagicMock())
         assert lane.calibrated_lane is False
 
     def test_calls_eject_lane(self):
         unit = _make_vivid()
         lane = MagicMock()
         unit.eject_lane = MagicMock()
-        unit.calibrate_lane(lane, 5.0)
+        unit.calibrate_lane(lane, 5.0, MagicMock())
         unit.eject_lane.assert_called_once_with(lane)
 
     def test_calls_lane_unloaded(self):
         unit = _make_vivid()
         lane = MagicMock()
         unit.eject_lane = MagicMock()
-        unit.calibrate_lane(lane, 0)
+        unit.calibrate_lane(lane, 0, MagicMock())
         lane.unit_obj.lane_unloaded.assert_called_once_with(lane)
 
 
@@ -633,7 +707,7 @@ class TestPrepLoad:
 
         assert lane.loaded_to_hub is True
         unit.lane_loading.assert_called_once_with(lane)
-        unit.select_lane.assert_called_once_with(lane, sel_prep=True)
+        unit.select_lane.assert_called_once_with(lane, sel_dir=True)
         unit.lane_loaded.assert_called_once_with(lane)
 
     def test_disables_steppers_and_selects_loaded_lane(self):
@@ -842,3 +916,511 @@ class TestEjectLane:
                          lane.homing_overshoot) * MoveDirection.NEG
         call_args = lane.move_to.call_args[0]
         assert call_args[0] == expected_dist
+
+
+# ── U1 coil check ─────────────────────────────────────────────────────────────
+
+BASE_LOG = ("ViViD ViViD_1: e3 coil check for lane4: attempt={attempt}/2 total=50.0mm "
+            "material={material} soft={soft} path_start={start} final_end={end} "
+            "path_delta={delta} gentle_threshold={threshold} confirmed={confirmed} "
+            "final_reads={reads}")
+NO_COIL = ("ViViD ViViD_1: filament did not reach the gears of e3, no coil response after "
+           "the 50.0mm push for lane4 (delta {delta}, needs {threshold})")
+
+
+def _coil_extruder(reads=None, tool_start="buffer", sensor_name="e3_filament", tool_stn=50):
+    extruder = MagicMock()
+    extruder.name = "e3"
+    extruder.tool_start = tool_start
+    extruder.tool_stn = tool_stn
+    extruder.filament_sensor_name = sensor_name
+    extruder.toolhead_extruder.nozzle_diameter = 0.4
+    extruder.toolhead_extruder.binding_probe.sensor.get_coil_freq.side_effect = reads or []
+    return extruder
+
+
+def _coil_lane(extruder, material="PLA", states=None):
+    lane = MagicMock()
+    lane.name = "lane4"
+    lane.material = material
+    lane.extruder_obj = extruder
+    lane.short_move_dis = 10
+    lane.dist_hub = 310.0
+    lane.hub_obj.afc_bowden_length = 1461.85
+    lane.is_direct_dist.return_value = False
+    lane.get_toolhead_endstop.return_value = "buffer_endstop"
+    lane.move_to.return_value = (True, 40.0, AFCMoveWarning.NONE)
+    lane.get_toolhead_pre_sensor_state.side_effect = states if states is not None else []
+    return lane
+
+
+def _coil_unit(enabled=True):
+    unit = _make_vivid(values={"u1_coil_check": enabled})
+    unit.afc.toolhead = MagicMock()
+    unit.afc.move_e_pos = MagicMock()
+    unit.afc.homing_enabled = True
+    unit.afc.home_to_tool = True
+    unit.afc.tool_homing_distance = 200
+    unit.afc.tool_max_load_checks = 4
+    unit.afc.function.in_print.return_value = True
+    unit.gcode = MagicMock()
+    return unit
+
+
+class TestU1CoilCheckInit:
+    def test_defaults_off(self):
+        unit = _make_vivid()
+        assert unit.u1_coil_check is False
+        assert unit._coil_baseline is None
+
+    def test_reads_option(self):
+        assert _make_vivid(values={"u1_coil_check": True}).u1_coil_check is True
+
+
+class TestLaneToolLoadedGears:
+    def test_reads_baseline_when_check_applies(self):
+        unit = _coil_unit()
+        extruder = _coil_extruder([1234.5])
+        lane = _coil_lane(extruder)
+        with patch.object(afcBoxTurtle, "lane_tool_loaded_gears") as base:
+            unit.lane_tool_loaded_gears(lane)
+        base.assert_called_once_with(lane)
+        assert unit._coil_baseline == 1234.5
+
+    def test_leaves_baseline_when_check_off(self):
+        unit = _coil_unit(enabled=False)
+        extruder = _coil_extruder([1234.5])
+        lane = _coil_lane(extruder)
+        with patch.object(afcBoxTurtle, "lane_tool_loaded_gears") as base:
+            unit.lane_tool_loaded_gears(lane)
+        base.assert_called_once_with(lane)
+        assert unit._coil_baseline is None
+        extruder.toolhead_extruder.binding_probe.sensor.get_coil_freq.assert_not_called()
+
+
+class TestU1CoilApplies:
+    def test_option_on_and_u1_head(self):
+        assert _coil_unit()._u1_coil_applies(_coil_extruder()) is True
+
+    def test_option_off_on_u1_head(self):
+        assert _coil_unit(enabled=False)._u1_coil_applies(_coil_extruder()) is False
+
+    def test_option_on_other_head(self):
+        assert _coil_unit()._u1_coil_applies(_coil_extruder(sensor_name=None)) is False
+
+
+class TestCoilSignal:
+    def test_returns_reading(self):
+        assert _coil_unit()._coil_signal(_coil_extruder(["1500.5"])) == 1500.5
+
+    def test_none_without_probe(self):
+        extruder = _coil_extruder()
+        extruder.toolhead_extruder.binding_probe = None
+        assert _coil_unit()._coil_signal(extruder) is None
+
+    def test_none_when_sensor_has_no_coil_read(self):
+        extruder = _coil_extruder()
+        extruder.toolhead_extruder.binding_probe.sensor = MagicMock(spec=[])
+        assert _coil_unit()._coil_signal(extruder) is None
+
+    def test_none_and_debug_log_when_read_raises(self):
+        unit = _coil_unit()
+        extruder = _coil_extruder([OSError("mcu gone")])
+        assert unit._coil_signal(extruder) is None
+        assert unit.logger.messages == [
+            ("debug", "ViViD ViViD_1: U1 coil read failed: mcu gone")]
+
+    def test_none_when_not_finite(self):
+        assert _coil_unit()._coil_signal(_coil_extruder([float("nan")])) is None
+
+
+class TestCoilText:
+    def test_value(self):
+        assert AFC_vivid._coil_text(12.34) == "12.3"
+
+    def test_none(self):
+        assert AFC_vivid._coil_text(None) == "unavailable"
+
+
+class TestIsSoft:
+    @pytest.mark.parametrize("material,expected", [
+        ("TPU-95A", True), ("tpu", True), ("TPE", True), ("flex", True),
+        ("PLA", False), ("", False), (None, False)])
+    def test_material(self, material, expected):
+        assert _coil_unit()._is_soft(material) is expected
+
+
+class TestU1PushSpeed:
+    @pytest.mark.parametrize("nozzle,material,expected", [
+        (0.2, "TPU", 60.0), (0.2, "PLA", 210.0), (0.4, "TPU", 200.0), (0.4, "PLA", 360.0),
+        (None, "PLA", 360.0)])
+    def test_speed(self, nozzle, material, expected):
+        extruder = _coil_extruder()
+        extruder.toolhead_extruder.nozzle_diameter = nozzle
+        lane = _coil_lane(extruder, material=material)
+        assert _coil_unit()._u1_push_speed(lane, extruder) == expected
+
+
+class TestU1CoilCheck:
+    def _check(self, reads, baseline=1000.0, material="PLA"):
+        unit = _coil_unit()
+        unit._coil_baseline = baseline
+        extruder = _coil_extruder(reads)
+        lane = _coil_lane(extruder, material=material)
+        return unit, unit._u1_coil_check(lane, extruder, 50.0, 1)
+
+    def test_confirmed_on_first_read_stops_reading(self):
+        unit, failure = self._check([1400.0])
+        assert failure is None
+        assert unit.logger.messages == [
+            ("info", BASE_LOG.format(attempt=1, material="PLA", soft=0, start="1000.0",
+                                     end="1400.0", delta="400.0", threshold="400.0",
+                                     confirmed=1, reads=1)),
+            ("info", "ViViD ViViD_1: lane4 reached the nozzle of e3 (coil delta 400.0)")]
+
+    def test_below_threshold_reads_twice_and_keeps_larger_delta(self):
+        unit, failure = self._check([1399.0, 1100.0])
+        assert failure == NO_COIL.format(delta="399.0", threshold="400.0")
+        assert unit.logger.messages == [
+            ("info", BASE_LOG.format(attempt=1, material="PLA", soft=0, start="1000.0",
+                                     end="1399.0", delta="399.0", threshold="400.0",
+                                     confirmed=0, reads=2))]
+
+    def test_second_read_can_confirm(self):
+        unit, failure = self._check([1100.0, 600.0])
+        assert failure is None
+        assert unit.logger.messages[0] == (
+            "info", BASE_LOG.format(attempt=1, material="PLA", soft=0, start="1000.0",
+                                    end="600.0", delta="400.0", threshold="400.0",
+                                    confirmed=1, reads=2))
+
+    def test_soft_material_uses_soft_threshold(self):
+        unit, failure = self._check([1266.7], material="TPU")
+        assert failure is None
+        assert unit.logger.messages[0] == (
+            "info", BASE_LOG.format(attempt=1, material="TPU", soft=1, start="1000.0",
+                                    end="1266.7", delta="266.7", threshold="266.7",
+                                    confirmed=1, reads=1))
+
+    def test_no_baseline_cannot_confirm(self):
+        unit, failure = self._check([1400.0, 1500.0], baseline=None)
+        assert failure == NO_COIL.format(delta="unavailable", threshold="400.0")
+        assert unit.logger.messages == [
+            ("info", BASE_LOG.format(attempt=1, material="PLA", soft=0, start="unavailable",
+                                     end="1400.0", delta="unavailable", threshold="400.0",
+                                     confirmed=0, reads=2))]
+
+    def test_unreadable_final_cannot_confirm(self):
+        unit, failure = self._check([OSError("a"), OSError("b")])
+        assert failure == NO_COIL.format(delta="unavailable", threshold="400.0")
+        assert unit.logger.messages[-1] == (
+            "info", BASE_LOG.format(attempt=1, material="PLA", soft=0, start="1000.0",
+                                    end="unavailable", delta="unavailable", threshold="400.0",
+                                    confirmed=0, reads=2))
+
+    def test_unknown_material_logged(self):
+        unit, failure = self._check([1400.0], material=None)
+        assert failure is None
+        assert "material=UNKNOWN soft=0" in unit.logger.messages[0][1]
+
+
+class TestU1FeedToSensor:
+    FAIL_FEED = ("ViViD ViViD_1: filament did not reach the gears of e3, the retry feed did "
+                 "not reach the toolhead sensor for lane4")
+
+    def test_already_at_sensor_does_not_move(self):
+        unit = _coil_unit()
+        extruder = _coil_extruder()
+        lane = _coil_lane(extruder, states=[True])
+        assert unit._u1_feed_to_sensor(lane, extruder) is None
+        lane.move_to.assert_not_called()
+
+    def test_homes_the_bowden_when_homing(self):
+        unit = _coil_unit()
+        extruder = _coil_extruder()
+        lane = _coil_lane(extruder, states=[False, True])
+        assert unit._u1_feed_to_sensor(lane, extruder) is None
+        lane.move_to.assert_called_once_with(1461.85, SpeedMode.SHORT,
+                                             endstop="buffer_endstop", use_homing=True)
+
+    def test_homes_dist_hub_on_direct_dist(self):
+        unit = _coil_unit()
+        extruder = _coil_extruder()
+        lane = _coil_lane(extruder, states=[False, True])
+        lane.is_direct_dist.return_value = True
+        assert unit._u1_feed_to_sensor(lane, extruder) is None
+        lane.move_to.assert_called_once_with(310.0, SpeedMode.SHORT,
+                                             endstop="buffer_endstop", use_homing=True)
+
+    @pytest.mark.parametrize("enabled,home_to_tool", [(False, True), (True, False)])
+    def test_short_moves_without_homing(self, enabled, home_to_tool):
+        unit = _coil_unit()
+        unit.afc.homing_enabled = enabled
+        unit.afc.home_to_tool = home_to_tool
+        unit.afc.tool_homing_distance = 20
+        extruder = _coil_extruder()
+        lane = _coil_lane(extruder, states=[False, False, True])
+        assert unit._u1_feed_to_sensor(lane, extruder) is None
+        assert lane.move_to.call_count == 2
+        lane.move_to.assert_called_with(10, SpeedMode.SHORT,
+                                        endstop="buffer_endstop", use_homing=False)
+
+    def test_reports_homing_error(self):
+        unit = _coil_unit()
+        extruder = _coil_extruder()
+        lane = _coil_lane(extruder, states=[False])
+        lane.move_to.return_value = (False, 0.0, AFCMoveWarning.ERROR)
+        assert unit._u1_feed_to_sensor(lane, extruder) == (
+            "ViViD ViViD_1: filament did not reach the gears of e3, homing error on the "
+            "retry feed for lane4")
+
+    def test_reports_never_reached(self):
+        unit = _coil_unit()
+        extruder = _coil_extruder()
+        lane = _coil_lane(extruder, states=[False, False, False])
+        assert unit._u1_feed_to_sensor(lane, extruder) == self.FAIL_FEED
+        assert lane.move_to.call_count == 2
+
+
+class TestU1ReleaseBuffer:
+    def test_skipped_on_a_real_toolhead_sensor(self):
+        unit = _coil_unit()
+        extruder = _coil_extruder(tool_start="e3_pin")
+        lane = _coil_lane(extruder, states=[True])
+        assert unit._u1_release_buffer(lane, extruder) is None
+        lane.unsync_to_extruder.assert_not_called()
+        lane.move_advanced.assert_not_called()
+
+    def test_already_clear_resyncs(self):
+        unit = _coil_unit()
+        extruder = _coil_extruder()
+        lane = _coil_lane(extruder, states=[False])
+        assert unit._u1_release_buffer(lane, extruder) is None
+        lane.unsync_to_extruder.assert_called_once_with()
+        lane.move_advanced.assert_not_called()
+        lane.sync_to_extruder.assert_called_once_with()
+
+    def test_retracts_until_released(self):
+        unit = _coil_unit()
+        extruder = _coil_extruder()
+        lane = _coil_lane(extruder, states=[True, True, False])
+        assert unit._u1_release_buffer(lane, extruder) is None
+        assert lane.move_advanced.call_args_list == [call(-10, SpeedMode.SHORT)] * 2
+        lane.sync_to_extruder.assert_called_once_with()
+
+    def test_fails_past_the_max_checks(self):
+        unit = _coil_unit()
+        extruder = _coil_extruder()
+        lane = _coil_lane(extruder, states=[True] * 5)
+        assert unit._u1_release_buffer(lane, extruder) == (
+            "ViViD ViViD_1: buffer did not release after 4 short moves for lane4")
+        assert lane.move_advanced.call_count == 5
+        lane.sync_to_extruder.assert_not_called()
+
+
+class TestU1RetryPush:
+    def test_undoes_feeds_and_pushes_in_order(self):
+        unit = _coil_unit()
+        unit._coil_baseline = 1.0
+        extruder = _coil_extruder([2000.0])
+        lane = _coil_lane(extruder, states=[True, False])
+        order = MagicMock()
+        order.attach_mock(unit.afc.move_e_pos, "move")
+        order.attach_mock(lane.unsync_to_extruder, "unsync")
+        order.attach_mock(lane.sync_to_extruder, "sync")
+        order.attach_mock(lane.activate_toolhead_extruder, "activate")
+
+        assert unit._u1_retry_push(lane, extruder, 50.0, 14.0) is None
+
+        assert order.mock_calls == [
+            call.move(-50.0, 3.0, "ViViD undo push", wait_tool=True),
+            call.unsync(),
+            call.sync(),
+            call.activate(),
+            call.move(8.0, 3.0, "ViViD bite", wait_tool=True),
+            call.move(28.0, 5.0, "ViViD capture", wait_tool=True),
+            call.move(14.0, 6.0, "ViViD to nozzle", wait_tool=True),
+            call.unsync(),
+            call.sync(),
+        ]
+        assert unit._coil_baseline == 2000.0
+
+    def test_feed_failure_stops_before_the_push(self):
+        unit = _coil_unit()
+        unit._coil_baseline = 1.0
+        extruder = _coil_extruder([2000.0])
+        lane = _coil_lane(extruder, states=[False])
+        lane.move_to.return_value = (False, 0.0, AFCMoveWarning.ERROR)
+        failure = unit._u1_retry_push(lane, extruder, 50.0, 14.0)
+        assert failure is not None and "homing error" in failure
+        unit.afc.move_e_pos.assert_called_once_with(-50.0, 3.0, "ViViD undo push", wait_tool=True)
+        lane.sync_to_extruder.assert_not_called()
+        assert unit._coil_baseline == 1.0
+
+
+class TestU1ConfirmLoad:
+    RETRY_LOG = "{}: retrying lane4, attempt 2 of 2".format(
+        NO_COIL.format(delta="100.0", threshold="400.0"))
+
+    def test_first_attempt_confirmed_does_not_retry(self):
+        unit = _coil_unit()
+        unit._coil_baseline = 1000.0
+        extruder = _coil_extruder([1500.0])
+        lane = _coil_lane(extruder)
+        assert unit._u1_confirm_load(lane, extruder) is None
+        unit.gcode.run_script_from_command.assert_not_called()
+        unit.afc.move_e_pos.assert_not_called()
+
+    def test_retry_confirmed(self):
+        unit = _coil_unit()
+        unit._coil_baseline = 1000.0
+        # first check 2 reads, baseline of the retry, its first read
+        extruder = _coil_extruder([1100.0, 1100.0, 1000.0, 1500.0])
+        lane = _coil_lane(extruder, states=[True, False])
+        assert unit._u1_confirm_load(lane, extruder) is None
+        unit.gcode.run_script_from_command.assert_called_once_with(
+            "MOVE_TO_DISCARD_FILAMENT_POSITION\nM400")
+        assert unit.logger.messages == [
+            ("info", BASE_LOG.format(attempt=1, material="PLA", soft=0, start="1000.0",
+                                     end="1100.0", delta="100.0", threshold="400.0",
+                                     confirmed=0, reads=2)),
+            ("raw", self.RETRY_LOG),
+            ("info", BASE_LOG.format(attempt=2, material="PLA", soft=0, start="1000.0",
+                                     end="1500.0", delta="500.0", threshold="400.0",
+                                     confirmed=1, reads=1)),
+            ("info", "ViViD ViViD_1: lane4 reached the nozzle of e3 (coil delta 500.0)"),
+        ]
+
+    def test_attempts_run_out(self):
+        unit = _coil_unit()
+        unit._coil_baseline = 1000.0
+        extruder = _coil_extruder([1100.0, 1100.0, 1000.0, 1100.0, 1100.0])
+        lane = _coil_lane(extruder, states=[True, False])
+        assert unit._u1_confirm_load(lane, extruder) == (
+            NO_COIL.format(delta="100.0", threshold="400.0")
+            + ", attempt 2 of 2. Load lane4 again to run the push and the coil check again, "
+            "or SET_LANE_LOADED LANE=lane4 if it is loaded.")
+
+    def test_retry_that_cannot_run_returns_its_failure(self):
+        unit = _coil_unit()
+        unit._coil_baseline = 1000.0
+        extruder = _coil_extruder([1100.0, 1100.0])
+        lane = _coil_lane(extruder, states=[False])
+        lane.move_to.return_value = (False, 0.0, AFCMoveWarning.ERROR)
+        assert unit._u1_confirm_load(lane, extruder) == (
+            "ViViD ViViD_1: filament did not reach the gears of e3, homing error on the "
+            "retry feed for lane4")
+
+    def test_tool_stn_too_short_to_retry(self):
+        unit = _coil_unit()
+        unit._coil_baseline = 1000.0
+        extruder = _coil_extruder([1100.0, 1100.0], tool_stn=36)
+        lane = _coil_lane(extruder)
+        failure = unit._u1_confirm_load(lane, extruder)
+        assert failure == (
+            "ViViD ViViD_1: filament did not reach the gears of e3, no coil response after "
+            "the 36.0mm push for lane4 (delta 100.0, needs 400.0). e3 tool_stn 36.0mm leaves "
+            "no push to the nozzle after the 8.0mm bite and the 28.0mm capture, so it cannot "
+            "be retried")
+        unit.gcode.run_script_from_command.assert_not_called()
+
+    def test_unset_tool_stn_counts_as_zero(self):
+        unit = _coil_unit()
+        unit._coil_baseline = 1000.0
+        extruder = _coil_extruder([1100.0, 1100.0], tool_stn=None)
+        lane = _coil_lane(extruder)
+        failure = unit._u1_confirm_load(lane, extruder)
+        assert failure.endswith("e3 tool_stn 0.0mm leaves no push to the nozzle after the "
+                                "8.0mm bite and the 28.0mm capture, so it cannot be retried")
+
+
+class TestUnitConfirmToolLoad:
+    def test_off_passes_without_touching_anything(self):
+        unit = _coil_unit(enabled=False)
+        extruder = _coil_extruder()
+        lane = _coil_lane(extruder)
+        assert unit.unit_confirm_tool_load(lane, extruder) is True
+        unit.afc.toolhead.wait_moves.assert_not_called()
+        unit.afc.error.handle_lane_failure.assert_not_called()
+
+    def test_confirmed_waits_for_the_queued_push(self):
+        unit = _coil_unit()
+        unit._coil_baseline = 1000.0
+        extruder = _coil_extruder([1500.0])
+        lane = _coil_lane(extruder)
+        assert unit.unit_confirm_tool_load(lane, extruder) is True
+        unit.afc.toolhead.wait_moves.assert_called_once_with()
+        unit.afc.error.handle_lane_failure.assert_not_called()
+        lane.unsync_to_extruder.assert_not_called()
+
+    @pytest.mark.parametrize("in_print", [True, False])
+    def test_failure_unsyncs_and_reports(self, in_print):
+        unit = _coil_unit()
+        unit.afc.function.in_print.return_value = in_print
+        extruder = _coil_extruder()
+        lane = _coil_lane(extruder)
+        unit._u1_confirm_load = MagicMock(return_value="no coil")
+        assert unit.unit_confirm_tool_load(lane, extruder) is False
+        lane.unsync_to_extruder.assert_called_once_with()
+        unit.afc.error.handle_lane_failure.assert_called_once_with(lane, "no coil",
+                                                                   pause=in_print)
+
+
+class TestLoadSequenceCoilHook:
+    """The hook in `load_sequence`, on the ram path after the load's own steps."""
+
+    def _make(self):
+        afc = _make_afc()
+        afc._check_extruder_temp = MagicMock(return_value=False)
+        afc.save_vars = MagicMock()
+        afc.homing_enabled = True
+        afc.gcode_move = MagicMock()
+        afc.gcode_move.last_position = [0.0, 0.0, 0.0, 0.0]
+        lane = _make_afc_lane()
+        lane.custom_load_cmd = None
+        lane.hub_obj = None
+        lane.loaded_to_hub = False
+        lane.is_direct_hub = MagicMock(return_value=True)
+        lane.get_toolhead_pre_sensor_state = MagicMock(return_value=True)
+        lane.sync_to_extruder = MagicMock()
+        lane.set_tool_loaded = MagicMock()
+        lane.enable_buffer = MagicMock()
+        hub = MagicMock()
+        extruder = MagicMock()
+        extruder.tool_end = False
+        return afc, lane, hub, extruder
+
+    def _unit(self, lane, hook=None):
+        spec = ["load_then_home", "lane_tool_loaded_gears", "lane_tool_loaded"]
+        if hook is not None:
+            spec.append("unit_confirm_tool_load")
+        lane.unit_obj = MagicMock(spec=spec)
+        lane.unit_obj.load_then_home.return_value = (None, None, AFCMoveWarning.NONE)
+        if hook is not None:
+            lane.unit_obj.unit_confirm_tool_load.return_value = hook
+
+    def test_hook_false_stops_before_the_lane_is_reported_loaded(self):
+        afc, lane, hub, extruder = self._make()
+        self._unit(lane, hook=False)
+        assert afc.load_sequence(lane, hub, extruder) is False
+        lane.unit_obj.unit_confirm_tool_load.assert_called_once_with(lane, extruder)
+        lane.set_tool_loaded.assert_not_called()
+
+    def test_hook_true_reports_loaded(self):
+        afc, lane, hub, extruder = self._make()
+        self._unit(lane, hook=True)
+        assert afc.load_sequence(lane, hub, extruder) is True
+        lane.unit_obj.unit_confirm_tool_load.assert_called_once_with(lane, extruder)
+        lane.set_tool_loaded.assert_called_once_with(normal_toolchange=True)
+
+    def test_unit_without_hook_reports_loaded(self):
+        afc, lane, hub, extruder = self._make()
+        self._unit(lane)
+        assert afc.load_sequence(lane, hub, extruder) is True
+        lane.set_tool_loaded.assert_called_once_with(normal_toolchange=True)
+
+    def test_load_to_gears_skips_the_hook(self):
+        afc, lane, hub, extruder = self._make()
+        self._unit(lane, hook=False)
+        assert afc.load_sequence(lane, hub, extruder, load_to_gears=True) is True
+        lane.unit_obj.unit_confirm_tool_load.assert_not_called()
