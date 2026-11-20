@@ -1176,6 +1176,40 @@ class TestCmdAfcPause:
                       "Position_saved False, in toolchange: False"),
         ]
 
+    def _pause_with_user_timeout(self, user_pause_timeout):
+        """Run AFC_PAUSE where the user's PAUSE macro sets its own idle timeout,
+        as the U1's INNER_PAUSE does with timeout_on_pause, and return the
+        SET_IDLE_TIMEOUT command AFC ran afterwards."""
+        err, afc = _make_afc_error()
+        afc.function.is_paused.return_value = False
+        afc.last_gcode_position = [0.0, 0.0, 0.0, 0.0]
+        afc.gcode_move.last_position = [0.0, 0.0, 1.0]
+        afc.move_z_pos = MagicMock()
+
+        def run_script(script):
+            if script.startswith(err.AFC_RENAME_PAUSE_NAME):
+                err.idle_timeout_obj.idle_timeout = user_pause_timeout
+        afc.gcode.run_script_from_command.side_effect = run_script
+
+        from tests.conftest import MockGCodeCommand
+        err.cmd_AFC_PAUSE(MockGCodeCommand())
+        calls = [c[0][0] for c in afc.gcode.run_script_from_command.call_args_list]
+        return [c for c in calls if c.startswith("SET_IDLE_TIMEOUT")]
+
+    def test_not_paused_keeps_longer_timeout_set_by_user_pause(self):
+        """The user's PAUSE set a timeout longer than error_timeout (600):
+        AFC keeps it instead of the timeout read at startup."""
+        assert self._pause_with_user_timeout(9999999999.0) == [
+            "SET_IDLE_TIMEOUT TIMEOUT=9999999999.0"
+        ]
+
+    def test_not_paused_uses_error_timeout_when_user_pause_timeout_is_shorter(self):
+        """The user's PAUSE left a timeout shorter than error_timeout (600):
+        AFC raises it to error_timeout."""
+        assert self._pause_with_user_timeout(300.0) == [
+            "SET_IDLE_TIMEOUT TIMEOUT=600"
+        ]
+
 
 # ═════════════════════════════════════════════════════════════════════════
 # Module-level import guards

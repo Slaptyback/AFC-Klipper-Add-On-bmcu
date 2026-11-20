@@ -355,7 +355,9 @@ class afcError:
             renamed_pause_script = f"{self.AFC_RENAME_PAUSE_NAME} {gcmd.get_raw_command_parameters()}"
             self.afc.run_script(renamed_pause_script, gcmd)
 
-            timeout_to_use = max(self.error_timeout, self.idle_timeout_val)
+            # Read the timeout after the user's PAUSE has run, it may have set its own
+            # (e.g. the U1 sets timeout_on_pause), and never shorten it
+            timeout_to_use = max(self.error_timeout, self.idle_timeout_obj.idle_timeout)
             self.afc.run_script(f"SET_IDLE_TIMEOUT TIMEOUT={timeout_to_use}", gcmd)
 
         else:
