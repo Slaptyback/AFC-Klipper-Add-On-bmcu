@@ -10872,6 +10872,33 @@ class TestAfcBMCURetractDistance:
         assert pulls.calls == [((conn, 0, 33.0), {"stop_when": stop, "limit_pct": 5})]
         assert self._retracts(rig) == [[120.0, 200.0, 200.0, 200.0], [200.0] * 4]
 
+    def test_from_rest_stops_a_channel_in_before_pull_back_first(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._make(monkeypatch)
+        monkeypatch.setattr(rig.unit, "_pull_back", Recorder())
+        rig.wire.motion[2] = MOTION_BEFORE_PULL_BACK
+        rig.wire.received.clear()
+        rig.unit._retract_distance(connection_of(rig), 2, 120.0, from_rest=True)
+        assert _motions(rig) == [bytes([2, MOTION_IDLE])]
+
+    def test_from_rest_leaves_any_other_motion_as_it_is(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._make(monkeypatch)
+        monkeypatch.setattr(rig.unit, "_pull_back", Recorder())
+        rig.wire.motion[2] = MOTION_ON_USE
+        rig.wire.received.clear()
+        rig.unit._retract_distance(connection_of(rig), 2, 120.0, from_rest=True)
+        assert _motions(rig) == []
+
+    def test_without_from_rest_a_channel_in_before_pull_back_is_not_stopped(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._make(monkeypatch)
+        monkeypatch.setattr(rig.unit, "_pull_back", Recorder())
+        rig.wire.motion[2] = MOTION_BEFORE_PULL_BACK
+        rig.wire.received.clear()
+        rig.unit._retract_distance(connection_of(rig), 2, 120.0)
+        assert _motions(rig) == []
+
     def test_a_short_length_is_raised_to_10(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = self._make(monkeypatch)
         monkeypatch.setattr(rig.unit, "_pull_back", Recorder())
@@ -16574,17 +16601,30 @@ class TestAfcBMCUU1PullClearHead:
         assert _last_motion(rig) == bytes([0, MOTION_IDLE])
         assert rig.logger.messages == []
 
-    def test_a_sensor_still_reading_after_a_free_pull_is_a_strand(
+    def test_a_sensor_still_reading_after_a_free_pull_fails_the_unload(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         rig.wire.pullback = {"polls": 2, "meters": 0.12, "present": None}
         lane = rig.lane("lane1")
         lane.sensor = True
+        assert rig.unit._u1_pull_clear_head(connection_of(rig), lane, 0) == (
+            "BMCU BMCU_1: the head sensor still reads filament after a 120mm pull-back of "
+            "lane1 that met no resistance. The filament did not leave the head, or a piece of "
+            "it is left at the sensor: check the head, then unload lane1 again")
+        assert rig.logger.messages == []
+
+    def test_the_pull_counts_from_its_own_start_after_the_assist(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The firmware takes what a channel moved in BEFORE_PULL_BACK off the pull-back
+        # that follows it, so the channel is stopped first.
+        rig = make_unit(monkeypatch)
+        rig.wire.pullback = None
+        rig.wire.motion[0] = MOTION_BEFORE_PULL_BACK
+        rig.wire.received.clear()
+        lane = rig.lane("lane1")
+        lane.sensor_readings = [True, False, False]
         assert rig.unit._u1_pull_clear_head(connection_of(rig), lane, 0) is None
-        assert rig.logger.messages == [
-            ("warning", "BMCU BMCU_1: the head sensor still reads filament after a 120mm "
-                        "pull-back of lane1 that met no resistance, taking it as a strand "
-                        "left at the sensor")]
+        assert _motions(rig)[:2] == [bytes([0, MOTION_IDLE]), bytes([0, MOTION_PULL_BACK])]
 
     def test_a_buffer_at_a_stop_before_the_pull_fails(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -16766,17 +16806,6 @@ class TestAfcBMCUU1FinishUnload:
             "pull-back of lane1")
         assert rig.wire.sent(MSG_MARK_UNLOADED) == []
         assert rig.wire.route[0] == ROUTE_LOADED
-
-    def test_a_waived_sensor_is_not_read(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        rig = make_unit(monkeypatch)
-        self._ready(rig)
-        lane = rig.lane("lane1")
-        lane.sensor_readings = [True]
-        assert rig.unit._u1_finish_unload(connection_of(rig), lane, rig.extruder, 0, False,
-                                          check_sensor=False) is None
-        assert lane.sensor_readings == [True]
-        assert rig.wire.route[0] == ROUTE_LOADED
-        assert [item[3] for item in rig.wire.sent(MSG_MARK_LOADED)] == [bytes([0])]
 
     def test_a_refused_mark_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
@@ -16994,7 +17023,8 @@ class TestAfcBMCUUnloadInner:
         lane.unsync_to_extruder = lambda: order.append("unsync")  # type: ignore
         assert _unload(rig) is True
         assert order == ["tip", "unsync"]
-        assert _motions(rig) == [bytes([0, MOTION_BEFORE_PULL_BACK])]
+        # the channel is brought to rest so the pull-back's length counts from its start
+        assert _motions(rig) == [bytes([0, MOTION_BEFORE_PULL_BACK]), bytes([0, MOTION_IDLE])]
         assert rig.reactor.pauses[0] == pytest.approx(100.2)
         assert rig.afc.move_e_pos.calls == [
             ((-100.0, 25.0, "BMCU STN unload"), {"wait_tool": True})]
@@ -17028,6 +17058,7 @@ class TestAfcBMCUUnloadInner:
         rig.wire.op_script.append({"state": OP_STATE_DONE, "reason": TARGET, "measured_mm": 60.0})
         assert _unload(rig) is True
         assert _motions(rig) == [bytes([0, MOTION_BEFORE_PULL_BACK]),
+                                 bytes([0, MOTION_IDLE]),
                                  bytes([0, MOTION_PULL_BACK])]
         assert rig.wire.route[0] == ROUTE_EMPTY
         assert rig.wire.motion[0] == MOTION_IDLE
@@ -17148,13 +17179,16 @@ class TestAfcBMCUUnloadInner:
     def test_a_failed_status_refresh_after_the_pull_back_is_only_logged(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
-        _pulls, led = _unload_stubs(rig, monkeypatch)
+        pulls, led = _unload_stubs(rig, monkeypatch)
         conn = connection_of(rig)
+        real_refresh = conn.refresh
 
         def refresh() -> Dict[str, Any]:
+            if not pulls.called:
+                return real_refresh()
+            rig.wire.present = [0, 1, 0, 0]
             raise BMCUError("no status")
         conn.refresh = refresh  # type: ignore[method-assign]
-        rig.wire.present = [0, 1, 0, 0]
         assert _unload(rig) is True
         assert rig.logger.messages == [
             ("debug", "BMCU BMCU_1: status refresh after the pull-back failed: no status")]
@@ -17180,7 +17214,7 @@ class TestAfcBMCUUnloadInner:
         rig = make_unit(monkeypatch)
         pulls, _led = _unload_stubs(rig, monkeypatch)
         assert _unload(rig, "lane3") is True
-        assert _motions(rig) == [bytes([2, MOTION_BEFORE_PULL_BACK])]
+        assert _motions(rig) == [bytes([2, MOTION_BEFORE_PULL_BACK]), bytes([2, MOTION_IDLE])]
         assert pulls.calls[0][0][1] == 2
         assert [item[3] for item in rig.wire.sent(MSG_MARK_UNLOADED)] == [bytes([2]), bytes([2])]
 
@@ -17283,7 +17317,7 @@ class TestAfcBMCUUnloadInner:
         assert pulls.called is False
         assert led.called is False
 
-    def test_a_u1_strand_left_at_the_sensor_still_commits(
+    def test_a_u1_head_sensor_still_reading_after_the_pull_fails_the_unload(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, _feeder, _scripts = _u1_rig(monkeypatch)
         _pulls, led = _unload_stubs(rig, monkeypatch, rewind=False)
@@ -17293,14 +17327,13 @@ class TestAfcBMCUUnloadInner:
         lane.sensor = True
         rig.wire.route[0] = ROUTE_LOADED
         connection_of(rig).refresh()
-        assert _unload(rig) is True
-        assert [item[3] for item in rig.wire.sent(MSG_MARK_LOADED)] == [bytes([0])]
-        assert led.call_count == 1
-        assert _failures(rig) == []
-        assert rig.logger.messages[-1] == (
-            "warning", "BMCU BMCU_1: the head sensor still reads filament after a 930mm "
-                       "pull-back of lane1 that met no resistance, taking it as a strand left "
-                       "at the sensor")
+        assert _unload(rig) is False
+        assert rig.wire.sent(MSG_MARK_LOADED) == []
+        assert led.called is False
+        assert _failures(rig) == [(
+            "BMCU BMCU_1: the head sensor still reads filament after a 930mm pull-back of "
+            "lane1 that met no resistance. The filament did not leave the head, or a piece of "
+            "it is left at the sensor: check the head, then unload lane1 again", False)]
 
     def test_a_u1_park_that_fails_stops_before_the_pull_back(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -17520,7 +17553,7 @@ class TestAfcBMCUUnloadInner:
         hub = rig.lane("lane1").hub_obj
         hub.afc_bowden_length = 120.0
         assert _unload(rig) is True
-        assert retracts.calls == [((connection_of(rig), 0, 150.0), {})]
+        assert retracts.calls == [((connection_of(rig), 0, 150.0), {"from_rest": True})]
         assert rig.wire.sent(MSG_FEED_DISTANCE) == []
         assert rig.unit._strand_of(rig.lane("lane1")) == "staged"
 
@@ -18753,7 +18786,7 @@ class TestAfcBMCUPullToMerger:
         conn = connection_of(rig)
         assert rig.unit._pull_to_merger(conn, rig.lane("lane2")) == (
             {"buffer_pct": 50, "encoder_mm": 930.0}, True)
-        assert retracts.calls == [((conn, 1, 930.0), {})]
+        assert retracts.calls == [((conn, 1, 930.0), {"from_rest": True})]
         # the caller commits the route
         assert rig.wire.route[1] == ROUTE_LOADED
         assert rig.wire.sent(MSG_FEED_DISTANCE) == []
