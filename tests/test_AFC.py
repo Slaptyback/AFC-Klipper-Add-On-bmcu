@@ -4576,6 +4576,9 @@ class TestUnloadSequenceUnitUnloadLane:
         lane.disable_buffer = MagicMock()
         lane.sync_to_extruder = MagicMock()
         lane.select_lane = MagicMock()
+        lane.assisted_unload = False
+        lane.assist_move = MagicMock()
+        lane.extruder_obj.is_standalone.return_value = False
         lane.tool_max_unload_attempts = 0
         lane.get_toolhead_pre_sensor_state.return_value = True
         extruder.tool_start = ""
@@ -4588,6 +4591,41 @@ class TestUnloadSequenceUnitUnloadLane:
         assert result is False
         lane.select_lane.assert_called_once_with()
         afc.error.handle_lane_failure.assert_called_once()
+        # with tool_max_unload_attempts at 0 the tool_stn_unload retract is still tried once
+        sensor_moves = [c for c in afc.move_e_pos.call_args_list if c.args[2] == "Sensor move"]
+        assert sensor_moves == [call(-5, extruder.tool_unload_speed, "Sensor move",
+                                     wait_tool=True)]
+
+    def test_zero_unload_attempts_still_retract_once_and_can_succeed(self):
+        afc, lane, hub, extruder = self._make()
+        lane.unit_obj = MagicMock(spec=["lane_unloading"])
+        afc.tool_cut = False
+        afc.form_tip = False
+        afc.move_e_pos = MagicMock()
+        lane.disable_buffer = MagicMock()
+        lane.sync_to_extruder = MagicMock()
+        lane.select_lane = MagicMock()
+        lane.assisted_unload = False
+        lane.assist_move = MagicMock()
+        lane.extruder_obj.is_standalone.return_value = False
+        lane.tool_max_unload_attempts = 0
+        # reads filament after the tip form, clear after the one retract
+        lane.get_toolhead_pre_sensor_state.side_effect = [True, False]
+        extruder.tool_start = ""
+        extruder.tool_stn_unload = 5
+        extruder.tool_end_state = False
+
+        def log(message):
+            if message == "Unloaded from toolhead":
+                raise RuntimeError("past the loop")
+        afc.afcDeltaTime.log_with_time.side_effect = log
+
+        with pytest.raises(RuntimeError, match="past the loop"):
+            afc.unload_sequence(lane, hub, extruder)
+
+        sensor_moves = [c for c in afc.move_e_pos.call_args_list if c.args[2] == "Sensor move"]
+        assert len(sensor_moves) == 1
+        afc.error.handle_lane_failure.assert_not_called()
 
     def test_default_path_success_calls_lane_loaded_not_lane_tool_unloaded(self):
         """Covers the default toolhead-retract path all the way through to

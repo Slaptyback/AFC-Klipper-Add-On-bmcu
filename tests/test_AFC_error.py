@@ -309,6 +309,38 @@ class TestPausePrint:
         ]
 
 
+    def test_a_snapmaker_outside_a_print_gets_no_pause(self):
+        err, afc = _make_afc_error()
+        err.set_error_state = MagicMock()
+        afc.snapmaker_printer = True
+        afc.function.in_print = MagicMock(return_value=False)
+        afc.gcode.run_script_from_command = MagicMock()
+        err.pause_print()
+        err.set_error_state.assert_called_once_with(True)
+        afc.gcode.run_script_from_command.assert_not_called()
+        assert err.logger.messages == [("debug", "Not printing, PAUSE not sent")]
+
+    def test_a_snapmaker_in_a_print_is_paused(self):
+        err, afc = _make_afc_error()
+        err.set_error_state = MagicMock()
+        afc.snapmaker_printer = True
+        afc.function.in_print = MagicMock(return_value=True)
+        afc.function.log_toolhead_pos = MagicMock()
+        afc.gcode.run_script_from_command = MagicMock()
+        err.pause_print()
+        assert "PAUSE" in afc.gcode.run_script_from_command.call_args[0][0]
+
+    def test_another_printer_outside_a_print_is_still_paused(self):
+        err, afc = _make_afc_error()
+        err.set_error_state = MagicMock()
+        afc.snapmaker_printer = False
+        afc.function.in_print = MagicMock(return_value=False)
+        afc.function.log_toolhead_pos = MagicMock()
+        afc.gcode.run_script_from_command = MagicMock()
+        err.pause_print()
+        assert "PAUSE" in afc.gcode.run_script_from_command.call_args[0][0]
+
+
 # ── handle_lane_failure ───────────────────────────────────────────────────────
 
 class TestHandleLaneFailure:

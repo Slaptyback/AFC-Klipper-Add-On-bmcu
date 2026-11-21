@@ -192,6 +192,12 @@ class afcError:
         the base pause command
         """
         self.set_error_state( True )
+        # Snapmaker's PAUSE refuses outside a print ("Cannot pause while not printing"),
+        # so there the error state alone stands.
+        if (self.afc.snapmaker_printer
+            and not self.afc.function.in_print()):
+            self.logger.debug("Not printing, PAUSE not sent")
+            return
         self.logger.info ('PAUSING')
         self.afc.run_script('PAUSE')
         self.logger.debug("After User Pause")

@@ -2400,9 +2400,13 @@ class afc:
                             break
                         self.reactor.pause(self.reactor.monotonic() + 0.1)
 
+                # The tool_stn_unload retract below is tried at least once, also with
+                # tool_max_unload_attempts at 0 (the U1's AFC.cfg, where it turns the buffer
+                # check off): a sensor still reading after the tip form is not yet a failure.
+                max_tries = max(cur_lane.tool_max_unload_attempts, 1)
                 while cur_lane.get_toolhead_pre_sensor_state() or cur_extruder.tool_end_state:
                     num_tries += 1
-                    if num_tries > cur_lane.tool_max_unload_attempts:
+                    if num_tries > max_tries:
                         # Handle failure if the filament cannot be unloaded.
                         message = 'Failed to unload filament from toolhead. Filament stuck in toolhead.'
                         if self.function.in_print():
