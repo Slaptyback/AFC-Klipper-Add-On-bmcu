@@ -3746,7 +3746,8 @@ class afcBMCU(afcUnit):
                       "retracts it first")
 
     # Toolhead load and unload
-    def unit_load_lane(self, cur_lane: AFCLane, cur_extruder: AFCExtruder) -> bool:
+    def unit_load_lane(self, cur_lane: AFCLane, cur_extruder: AFCExtruder,
+                       gcmd: Optional[GCodeCommand] = None) -> bool:
         """
         Full toolhead load for a BMCU lane (AFC.load_sequence's unit_load_lane hook). Feeds
         with the BMCU until the toolhead sensor triggers, then on a Snapmaker U1 head runs
@@ -3757,6 +3758,7 @@ class afcBMCU(afcUnit):
 
         :param cur_lane: lane to load
         :param cur_extruder: extruder the lane loads into
+        :param gcmd: the command AFC is running, passed by AFC to every unit (unused)
         :return bool: True on a verified load, False on failure
         """
         self._parked_swap_wait_ended(self._channel(cur_lane),
@@ -5318,7 +5320,8 @@ class afcBMCU(afcUnit):
                 f"the head were stopped before the purge. Load {name} again to run the push "
                 f"and the coil check again, or SET_LANE_LOADED LANE={name} if it is loaded.")
 
-    def unit_unload_lane(self, cur_lane: AFCLane, cur_extruder: AFCExtruder) -> bool:
+    def unit_unload_lane(self, cur_lane: AFCLane, cur_extruder: AFCExtruder,
+                         gcmd: Optional[GCodeCommand] = None) -> bool:
         """
         Full toolhead unload for a BMCU lane (AFC.unload_sequence's unit_unload_lane hook).
         Runs the shared toolhead phase (quick pull, buffer, sync, cut or tip form) with the
@@ -5328,6 +5331,7 @@ class afcBMCU(afcUnit):
 
         :param cur_lane: lane to unload
         :param cur_extruder: extruder the lane is synced to on entry
+        :param gcmd: the command AFC is running, passed by AFC to every unit (unused)
         :return bool: True on success, False on failure
         """
         afc = self.afc
@@ -6963,7 +6967,8 @@ class afcBMCU(afcUnit):
                         "reason": f"disagrees with the other lanes by {off:.0f} mm"}
         return {"accept": True, "point": point, "source": source, "reason": ""}
 
-    def calibrate_lane(self, cur_lane: AFCLane, tol: float) -> Tuple[bool, str, float]:
+    def calibrate_lane(self, cur_lane: AFCLane, tol: float,
+                       gcmd: Optional[GCodeCommand] = None) -> Tuple[bool, str, float]:
         """
         Measure and save a lane's dist_hub, the mm from the BMCU to the merger (AFC's
         CALIBRATE_AFC LANE= on a BMCU lane). The tip is pulled back to the channel switch,
@@ -6976,6 +6981,7 @@ class afcBMCU(afcUnit):
 
         :param cur_lane: lane to calibrate
         :param tol: tolerance (unused)
+        :param gcmd: the command AFC is running, passed by AFC to every unit (unused)
         :return tuple: (success, message, 0); the message `calibration_lane` when the user
             is asked
         """
@@ -7377,8 +7383,8 @@ class afcBMCU(afcUnit):
                 run.conn.refresh()
         self._console(message)
 
-    def calibrate_bowden(self, cur_lane: AFCLane, dis: float,
-                         tol: float) -> Tuple[bool, str, float]:
+    def calibrate_bowden(self, cur_lane: AFCLane, dis: float, tol: float,
+                         gcmd: Optional[GCodeCommand] = None) -> Tuple[bool, str, float]:
         """
         Measure afc_bowden_length (merger to toolhead sensor) by feeding until the toolhead
         sensor triggers, then pull the filament back and save the length to the config. A
@@ -7388,6 +7394,7 @@ class afcBMCU(afcUnit):
         :param cur_lane: lane to calibrate
         :param dis: step size (unused; the BMCU feeds in one move)
         :param tol: tolerance (unused)
+        :param gcmd: the command AFC is running, passed by AFC to every unit (unused)
         :return tuple: (success, message, measured_distance)
         """
         conn = self._connected()

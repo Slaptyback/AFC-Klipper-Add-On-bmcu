@@ -2484,6 +2484,37 @@ def _written(port: Any, index: int = -1) -> Any:
     return decode_packet(cobs_decode(port.written[index][1:-1]))
 
 
+class TestAfcBMCUHooksAsAfcCallsThem:
+    """AFC passes the running command to these hooks by keyword (AFC.py load_sequence and
+    unload_sequence, AFC_functions.py calibrate_afc), so each must take it."""
+
+    @pytest.mark.parametrize("hook, args", [
+        ("unit_load_lane", ("cur_lane", "cur_extruder")),
+        ("unit_unload_lane", ("cur_lane", "cur_extruder")),
+        ("calibrate_lane", ("cur_lane", "tol")),
+        ("calibrate_bowden", ("cur_lane", "dis", "tol")),
+    ])
+    def test_the_hook_binds_the_call_afc_makes(self, hook: str, args: Tuple[str, ...]) -> None:
+        import inspect
+        signature = inspect.signature(getattr(afcBMCU, hook))
+        bound = signature.bind(object(), *args, gcmd="gcmd")
+        assert bound.arguments["gcmd"] == "gcmd"
+        # and the call without it, as older AFC made it
+        signature.bind(object(), *args)
+
+    @pytest.mark.parametrize("hook", ["unit_load_lane", "unit_unload_lane", "calibrate_lane",
+                                      "calibrate_bowden"])
+    def test_the_hook_takes_what_the_base_unit_takes(self, hook: str) -> None:
+        import inspect
+        from extras.AFC_unit import afcUnit
+        base = getattr(afcUnit, hook, None)
+        if base is None:
+            pytest.skip(f"afcUnit has no {hook}")
+        ours = inspect.signature(getattr(afcBMCU, hook)).parameters
+        for name in inspect.signature(base).parameters:
+            assert name in ours, f"{hook} is missing AFC's parameter {name}"
+
+
 class TestBMCUConnectionSend:
     def test_closed_port_refuses(self, monkeypatch: pytest.MonkeyPatch) -> None:
         conn, _reactor, logger, _module = _idle_link(monkeypatch)
