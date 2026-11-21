@@ -5132,6 +5132,73 @@ class TestAfcBMCUMoveLane:
         rig.unit.system_Test(rig.lane("lane1"), 0.0, False, False)
         assert calls == []
 
+    def _lost(self, monkeypatch: pytest.MonkeyPatch, end: int, route: int = ROUTE_LOADED
+              ) -> Any:
+        """
+        The rig with lane1's head sensor reading filament and no lane loaded in the head,
+        its channel on `route`.
+        """
+        rig = self._rig(monkeypatch, end=end)
+        _on_head(rig, "lane1")
+        monkeypatch.setattr(rig.conn, "channel_route", lambda _channel: route)
+        monkeypatch.setattr(rig.conn, "channel_present", lambda _channel: True)
+        rig.logger.messages.clear()
+        return rig
+
+    def test_a_head_that_lost_its_lane_gets_the_lane_the_gears_hold(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._lost(monkeypatch, end=3)
+        lane = rig.lane("lane1")
+        rig.unit._unretracted.add("lane1")
+        saves = rig.afc.save_vars.call_count
+        rig.unit._move_lane(lane, 0.0, True)
+        # pulled although its route is not EMPTY and a record names it
+        assert rig.pulled == 100.0
+        assert lane.set_tool_loaded.calls == [((), {})]
+        assert rig.unit._unretracted == set()
+        assert rig.afc.save_vars.call_count > saves
+        assert ("raw", "lane1 is held by the gears of extruder; marking it loaded"
+                ) in rig.logger.messages
+
+    def test_a_lane_the_gears_do_not_hold_keeps_its_route_and_records(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._lost(monkeypatch, end=50)
+        lane = rig.lane("lane1")
+        rig.unit._unretracted.add("lane1")
+        rig.unit._move_lane(lane, 0.0, True)
+        assert rig.pulled == 100.0
+        assert rig.feeds == pytest.approx([60.0])
+        assert lane.set_tool_loaded.calls == []
+        assert rig.unit._unretracted == {"lane1"}
+        # the route was LOADED before the pull and is committed LOADED again
+        assert [item[3] for item in rig.wire.sent(MSG_MARK_LOADED)] == [b"\x00"]
+        assert rig.wire.sent(MSG_MARK_UNLOADED) == []
+
+    def test_a_head_afc_has_a_lane_for_is_not_probed(self, monkeypatch: pytest.MonkeyPatch
+                                                     ) -> None:
+        rig = self._lost(monkeypatch, end=3)
+        rig.extruder.lane_loaded = "lane2"
+        rig.unit._move_lane(rig.lane("lane1"), 0.0, True)
+        assert rig.pulled is None
+
+    def test_a_head_whose_sensor_reads_clear_is_not_probed(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._lost(monkeypatch, end=3)
+        rig.lane("lane1").sensor_readings = [False]
+        rig.unit._move_lane(rig.lane("lane1"), 0.0, True)
+        assert rig.pulled is None
+
+    def test_a_head_without_a_sensor_or_a_lane_without_filament_did_not_lose_it(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._lost(monkeypatch, end=3)
+        lane = rig.lane("lane1")
+        assert rig.unit._head_lost_its_lane(lane, rig.conn) is True
+        monkeypatch.setattr(rig.conn, "channel_present", lambda _channel: False)
+        assert rig.unit._head_lost_its_lane(lane, rig.conn) is False
+        monkeypatch.setattr(rig.conn, "channel_present", lambda _channel: True)
+        rig.extruder.tool_start = "virtual"
+        assert rig.unit._head_lost_its_lane(lane, rig.conn) is False
+
     def test_a_held_strand_is_pushed_back_and_marked_loaded(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = self._rig(monkeypatch, end=3)
@@ -11711,7 +11778,7 @@ class TestAfcBMCUHandCommandsDuringAParkedSwap:
         rig.wire.runtime_payloads.clear()
         assert rig.unit._unload_inner(other, rig.extruder) is True
         held = [1000.0, 200.0, 200.0, 200.0]
-        both = [1000.0, 1030.0, 200.0, 200.0]
+        both = [1000.0, 930.0, 200.0, 200.0]
         assert rig.wire.runtime_payloads == [
             pack_runtime_sync(82, 80.0, 80.0, 12.0, 20000.0, 40, both, [120.0] * 4,
                               (255, 255, 255)),
@@ -16863,7 +16930,7 @@ class TestAfcBMCUUnitUnloadLane:
 
 
 def _unload_stubs(rig: UnitRig, monkeypatch: pytest.MonkeyPatch,
-                  encoder_mm: float = 1030.0, rewind: bool = True) -> Any:
+                  encoder_mm: float = 930.0, rewind: bool = True) -> Any:
     """
     Stub the pull-back (its own tests cover it) and the LED call of the base unit, which the
     unit's unload runs through super().
@@ -16871,7 +16938,7 @@ def _unload_stubs(rig: UnitRig, monkeypatch: pytest.MonkeyPatch,
     :param rig: the unit rig
     :param monkeypatch: pytest monkeypatch
     :param encoder_mm: the distance the stub pull-back reports; the default is the whole
-        pull back to the merger of the rig's hub (unload length 1000 + clear distance 30)
+        pull back to the merger of the rig's hub (afc_bowden_length 900 + clear distance 30)
     :param rewind: the unit's rewind_on_unload option
     :return tuple: (pull-back recorder, lane_tool_unloaded recorder)
     """
@@ -17073,7 +17140,7 @@ class TestAfcBMCUUnloadInner:
         assert connection_of(rig).channel_present(0) is True
         assert _unload(rig) is False
         assert _failures(rig) == [(
-            "filament of lane1 did not return to BMCU channel 1 after a 1030mm pull-back, "
+            "filament of lane1 did not return to BMCU channel 1 after a 930mm pull-back, "
             "check whether it is stuck in the tube or has left the BMCU", False)]
         assert rig.wire.sent(MSG_MARK_UNLOADED) == []
         assert led.called is False
@@ -17183,7 +17250,7 @@ class TestAfcBMCUUnloadInner:
             ("info", "BMCU BMCU_1: U1 feeder left channel 2 AUTO off for extruder"),
             ("info", "BMCU BMCU_1: the U1 toolhead still detects filament of lane1 after a "
                      "120.0mm assist, the BMCU pulls it out of the head"),
-            ("info", "BMCU BMCU_1: lane1 cleared the head sensor after a 1030mm pull-back")]
+            ("info", "BMCU BMCU_1: lane1 cleared the head sensor after a 930mm pull-back")]
 
     def test_a_u1_pull_that_hits_the_buffer_limit_fails_the_unload(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -17231,7 +17298,7 @@ class TestAfcBMCUUnloadInner:
         assert led.call_count == 1
         assert _failures(rig) == []
         assert rig.logger.messages[-1] == (
-            "warning", "BMCU BMCU_1: the head sensor still reads filament after a 1030mm "
+            "warning", "BMCU BMCU_1: the head sensor still reads filament after a 930mm "
                        "pull-back of lane1 that met no resistance, taking it as a strand left "
                        "at the sensor")
 
@@ -17451,7 +17518,6 @@ class TestAfcBMCUUnloadInner:
         retracts = Recorder(result={"buffer_pct": 50, "encoder_mm": 150.0})
         monkeypatch.setattr(rig.unit, "_retract_distance", retracts)
         hub = rig.lane("lane1").hub_obj
-        del hub.afc_unload_bowden_length
         hub.afc_bowden_length = 120.0
         assert _unload(rig) is True
         assert retracts.calls == [((connection_of(rig), 0, 150.0), {})]
@@ -17474,7 +17540,7 @@ class TestAfcBMCUUnloadInner:
         assert lane.loaded_to_hub is True
         assert led.call_count == 1
         assert delta.logged == ["BMCU unload: retracting tool_stn_unload",
-                                "BMCU unload: pulled back 1030mm, behind the merger"]
+                                "BMCU unload: pulled back 930mm, behind the merger"]
         assert _failures(rig) == []
         assert rig.logger.messages == []
 
@@ -18627,25 +18693,32 @@ class TestAfcBMCUPromptLaneChange:
 
 
 class TestAfcBMCUMergerRetractMm:
-    def test_the_unload_length_plus_the_hubs_clear_distance(
+    def test_the_merger_to_head_distance_plus_the_hubs_clear_distance(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
-        # FakeHub: afc_unload_bowden_length 1000, hub_clear_move_dis 30
-        assert rig.unit._merger_retract_mm(rig.lane("lane2")) == 1030.0
+        # FakeHub: afc_bowden_length 900, hub_clear_move_dis 30
+        assert rig.unit._merger_retract_mm(rig.lane("lane2")) == 930.0
 
-    def test_a_short_merger_to_head_distance_is_a_short_pull(
+    def test_a_saved_unload_length_from_another_layout_is_not_used(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         hub = rig.lane("lane2").hub_obj
-        del hub.afc_unload_bowden_length
         hub.afc_bowden_length = 120.0
+        hub.afc_unload_bowden_length = 1752.66
         assert rig.unit._merger_retract_mm(rig.lane("lane2")) == 150.0
+
+    @pytest.mark.parametrize("bowden", [0.0, -1.0])
+    def test_a_hub_without_a_bowden_length_uses_unload_retract(
+            self, monkeypatch: pytest.MonkeyPatch, bowden: float) -> None:
+        rig = make_unit(monkeypatch)
+        rig.lane("lane2").hub_obj.afc_bowden_length = bowden
+        assert rig.unit._merger_retract_mm(rig.lane("lane2")) == rig.unit.unload_retract
 
     def test_a_negative_clear_distance_adds_nothing(self, monkeypatch: pytest.MonkeyPatch
                                                     ) -> None:
         rig = make_unit(monkeypatch)
         rig.lane("lane2").hub_obj.hub_clear_move_dis = -5.0
-        assert rig.unit._merger_retract_mm(rig.lane("lane2")) == 1000.0
+        assert rig.unit._merger_retract_mm(rig.lane("lane2")) == 900.0
 
     def test_a_lane_without_a_hub_uses_unload_retract(self, monkeypatch: pytest.MonkeyPatch
                                                       ) -> None:
@@ -18658,7 +18731,7 @@ class TestAfcBMCUMergerRetractMm:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         rig.lane("lane2").hub_obj.afc_unload_bowden_length = 2500.0
-        assert rig.unit._merger_retract_mm(rig.lane("lane2")) == 2000.0
+        assert rig.unit._unload_length(rig.lane("lane2")) == 2000.0
         assert rig.logger.messages == [("warning", (
             "BMCU BMCU_1: unload length 2500mm for lane2 is longer than the BMCU's 2000mm "
             "pull-back, pulling back 2000mm"))]
@@ -18666,7 +18739,7 @@ class TestAfcBMCUMergerRetractMm:
     def test_it_is_capped_at_the_firmwares_longest_pull(self, monkeypatch: pytest.MonkeyPatch
                                                         ) -> None:
         rig = make_unit(monkeypatch)
-        rig.lane("lane2").hub_obj.afc_unload_bowden_length = 1990.0
+        rig.lane("lane2").hub_obj.afc_bowden_length = 1990.0
         assert rig.unit._merger_retract_mm(rig.lane("lane2")) == 2000.0
 
 
@@ -18674,18 +18747,18 @@ class TestAfcBMCUPullToMerger:
     def test_pulls_the_merger_distance_on_the_lanes_channel_and_commits_empty(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
-        retracts = Recorder(result={"buffer_pct": 50, "encoder_mm": 1030.0})
+        retracts = Recorder(result={"buffer_pct": 50, "encoder_mm": 930.0})
         monkeypatch.setattr(rig.unit, "_retract_distance", retracts)
         rig.wire.route[1] = ROUTE_LOADED
         conn = connection_of(rig)
         assert rig.unit._pull_to_merger(conn, rig.lane("lane2")) == (
-            {"buffer_pct": 50, "encoder_mm": 1030.0}, True)
-        assert retracts.calls == [((conn, 1, 1030.0), {})]
+            {"buffer_pct": 50, "encoder_mm": 930.0}, True)
+        assert retracts.calls == [((conn, 1, 930.0), {})]
         # the caller commits the route
         assert rig.wire.route[1] == ROUTE_LOADED
         assert rig.wire.sent(MSG_FEED_DISTANCE) == []
 
-    @pytest.mark.parametrize("encoder_mm, behind", [(1010.0, True), (1009.9, False),
+    @pytest.mark.parametrize("encoder_mm, behind", [(910.0, True), (909.9, False),
                                                     (300.0, False)])
     def test_a_pull_short_of_the_length_came_back_to_the_switch(
             self, monkeypatch: pytest.MonkeyPatch, encoder_mm: float, behind: bool) -> None:
@@ -18697,7 +18770,7 @@ class TestAfcBMCUPullToMerger:
     def test_a_buffer_at_a_stop_raises_before_the_pull(self, monkeypatch: pytest.MonkeyPatch
                                                        ) -> None:
         rig = make_unit(monkeypatch)
-        retracts = Recorder(result={"buffer_pct": 50, "encoder_mm": 1030.0})
+        retracts = Recorder(result={"buffer_pct": 50, "encoder_mm": 930.0})
         monkeypatch.setattr(rig.unit, "_retract_distance", retracts)
         rig.wire.buffer_pct = [2] * 4
         connection_of(rig).refresh()
@@ -18708,7 +18781,7 @@ class TestAfcBMCUPullToMerger:
 
 class TestAfcBMCURetractLane:
     @staticmethod
-    def _stub(rig: UnitRig, monkeypatch: pytest.MonkeyPatch, encoder_mm: float = 1030.0) -> Any:
+    def _stub(rig: UnitRig, monkeypatch: pytest.MonkeyPatch, encoder_mm: float = 930.0) -> Any:
         pulls = Recorder(result={"buffer_pct": 50, "encoder_mm": encoder_mm})
         monkeypatch.setattr(rig.unit, "_pull_back", pulls)
         return pulls
@@ -18729,7 +18802,7 @@ class TestAfcBMCURetractLane:
         assert rig.afc.save_vars.call_count == 1
         assert rig.logger.messages == [
             ("info", "BMCU BMCU_1: retracting lane2 to the merger"),
-            ("info", "BMCU BMCU_1: pulled lane2 back 1030mm, behind the merger"),
+            ("info", "BMCU BMCU_1: pulled lane2 back 930mm, behind the merger"),
             ("info", "BMCU BMCU_1: lane2 is clear of the shared path")]
 
     def test_a_lane_at_the_head_is_pulled_back_the_same_way(
@@ -18912,9 +18985,9 @@ class TestAfcBMCUCmdAFCClearLane:
         rig.unit.cmd_AFC_CLEAR_LANE(FakeGcmd(LANE="lane2,lane3", MANUAL=1))
         assert rig.unit._unretracted == set()
         assert rig.logger.messages == [
+            ("raw", "// action:prompt_end"),
             ("info", "BMCU BMCU_1: lane2 recorded as pulled back by hand"),
-            ("info", "BMCU BMCU_1: lane3 recorded as pulled back by hand"),
-            ("raw", "// action:prompt_end")]
+            ("info", "BMCU BMCU_1: lane3 recorded as pulled back by hand")]
         assert rig.afc.save_vars.call_count == 1
 
     def test_a_lane_in_the_toolhead_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -18959,16 +19032,37 @@ class TestAfcBMCUCmdAFCClearLane:
         assert scripts == []
         assert rig.logger.messages == [("raw", "// action:prompt_end")]
 
-    def test_a_failed_retract_logs_and_keeps_the_prompt_open(
+    def test_a_failed_retract_closes_the_prompt_and_still_saves_always(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, scripts = self._rig(monkeypatch)
         monkeypatch.setattr(rig.unit, "_retract_lane",
                             Recorder(result="BMCU BMCU_1: could not retract lane2: jammed"))
         rig.unit.cmd_AFC_CLEAR_LANE(FakeGcmd(LANE="lane2", LOAD="lane1", ALWAYS=1))
+        # the prompt is closed before the retract starts, so it never stays up over a failure
         assert rig.logger.messages == [
+            ("raw", "// action:prompt_end"),
             ("error", "BMCU BMCU_1: could not retract lane2: jammed")]
         assert scripts == []
-        assert rig.afc.function.ConfigRewrite.called is False
+        assert rig.unit.lane_change_retract == "unit"
+        assert rig.afc.function.ConfigRewrite.call_count == 1
+
+    def test_the_prompt_closes_before_the_retract_starts(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, _scripts = self._rig(monkeypatch)
+        seen: List[Any] = []
+        monkeypatch.setattr(rig.unit, "_retract_lane",
+                            lambda conn, lane: seen.append(list(rig.logger.messages)))
+        rig.unit.cmd_AFC_CLEAR_LANE(FakeGcmd(LANE="lane2"))
+        assert seen == [[("raw", "// action:prompt_end")]]
+
+    def test_a_refused_manual_keeps_the_prompt_open(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, _scripts = self._rig(monkeypatch)
+        rig.unit._unretracted.add("lane2")
+        _on_head(rig, "lane2")
+        gcmd = FakeGcmd(LANE="lane2", MANUAL=1, ALWAYS=1)
+        rig.unit.cmd_AFC_CLEAR_LANE(gcmd)
+        assert rig.logger.messages == []
         assert rig.unit.lane_change_retract == "ask"
 
     def test_a_disconnected_unit_does_not_retract(self, monkeypatch: pytest.MonkeyPatch
@@ -19002,8 +19096,8 @@ class TestAfcBMCUCmdAFCClearLane:
         assert "lane2" not in rig.unit._unretracted
         assert rig.afc.save_vars.call_count == 1
         assert rig.logger.messages == [
-            ("info", "BMCU BMCU_1: lane2 recorded as pulled back by hand"),
-            ("raw", "// action:prompt_end")]
+            ("raw", "// action:prompt_end"),
+            ("info", "BMCU BMCU_1: lane2 recorded as pulled back by hand")]
         assert scripts == ["TOOL_LOAD LANE=lane1"]
         assert rig.afc.function.ConfigRewrite.called is False
 
@@ -19860,7 +19954,7 @@ class TestAfcBMCUUnsetLaneLoadedThenLoad:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, values={"lane_change_retract": "unit"})
         lane = self._unset(rig)
-        pulls = Recorder(result={"buffer_pct": 50, "encoder_mm": 1030.0})
+        pulls = Recorder(result={"buffer_pct": 50, "encoder_mm": 930.0})
         monkeypatch.setattr(rig.unit, "_pull_back", pulls)
         other = rig.lane("lane2")
         _arm_load(rig, other)
@@ -20633,9 +20727,9 @@ class TestAfcBMCUCmdAFCClearLaneRecords:
         rig.unit.cmd_AFC_CLEAR_LANE(FakeGcmd(LANE="lane2", MANUAL=1))
         assert rig.unit._at_head == set()
         assert rig.logger.messages == [
+            ("raw", "// action:prompt_end"),
             ("warning", "BMCU BMCU_1: not connected, lane2 not committed as clear on the BMCU"),
-            ("info", "BMCU BMCU_1: lane2 recorded as pulled back by hand"),
-            ("raw", "// action:prompt_end")]
+            ("info", "BMCU BMCU_1: lane2 recorded as pulled back by hand")]
 
 
 # Pull-back that reaches the switch

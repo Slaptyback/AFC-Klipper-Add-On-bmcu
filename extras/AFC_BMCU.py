@@ -3503,9 +3503,16 @@ class afcBMCU(afcUnit):
         if (distance < PREP_PULL_MIN_MM
             or self._is_printing()
             or lane.tool_loaded
-            or self._head_holders(lane, conn)
-            or conn.channel_route(channel) != ROUTE_EMPTY
             or not conn.channel_calibrated(channel)):
+            return lane.prep_state
+        # A head whose sensor reads filament while AFC has no lane loaded in it lost its
+        # record (a restart, a power cut): every lane of that head is pulled, whatever its
+        # route or records say, until the one the gears hold is found.
+        lost = self._head_lost_its_lane(lane, conn)
+        route = conn.channel_route(channel)
+        if (not lost
+            and (self._head_holders(lane, conn)
+                 or route != ROUTE_EMPTY)):
             return lane.prep_state
         start = conn.channel_buffer_pct(channel)
         start_m = conn.channel_meters(channel)
@@ -3525,14 +3532,36 @@ class afcBMCU(afcUnit):
                     self.logger.warning(f"BMCU {self.name}: {lane.name} not fed back after its "
                                         f"PREP pull: {e}")
             # The pull and the feed back left the route UNCERTAIN (firmware main.cpp
-            # ams_state_begin_change); it was EMPTY before the pull and the strand is back
-            # where it started, so it is committed EMPTY again.
-            self._mark_strand_unloaded(lane)
+            # ams_state_begin_change); the strand is back where it started, so the route is
+            # committed as it was before the pull.
+            if route == ROUTE_LOADED:
+                self._mark_strand_loaded(lane)
+            else:
+                self._mark_strand_unloaded(lane)
         if end < PREP_HELD_BUFFER_PCT:
             self._console(f"{lane.name} is held by the gears of {lane.extruder_obj.name}; "
                           "marking it loaded")
+            self._clear_records(lane)
             lane.set_tool_loaded()
+            self.afc.save_vars()
         return lane.prep_state
+
+    def _head_lost_its_lane(self, lane: AFCLane, conn: BMCUConnection) -> bool:
+        """
+        Whether the lane's head holds filament that AFC has no lane for: its toolhead sensor
+        reads filament, the extruder reports no lane loaded, and the lane's channel has
+        filament. PREP then pulls on the lane to learn whether the gears hold it.
+
+        :param lane: lane being prepped
+        :param conn: the link
+        :return bool: True when the lane may be the one in the head
+        """
+        extruder = lane.extruder_obj
+        if (extruder.lane_loaded is not None
+            or not self._has_toolhead_sensor(lane)
+            or not conn.channel_present(self._channel(lane))):
+            return False
+        return bool(lane.get_toolhead_pre_sensor_state())
 
     def check_runout(self, cur_lane: AFCLane) -> bool:
         """
@@ -4882,16 +4911,21 @@ class afcBMCU(afcUnit):
     def _merger_retract_mm(self, lane: AFCLane) -> float:
         """
         How far a tip resting at the head is pulled back to rest behind the merger: the
-        unload length (the hub's afc_unload_bowden_length, falling back to afc_bowden_length,
-        the distance from the merger to the head) plus the hub's hub_clear_move_dis, so the
-        tip stops clear of the shared path. Capped at the firmware's longest pull-back.
+        hub's afc_bowden_length, the distance from the merger to the head, plus its
+        hub_clear_move_dis, so the tip stops clear of the shared path. The hub's
+        afc_unload_bowden_length is not used: it is the length of a whole unload and may be
+        a saved value from another layout. A lane without a hub, or a hub without a bowden
+        length, uses unload_retract. Capped at the firmware's longest pull-back.
 
         :param lane: the lane
         :return float: the pull-back length in mm
         """
         hub = lane.hub_obj
-        clear = float(getattr(hub, "hub_clear_move_dis", 0.0)) if hub is not None else 0.0
-        return min(self._unload_length(lane) + max(clear, 0.0), PULL_MAX_MM)
+        bowden = float(getattr(hub, "afc_bowden_length", 0.0)) if hub is not None else 0.0
+        if bowden <= 0.0:
+            return min(self.unload_retract, PULL_MAX_MM)
+        clear = float(getattr(hub, "hub_clear_move_dis", 0.0))
+        return min(bowden + max(clear, 0.0), PULL_MAX_MM)
 
     def _pull_to_merger(self, conn: BMCUConnection, lane: AFCLane) -> Tuple[Dict[str, Any], bool]:
         """
@@ -7775,7 +7809,8 @@ class afcBMCU(afcUnit):
             and load_name not in self.afc.lanes):
             gcmd.respond_info(f"Lane {load_name} to load is not a lane")
             return
-        if gcmd.get_int("MANUAL", 0):
+        manual = bool(gcmd.get_int("MANUAL", 0))
+        if manual:
             for lane in lanes:
                 # BMCU_ROUTE_CONFIRM STATE=PARKED reads the head's sensor expecting it clear
                 # (require_entry_sensor_snapshot, manager.py 18370-18375).
@@ -7785,6 +7820,16 @@ class afcBMCU(afcUnit):
                                       f"{lane.extruder_obj.name} still reads filament, "
                                       f"{lane.name} is not pulled back")
                     return
+        # The prompt closes as soon as a button is taken, before any filament moves: the
+        # retract takes a while, and a prompt left open through it (or after a failure) asks
+        # to be clicked again.
+        AFCprompt(gcmd, self.logger).p_end()
+        # Saved before the retract, so "always" holds even when this retract fails.
+        if gcmd.get_int("ALWAYS", 0):
+            self.lane_change_retract = "unit"
+            self.afc.function.ConfigRewrite(f"AFC_BMCU {self.name}", "lane_change_retract",
+                                            "unit", "\n lane_change_retract: unit")
+        if manual:
             with self._operation():
                 for lane in lanes:
                     self._clear_records(lane)
@@ -7805,11 +7850,6 @@ class afcBMCU(afcUnit):
                     if message is not None:
                         self.logger.error(message)
                         return
-        if gcmd.get_int("ALWAYS", 0):
-            self.lane_change_retract = "unit"
-            self.afc.function.ConfigRewrite(f"AFC_BMCU {self.name}", "lane_change_retract",
-                                            "unit", "\n lane_change_retract: unit")
-        AFCprompt(gcmd, self.logger).p_end()
         if load_name is not None:
             self.gcode.run_script_from_command(f"TOOL_LOAD LANE={load_name}")
 
