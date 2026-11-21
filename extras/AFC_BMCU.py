@@ -2112,8 +2112,8 @@ class afcBMCU(afcUnit):
         self.bowden_overshoot = config.getfloat("bowden_overshoot", 100.0, minval=0.0)
         self.unload_timeout = config.getfloat("unload_timeout", 60.0, minval=1.0)
         # Off: an unload stops with the tip just out of the head (Unloaded, for lanes behind
-        # passive rewinders). On: the BMCU pulls the tip back to its channel switch, then
-        # stages it at the merger (dist_hub).
+        # passive rewinders). On: the BMCU pulls the tip back from the head to behind the
+        # merger (the hub's afc_bowden_length plus hub_clear_move_dis) and leaves it there.
         self.rewind_on_unload = config.getboolean("rewind_on_unload", False)
         # A load finds another lane unloaded but not retracted (its tip sits past the
         # merger in the shared path): ask retracts it only on the user's say, unit has the
@@ -4879,6 +4879,40 @@ class afcBMCU(afcUnit):
             self.logger.warning(f"BMCU {self.name}: could not commit {lane.name} as occupied "
                                 f"on the BMCU: {e}")
 
+    def _merger_retract_mm(self, lane: AFCLane) -> float:
+        """
+        How far a tip resting at the head is pulled back to rest behind the merger: the
+        unload length (the hub's afc_unload_bowden_length, falling back to afc_bowden_length,
+        the distance from the merger to the head) plus the hub's hub_clear_move_dis, so the
+        tip stops clear of the shared path. Capped at the firmware's longest pull-back.
+
+        :param lane: the lane
+        :return float: the pull-back length in mm
+        """
+        hub = lane.hub_obj
+        clear = float(getattr(hub, "hub_clear_move_dis", 0.0)) if hub is not None else 0.0
+        return min(self._unload_length(lane) + max(clear, 0.0), PULL_MAX_MM)
+
+    def _pull_to_merger(self, conn: BMCUConnection, lane: AFCLane) -> Tuple[Dict[str, Any], bool]:
+        """
+        Wait for the buffer, then pull a lane's tip back from the head to behind the merger
+        (_merger_retract_mm). The caller commits the route. Nothing is fed afterwards: the tip
+        rests where a staging feed would have left it. The firmware ends a pull-back early
+        when the channel switch reads empty, so a pull measurably short of the length means
+        the strand was shorter than that and the tip is back at the switch.
+
+        :param conn: the link
+        :param lane: lane to pull back
+        :return tuple: (_pull_back's result, True when the pull ran its whole length, so the
+            tip rests behind the merger; False when it ended short, at the switch)
+        :raises BMCUError: on a buffer at a stop, a jam, a timeout or a refusal
+        """
+        channel = self._channel(lane)
+        distance = self._merger_retract_mm(lane)
+        self._wait_unload_buffer_ready(conn, channel)
+        pulled = self._retract_distance(conn, channel, distance)
+        return pulled, pulled["encoder_mm"] >= distance - PULL_CONFIRM_MARGIN_MM
+
     def _pull_lane_to_switch(self, conn: BMCUConnection, lane: AFCLane) -> Optional[str]:
         """
         Wait for the buffer, then pull a lane's tip back to its channel switch (see
@@ -4909,37 +4943,37 @@ class afcBMCU(afcUnit):
     def _retract_lane(self, conn: BMCUConnection, lane: AFCLane,
                       stage: bool = True) -> Optional[str]:
         """
-        Retract a lane's tip out of the shared path with the BMCU's motors: wait for the
-        buffer, pull back to the channel switch, then feed dist_hub to stage it at the merger
-        (a dist_hub under the firmware's least feed is not calibrated: the tip stays at the
-        switch). The pull asks for the firmware's longest length and counts as reaching
-        the switch only when it ended measurably short of it (see _pull_to_switch). The route
-        is committed EMPTY once the tip is back at the switch (it was LOADED with its motion
+        Retract a lane's tip out of the shared path with the BMCU's motors. The tip rests
+        just out of the head, so it is pulled back only as far as the merger
+        (_pull_to_merger) and recorded staged there; nothing is fed afterwards. A pull that
+        ended short of that length brought the tip to the channel switch: the lane is
+        recorded at the unit. The route is committed EMPTY (it was LOADED with its motion
         idle while the strand filled the tube). Clears the unretracted and at-head records.
+
+        An eject (stage False) pulls the tip all the way back to the channel switch instead
+        (_pull_lane_to_switch), where the eject takes it out.
 
         :param conn: the link
         :param lane: lane to retract
-        :param stage: False leaves the tip at the switch (an eject pulls it out from there)
-        :return Optional[str]: why the retract failed (a pull that did not reach the switch
-            leaves the lane unretracted), None once the tip is behind the merger
+        :param stage: False pulls back to the switch for an eject
+        :return Optional[str]: why the retract failed (the lane stays unretracted), None once
+            the tip is behind the merger
         """
-        channel = self._channel(lane)
-        self.logger.info(f"BMCU {self.name}: retracting {lane.name} out of the shared path")
         try:
-            failure = self._pull_lane_to_switch(conn, lane)
-            if failure is not None:
-                return failure
-            staged = False
-            if (stage
-                and lane.dist_hub >= FEED_MIN_MM):
-                result = self._feed_distance(conn, channel, lane.dist_hub)
-                if (not result["ok"]
-                    and result["reason"] != "buffer_limit"):
-                    return (f"BMCU {self.name}: feed to the merger for {lane.name} stopped: "
-                            f"{result['reason']} after {result['measured_mm']:.0f}mm of "
-                            f"{lane.dist_hub:.0f}mm")
-                staged = True
-                self.logger.info(f"BMCU {self.name}: staged {lane.name} at the merger")
+            if stage:
+                self.logger.info(f"BMCU {self.name}: retracting {lane.name} to the merger")
+                pulled, staged = self._pull_to_merger(conn, lane)
+                conn.mark_unloaded(self._channel(lane))
+                where = "behind the merger" if staged else "to its switch"
+                self.logger.info(f"BMCU {self.name}: pulled {lane.name} back "
+                                 f"{pulled['encoder_mm']:.0f}mm, {where}")
+            else:
+                self.logger.info(f"BMCU {self.name}: retracting {lane.name} out of the shared "
+                                 "path")
+                failure = self._pull_lane_to_switch(conn, lane)
+                if failure is not None:
+                    return failure
+                staged = False
         except (BMCUError, ValueError) as e:
             return f"BMCU {self.name}: could not retract {lane.name}: {e}"
         self._record_park(lane, staged)
@@ -5383,12 +5417,12 @@ class afcBMCU(afcUnit):
         clear the sensor, the BMCU pulls the filament out of the head first (see
         _u1_pull_clear_head). With rewind_on_unload off it stops once the head is clear and
         the channel is marked unloaded, leaving the tip just out of the head (Unloaded). With
-        it on, the pull-back runs and the tip is staged at the merger.
+        it on, the tip is pulled back to behind the merger and recorded staged there.
 
         :param cur_lane: lane to unload
         :param cur_extruder: extruder the lane is synced to
         :return bool: True once the filament is out of the head (and, with rewind_on_unload,
-            back in the BMCU); False on failure (reported through handle_lane_failure)
+            behind the merger); False on failure (reported through handle_lane_failure)
         """
         afc = self.afc
         conn = self._connected()
@@ -5446,22 +5480,20 @@ class afcBMCU(afcUnit):
                 return False
 
         rewound = False
+        staged = False
         if self.rewind_on_unload:
+            # The rewind goes back to the merger, not to the unit: the tip is just out of
+            # the head, and behind the merger it is out of every other lane's way.
             try:
-                self._wait_unload_buffer_ready(conn, channel)
-                pulled, rewound = self._pull_to_switch(conn, channel)
+                pulled, staged = self._pull_to_merger(conn, cur_lane)
             except BMCUError as e:
                 afc.error.handle_lane_failure(cur_lane, f"BMCU pull-back failed for "
                                               f"{cur_lane.name}: {e}",
                                               pause=afc.function.in_print())
                 return False
-            if rewound:
-                self._log_delta(f"BMCU unload: pulled back {pulled['encoder_mm']:.0f}mm to the "
-                                "switch")
-            else:
-                self.logger.warning(f"BMCU {self.name}: pulled {cur_lane.name} back "
-                                    f"{pulled['encoder_mm']:.0f}mm of {PULL_MAX_MM:.0f}mm; the "
-                                    "tip is still in the tube, the lane stays unretracted")
+            rewound = True
+            where = "behind the merger" if staged else "to the switch"
+            self._log_delta(f"BMCU unload: pulled back {pulled['encoder_mm']:.0f}mm, {where}")
 
             try:
                 conn.refresh()
@@ -5484,7 +5516,7 @@ class afcBMCU(afcUnit):
                 return False
         else:
             # Without a rewind the strand stays in the tube: the route stays occupied (LOADED,
-            # motion idle). A rewind that reached the switch pulled it back: EMPTY.
+            # motion idle). A rewind pulled it back behind the merger: EMPTY.
             occupied = not rewound
             try:
                 if occupied:
@@ -5497,8 +5529,7 @@ class afcBMCU(afcUnit):
                                     f"{word}: {e}")
 
         if rewound:
-            if not self._park_tip(conn, cur_lane, channel):
-                return False
+            self._record_park(cur_lane, staged)
         else:
             # The tip sits in the tube past the merger, not retracted. The lane is in the unit
             # for AFC (loaded_to_hub is its load state, true for any filament from the unit
@@ -5507,44 +5538,6 @@ class afcBMCU(afcUnit):
             self._set_unretracted(cur_lane, True)
             self._log_delta("BMCU unload: rewind off, tip left just out of the head")
         super().lane_tool_unloaded(cur_lane)
-        return True
-
-    def _park_tip(self, conn: BMCUConnection, cur_lane: AFCLane, channel: int) -> bool:
-        """
-        Stage the tip at the merger after a rewind: feed dist_hub forward from the channel
-        switch, the staging feed, and record it staged (see _record_park). A dist_hub under
-        the firmware's least feed is not calibrated: the tip stays at the switch.
-
-        :param conn: the link
-        :param cur_lane: lane being unloaded
-        :param channel: 0-based channel
-        :return bool: True once the tip is at rest; False on failure (reported through
-            handle_lane_failure)
-        """
-        afc = self.afc
-        distance = cur_lane.dist_hub
-        if distance < FEED_MIN_MM:
-            self._record_park(cur_lane, False)
-            return True
-        try:
-            result = self._feed_distance(conn, channel, distance)
-        except (BMCUError, ValueError) as e:
-            afc.error.handle_lane_failure(cur_lane, f"BMCU could not stage {cur_lane.name} "
-                                          f"at the merger: {e}", pause=afc.function.in_print())
-            return False
-        if result["ok"]:
-            self._log_delta(f"BMCU unload: {cur_lane.name} staged at the merger")
-        elif result["reason"] == "buffer_limit":
-            self.logger.info(f"BMCU {self.name}: {cur_lane.name} met resistance after "
-                             f"{result['measured_mm']:.0f}mm of {distance:.0f}mm, treating it "
-                             "as staged at the merger")
-        else:
-            afc.error.handle_lane_failure(
-                cur_lane, f"BMCU feed to the merger for {cur_lane.name} stopped: "
-                f"{result['reason']} after {result['measured_mm']:.0f}mm of {distance:.0f}mm",
-                pause=afc.function.in_print())
-            return False
-        self._record_park(cur_lane, True)
         return True
 
     def _clear_toolhead_sensor(self, cur_lane: AFCLane, cur_extruder: AFCExtruder) -> bool:
@@ -6797,15 +6790,15 @@ class afcBMCU(afcUnit):
                           check_sensor: bool = True) -> Optional[str]:
         """
         After a U1 pull-back: the head must still be parked and its sensor clear, then the
-        channel is committed (BMCU-Klipper's _finish_unload_locked). When the tip is back at
-        the switch (rewound) the route is EMPTY. Otherwise the strand still fills the tube up
+        channel is committed (BMCU-Klipper's _finish_unload_locked). When the tip is back
+        behind the merger (rewound) the route is EMPTY. Otherwise the strand still fills the tube up
         to the head, so the route is LOADED with its motion idle.
 
         :param conn: the link
         :param cur_lane: lane being unloaded
         :param cur_extruder: its U1 head
         :param channel: 0-based channel
-        :param rewound: True when the pull-back brought the tip to the switch
+        :param rewound: True when the pull-back brought the tip behind the merger
         :param check_sensor: False when _u1_pull_clear_head already judged the head sensor
         :return Optional[str]: why the unload is not finished, None once committed
         """
