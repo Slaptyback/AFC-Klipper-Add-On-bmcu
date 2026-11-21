@@ -12163,8 +12163,11 @@ class TestAfcBMCUStockUnloadAfterADockedTipForm:
         rig = make_unit(monkeypatch)
         lane = self._failed_mid_tip(rig)
         assert rig.unit.unit_unload_lane(lane, rig.extruder) is True
-        assert [item[0] for item in rig.wire.received] == [MSG_SET_MOTION, MSG_MARK_LOADED]
-        assert _motions(rig) == [bytes([0, MOTION_BEFORE_PULL_BACK])]
+        assert [item[0] for item in rig.wire.received
+                if item[0] in (MSG_SET_MOTION, MSG_MARK_LOADED)] == [
+            MSG_SET_MOTION, MSG_SET_MOTION, MSG_MARK_LOADED]
+        # the follower is stopped once the gears have let go
+        assert _motions(rig) == [bytes([0, MOTION_BEFORE_PULL_BACK]), bytes([0, MOTION_IDLE])]
         # AFC's own tip form and retract again: the extruder no longer holds what has left
         # its gears, so the moves past that turn it free
         assert rig.afc.do_tool_cut_tip_form.calls == [  # type: ignore[attr-defined]
@@ -12218,7 +12221,7 @@ class TestAfcBMCUStockUnloadAfterADockedTipForm:
         again.wire.received.clear()
         assert again.unit.unit_unload_lane(lane, again.extruder) is True
         assert [item[3] for item in again.wire.sent(MSG_SET_MOTION)] == [
-            bytes([0, MOTION_BEFORE_PULL_BACK])]
+            bytes([0, MOTION_BEFORE_PULL_BACK]), bytes([0, MOTION_IDLE])]
         assert again.wire.route[0] == ROUTE_LOADED
 
 
@@ -17412,7 +17415,7 @@ class TestAfcBMCUUnloadInner:
         lane.unsync_to_extruder = lambda: order.append("unsync")  # type: ignore
         assert _unload(rig) is True
         assert order == ["tip", "unsync"]
-        assert _motions(rig) == [bytes([0, MOTION_BEFORE_PULL_BACK])]
+        assert _motions(rig) == [bytes([0, MOTION_BEFORE_PULL_BACK]), bytes([0, MOTION_IDLE])]
         assert rig.afc.move_e_pos.calls == [
             ((-100.0, 25.0, "BMCU STN unload"), {"wait_tool": True})]
         assert pulls.called is False
@@ -17507,6 +17510,50 @@ class TestAfcBMCUUnloadInner:
         assert rig.logger.messages == [
             ("info", "BMCU BMCU_1: U1 feeder left channel 2 AUTO off for extruder"),
             ("info", "BMCU BMCU_1: lane1 cleared the head sensor after a 5.0mm assist")]
+
+    def test_a_u1_unload_stops_the_follower_before_parking_and_notes_the_travel(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # In BEFORE_PULL_BACK the firmware pulls a strand the gears have let go of: here
+        # 200mm during the tip form, with the nozzle 50mm from the head sensor.
+        rig, _feeder, scripts = _u1_rig(monkeypatch)
+        pulls, _led = _unload_stubs(rig, monkeypatch, rewind=False)
+        rig.extruder.custom_unselect = "PARK_EXTRUDER0"
+        rig.extruder.park_detector_obj = _LoadPark(["PARKED"])
+        rig.extruder.tool_stn = 50.0
+        lane = rig.lane("lane1")
+        lane.sensor_readings = [False]
+        rig.wire.route[0] = ROUTE_LOADED
+        connection_of(rig).refresh()
+        motion_at_park: List[int] = []
+        real_park = rig.unit._park_head
+
+        def park(extruder: Any) -> Any:
+            motion_at_park.append(rig.wire.motion[0])
+            return real_park(extruder)
+        monkeypatch.setattr(rig.unit, "_park_head", park)
+        rig.afc.do_tool_cut_tip_form = (  # type: ignore[method-assign]
+            lambda *args: rig.wire.meters.__setitem__(0, rig.wire.meters[0] - 0.2))
+        assert _unload(rig) is True
+        assert motion_at_park == [MOTION_IDLE]
+        assert pulls.called is False
+        assert rig.unit._unload_past_head_mm == {0: pytest.approx(150.0)}
+
+    def test_an_unload_that_moved_no_further_than_the_head_notes_nothing(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, _feeder, _scripts = _u1_rig(monkeypatch)
+        _unload_stubs(rig, monkeypatch, rewind=False)
+        rig.extruder.custom_unselect = "PARK_EXTRUDER0"
+        rig.extruder.park_detector_obj = _LoadPark(["PARKED"])
+        rig.extruder.tool_stn = 50.0
+        rig.unit._unload_past_head_mm[0] = 80.0
+        lane = rig.lane("lane1")
+        lane.sensor_readings = [False]
+        rig.wire.route[0] = ROUTE_LOADED
+        connection_of(rig).refresh()
+        rig.afc.do_tool_cut_tip_form = (  # type: ignore[method-assign]
+            lambda *args: rig.wire.meters.__setitem__(0, rig.wire.meters[0] - 0.047))
+        assert _unload(rig) is True
+        assert rig.unit._unload_past_head_mm == {}
 
     def test_a_u1_head_that_is_not_parked_fails_and_leaves_the_hub_state(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -18799,6 +18846,42 @@ class TestAfcBMCUPullToMerger:
         monkeypatch.setattr(rig.unit, "_retract_distance",
                             Recorder(result={"buffer_pct": 50, "encoder_mm": encoder_mm}))
         assert rig.unit._pull_to_merger(connection_of(rig), rig.lane("lane2"))[1] is behind
+
+    def test_what_the_unload_left_behind_the_head_comes_off_the_distance(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        retracts = Recorder(result={"buffer_pct": 50, "encoder_mm": 780.0})
+        monkeypatch.setattr(rig.unit, "_retract_distance", retracts)
+        rig.unit._unload_past_head_mm[1] = 150.0
+        conn = connection_of(rig)
+        assert rig.unit._pull_to_merger(conn, rig.lane("lane2")) == (
+            {"buffer_pct": 50, "encoder_mm": 780.0}, True)
+        assert retracts.calls == [((conn, 1, 780.0), {"from_rest": True})]
+        assert rig.unit._unload_past_head_mm == {}
+        assert rig.logger.messages == [
+            ("info", "BMCU BMCU_1: the unload left lane2 150mm behind the head, 780mm of the "
+                     "930mm to the merger are left")]
+
+    def test_a_tip_the_unload_left_behind_the_merger_is_not_pulled(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        retracts = Recorder(result={"buffer_pct": 50, "encoder_mm": 930.0})
+        monkeypatch.setattr(rig.unit, "_retract_distance", retracts)
+        rig.unit._unload_past_head_mm[1] = 925.0
+        conn = connection_of(rig)
+        pulled, behind = rig.unit._pull_to_merger(conn, rig.lane("lane2"))
+        assert (pulled["encoder_mm"], behind) == (0.0, True)
+        assert retracts.called is False
+        assert rig.unit._unload_past_head_mm == {}
+
+    def test_a_failed_pull_keeps_what_the_unload_left(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        monkeypatch.setattr(rig.unit, "_retract_distance", Recorder(raises=BMCUError("jam")))
+        rig.unit._unload_past_head_mm[1] = 150.0
+        with pytest.raises(BMCUError, match="jam"):
+            rig.unit._pull_to_merger(connection_of(rig), rig.lane("lane2"))
+        assert rig.unit._unload_past_head_mm == {1: 150.0}
 
     def test_a_buffer_at_a_stop_raises_before_the_pull(self, monkeypatch: pytest.MonkeyPatch
                                                        ) -> None:

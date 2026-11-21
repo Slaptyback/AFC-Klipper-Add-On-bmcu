@@ -96,6 +96,8 @@ PREP_HELD_BUFFER_PCT = 5
 
 PULL_MAX_MM = 2000.0
 PULL_CONFIRM_MARGIN_MM = 20.0
+# The firmware's shortest pull-back (_retract_distance clamps to it).
+PULL_MIN_MM = 10.0
 STATE_VERSION = 1
 STATE_MAX_BYTES = 65536
 # What a load does when another lane's tip is in the shared path.
@@ -2226,6 +2228,9 @@ class afcBMCU(afcUnit):
         # extruder, whether the head's sensor saw it, mm fed, the buffer reading, whether
         # parked_swap_engage has set the BMCU following it and mm drawn into the gears.
         self._parked_swap_prestaged: Dict[int, Dict[str, Any]] = {}
+        # Per channel: mm the last unload already left the tip behind the head (see
+        # _note_unload_travel). The retract to the merger is shortened by it.
+        self._unload_past_head_mm: Dict[int, float] = {}
         self._prev_states_stale = False
         self._calibration: Optional[CalibrationRun] = None
         self._prev_present: Dict[str, bool] = {}
@@ -3365,7 +3370,7 @@ class afcBMCU(afcUnit):
         :param pull_options: _pull_back's stop_when and limit_pct
         :return dict: _pull_back's result
         """
-        distance = min(max(millimeters, 10.0), 2000.0)
+        distance = min(max(millimeters, PULL_MIN_MM), PULL_MAX_MM)
         if from_rest:
             conn.refresh()
             if conn.channel_motion(channel) == MOTION_BEFORE_PULL_BACK:
@@ -4951,9 +4956,64 @@ class afcBMCU(afcUnit):
         """
         channel = self._channel(lane)
         distance = self._merger_retract_mm(lane)
+        past_head = self._unload_past_head_mm.get(channel, 0.0)
+        if past_head > 0.0:
+            self.logger.info(f"BMCU {self.name}: the unload left {lane.name} {past_head:.0f}mm "
+                             f"behind the head, {max(distance - past_head, 0.0):.0f}mm of the "
+                             f"{distance:.0f}mm to the merger are left")
+            distance -= past_head
+        if distance < PULL_MIN_MM:
+            # Already behind the merger: nothing to pull.
+            self._unload_past_head_mm.pop(channel, None)
+            return {"buffer_pct": conn.channel_buffer_pct(channel), "encoder_mm": 0.0}, True
         self._wait_unload_buffer_ready(conn, channel)
         pulled = self._retract_distance(conn, channel, distance, from_rest=True)
+        self._unload_past_head_mm.pop(channel, None)
         return pulled, pulled["encoder_mm"] >= distance - PULL_CONFIRM_MARGIN_MM
+
+    def _end_unload_follow(self, conn: BMCUConnection, channel: int) -> None:
+        """
+        Bring a channel left in BEFORE_PULL_BACK to rest. In that state the firmware holds
+        the buffer at before_pullback_target_pct by pulling (Motion_control.cpp:1660-1680)
+        until the channel has moved its whole pull-back length (2813-2819). Once the gears
+        have let go of the strand nothing holds it, and the BMCU keeps pulling the tip back
+        through the tube.
+
+        :param conn: the link
+        :param channel: 0-based channel
+        :raises BMCUError: when the channel does not come to rest
+        """
+        conn.refresh()
+        if conn.channel_motion(channel) == MOTION_BEFORE_PULL_BACK:
+            conn.stop_channel(channel)
+
+    def _note_unload_travel(self, conn: BMCUConnection, cur_extruder: AFCExtruder,
+                            channel: int, start_m: float) -> None:
+        """
+        Record how far an unload left the tip behind the head: what the channel's encoder
+        moved since the unload began, less the extruder's tool_stn (nozzle to sensor), the
+        travel that only brings the tip out of the head. _pull_to_merger takes it off the
+        retract to the merger, which is measured from the head. The channel is brought to
+        rest first (_end_unload_follow).
+
+        :param conn: the link
+        :param cur_extruder: the extruder unloaded from
+        :param channel: 0-based channel
+        :param start_m: the channel's encoder reading when the unload began, in metres
+        """
+        try:
+            self._end_unload_follow(conn, channel)
+            conn.refresh()
+        except BMCUError as e:
+            self.logger.debug(f"BMCU {self.name}: unload travel of channel {channel + 1} not "
+                              f"measured: {e}")
+            return
+        moved = abs(conn.channel_meters(channel) - start_m) * 1000.0
+        past_head = moved - float(getattr(cur_extruder, "tool_stn", 0.0) or 0.0)
+        if past_head > 0.0:
+            self.logger.debug(f"BMCU {self.name}: channel {channel + 1} moved {moved:.0f}mm "
+                              f"during the unload, tip {past_head:.0f}mm behind the head")
+            self._unload_past_head_mm[channel] = past_head
 
     def _pull_lane_to_switch(self, conn: BMCUConnection, lane: AFCLane) -> Optional[str]:
         """
@@ -5475,7 +5535,11 @@ class afcBMCU(afcUnit):
         channel = self._channel(cur_lane)
         # An unload ends whatever a parked swap had left of this lane at the head.
         self._parked_swap_prestaged.pop(channel, None)
+        self._unload_past_head_mm.pop(channel, None)
         tail_present = conn.channel_present(channel)
+        with contextlib.suppress(BMCUError):
+            conn.refresh()
+        start_m = conn.channel_meters(channel)
         if not tail_present:
             self.logger.warning(f"BMCU {self.name}: channel {channel + 1} reports no filament at "
                                 f"its switch, the tail of {cur_lane.name} has passed the BMCU "
@@ -5503,6 +5567,9 @@ class afcBMCU(afcUnit):
         head_cleared = True
         if u1_head:
             head_cleared = self._u1_assist_unload(cur_lane)
+            # The gears have let go: the BMCU must not go on pulling while the head parks.
+            with contextlib.suppress(BMCUError):
+                self._end_unload_follow(conn, channel)
             message = self._park_head(cur_extruder)
             if (message is None
                 and not head_cleared):
@@ -5521,6 +5588,7 @@ class afcBMCU(afcUnit):
             if not self._clear_toolhead_sensor(cur_lane, cur_extruder):
                 return False
 
+        self._note_unload_travel(conn, cur_extruder, channel, start_m)
         rewound = False
         staged = False
         if self.rewind_on_unload:
