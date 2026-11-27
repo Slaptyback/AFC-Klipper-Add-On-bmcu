@@ -1426,8 +1426,8 @@ class TestTheTipFormedDocked:
         world.clear()
         assert world.stock_tool_load(world.old) == "unit_load_lane failed"
         assert world.afc.error.lane_failures[0][1].startswith(
-            "The head sensor of extruder2 detects filament before lane4 loads, and it is not "
-            "known to be lane4's.")
+            "The head sensor of extruder2 detects filament before lane4 loads, and a parked "
+            "lane swap that fed a lane to this toolhead may have left it:")
         assert [event for event in world.trace() if event[0] == "afc.move_e_pos"] == []
         assert world.extruder.lane_loaded is None
 
@@ -1457,8 +1457,8 @@ class TestTheTipFormedDocked:
         world.clear()
         assert world.stock_tool_load(world.third) == "unit_load_lane failed"
         assert world.afc.error.lane_failures[0][1].startswith(
-            "The head sensor of extruder2 detects filament before lane6 loads, and lane4 holds "
-            "that head.")
+            "The head sensor of extruder2 detects filament before lane6 loads, and a parked "
+            "lane swap that fed a lane to this toolhead may have left it:")
         assert [event for event in world.trace() if event[0] == "afc.move_e_pos"] == []
         assert lane_state(world.old)[:2] == (AFCLaneState.TOOL_UNLOADING, False)
 

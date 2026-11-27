@@ -2147,6 +2147,10 @@ class afcBMCU(afcUnit):
         # how far its tip is from the channel switch.
         self.prep_pull_distance = config.getfloat("prep_pull_distance", 100.0,
                                                   minval=PREP_PULL_MIN_MM, maxval=PULL_MAX_MM)
+        # Extension, ours: how far each lane of a head is pulled back, and fed back when the
+        # head sensor still reads, to find whose strand the sensor reads before a load.
+        self.head_probe_distance = config.getfloat("head_probe_distance", 50.0,
+                                                   minval=PULL_MIN_MM, maxval=PULL_MAX_MM)
         self.u1_coil_threshold_hard = config.getfloat("u1_coil_threshold_hard", 1500.0, minval=0.0)
         self.u1_coil_threshold_soft = config.getfloat("u1_coil_threshold_soft", 800.0, minval=0.0)
         self.u1_prestage_park_timeout = config.getfloat("u1_prestage_park_timeout", 20.0,
@@ -3010,6 +3014,11 @@ class afcBMCU(afcUnit):
         recorded and its route committed EMPTY (BMCU-Klipper's PARKED): the feed began a route
         change, and the filament stays in the unit.
 
+        Extension, ours: a dist_hub longer than the tube (a shortened tube, a stale
+        calibration) runs the tip through the merger to the head. The feed is stopped when
+        the head sensor, clear as the feed began, reads filament, and the tip is pulled back
+        to the merger (_back_off_head).
+
         Asked for while the unit or AFC is busy (see _staging_busy) the feed waits and runs
         once they are free (_queue_staging); an insert during a load never fails that load.
 
@@ -3040,12 +3049,17 @@ class afcBMCU(afcUnit):
             self._queue_staging(lane, busy)
             return
         channel = self._channel(lane)
+        reads_head = self._head_sensor_watch(lane)
         with self._operation():
             try:
-                result = self._feed_distance(conn, channel, lane.dist_hub)
+                result = self._feed_distance(conn, channel, lane.dist_hub, reads_head)
             except (BMCUError, ValueError) as e:
                 self.logger.error(f"BMCU {self.name}: staging {lane.name} at the hub failed: {e}")
                 return
+        if (reads_head is not None
+            and reads_head()):
+            self._back_off_head(conn, lane, result)
+            return
         if result["ok"]:
             self.logger.info(f"BMCU {self.name}: {lane.name} staged at the merger "
                              f"(dist_hub={lane.dist_hub:.0f}mm)")
@@ -3063,6 +3077,50 @@ class afcBMCU(afcUnit):
         with self._operation():
             self._mark_strand_unloaded(lane)
         self.afc.save_vars()
+
+    def _head_sensor_watch(self, lane: AFCLane) -> Optional[Callable[[], bool]]:
+        """
+        The read of a lane's head sensor that ends a staging feed: only a real presence
+        sensor (not a buffer used as tool_start) that reads clear now, so filament arriving
+        at it during the feed can only be this lane's.
+
+        :param lane: the lane about to be staged
+        :return Optional[Callable]: the sensor read, None when the head cannot be watched
+        """
+        if (not self._has_toolhead_sensor(lane)
+            or lane.extruder_obj.tool_start == "buffer"
+            or lane.get_toolhead_pre_sensor_state()):
+            return None
+        return lambda: bool(lane.get_toolhead_pre_sensor_state())
+
+    def _back_off_head(self, conn: BMCUConnection, lane: AFCLane,
+                       result: Dict[str, Any]) -> None:
+        """
+        A staging feed ran a lane's tip into its head sensor: pull it back the distance from
+        the head to the merger (_retract_lane), whatever the feed measured, and record it
+        staged there. A pull that fails leaves the lane recorded at the head with its route
+        committed LOADED, so another lane's load retracts it first.
+
+        :param conn: the link
+        :param lane: the lane whose tip is at the head sensor
+        :param result: the staging feed's result
+        """
+        self.logger.warning(f"BMCU {self.name}: {lane.name} reached the head sensor of "
+                            f"{lane.extruder_obj.name} after {result['measured_mm']:.0f}mm "
+                            f"while staging (dist_hub={lane.dist_hub:.0f}mm is longer than "
+                            "its tube), pulling it back to the merger; run CALIBRATE_AFC "
+                            f"LANE={lane.name}")
+        # The tip is at the head: no unload's travel comes off the pull.
+        self._unload_past_head_mm.pop(self._channel(lane), None)
+        with self._operation():
+            failure = self._retract_lane(conn, lane)
+            if failure is not None:
+                self.logger.error(f"{failure}; {lane.name} is left at the head sensor")
+                self._set_strand(lane, "at_head")
+                lane.loaded_to_hub = True
+                self._mark_strand_loaded(lane)
+                self.afc.save_vars()
+        self._set_hub_state(lane)
 
     def _staging_busy(self) -> Optional[str]:
         """
@@ -3884,31 +3942,8 @@ class afcBMCU(afcUnit):
             where = self._strand_state(conn, cur_lane, cur_extruder)
             if where is not None:
                 return self._carry_forward(conn, cur_lane, cur_extruder, channel, where)
-            name = cur_lane.name
-            holders = self._head_holders(cur_lane, conn)
-            if (afc.current_loading not in (None, name)
-                and afc.current_loading not in holders):
-                holders.append(afc.current_loading)
-            if holders:
-                routes = "; ".join(f"{holder}: {self._holder_command(holder)}"
-                                   for holder in holders)
-                message = (f"The head sensor of {cur_extruder.name} detects filament before "
-                           f"{name} loads, and {', '.join(holders)} holds that head. {routes}. "
-                           f"Then load {name} again.")
-            else:
-                message = (f"The head sensor of {cur_extruder.name} detects filament before "
-                           f"{name} loads, and it is not known to be {name}'s. If it is "
-                           f"{name}'s: SET_LANE_LOADED LANE={name} when it is in the nozzle, or "
-                           f"AFC_SET_LANE_AT_HEAD LANE={name} when it is at the head sensor, "
-                           "then load again. If it is another lane's, unload that lane first.")
-                message += ("\nA parked lane swap that fed a lane to this toolhead before a "
-                            "restart also leaves this: pull that lane back by hand or with "
-                            "LANE_MOVE LANE=<lane> DISTANCE=-<mm>, after retracting the extruder "
-                            "if the swap had drawn the lane into its gears.")
-            if afc.function.in_print():
-                message += "\nOnce cleared, click resume to continue printing"
-            afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print())
-            return False
+            if not self._clear_head_sensor(conn, cur_lane, cur_extruder):
+                return False
         if not self._clear_shared_path(conn, cur_lane):
             return False
         # A route to this head still LOADED that no record explains (a parked swap's feed
@@ -4253,13 +4288,203 @@ class afcBMCU(afcUnit):
             return f"SET_LANE_LOADED LANE={name} then TOOL_UNLOAD LANE={name}"
         return f"AFC_CLEAR_LANE UNIT={self.name} LANE={name}"
 
+    def _tool_holders(self, lane: AFCLane) -> List[str]:
+        """
+        The other lanes whose filament the gears of the lane's extruder hold, or may: the
+        lane the extruder reports loaded, this unit's lanes on it that are in the toolhead
+        or recorded in the nozzle, and another lane AFC is loading. A pull on a lane does
+        not clear the head sensor of those, so they are never probed.
+
+        :param lane: the lane about to load
+        :return list: the other lanes' names, sorted
+        """
+        holders = set()
+        loaded = lane.extruder_obj.lane_loaded
+        if (loaded is not None
+            and loaded != lane.name):
+            holders.add(loaded)
+        loading = self.afc.current_loading
+        if (loading is not None
+            and loading != lane.name):
+            holders.add(loading)
+        for other in self.lanes.values():
+            if (other is not lane
+                and other.extruder_obj is lane.extruder_obj
+                and (other.tool_loaded
+                     or other.name in self._in_tool)):
+                holders.add(other.name)
+        return sorted(holders)
+
+    def _head_probe_lanes(self, conn: BMCUConnection, cur_lane: AFCLane) -> List[AFCLane]:
+        """
+        The lanes pulled on to find whose strand the head sensor reads: the lane about to
+        load first, then this unit's other lanes of the same extruder in channel order. Only
+        channels with filament and a calibrated buffer, and none a parked swap holds, runs
+        on or prestaged.
+
+        :param conn: the link
+        :param cur_lane: the lane about to load
+        :return list: the lanes to probe, in order
+        """
+        others = sorted((lane for lane in self.lanes.values()
+                         if (lane is not cur_lane
+                             and lane.extruder_obj is cur_lane.extruder_obj)),
+                        key=lambda lane: self._slot_map.get(lane.name, -1))
+        lanes: List[AFCLane] = []
+        for lane in [cur_lane] + others:
+            channel = self._slot_map.get(lane.name)
+            if (channel is None
+                or not conn.channel_present(channel)
+                or not conn.channel_calibrated(channel)
+                or channel in self._parked_swap_held
+                or channel in self._parked_swap_running
+                or channel in self._parked_swap_prestaged):
+                continue
+            lanes.append(lane)
+        return lanes
+
+    def _probe_head_strand(self, conn: BMCUConnection, lane: AFCLane,
+                           reads_head: Callable[[], bool]) -> bool:
+        """
+        Pull a lane back head_probe_distance at most, stopping as soon as the head sensor
+        reads clear: that lane's strand was the one at the sensor. When the sensor still
+        reads, the lane is fed back what it moved (the firmware's least feed or more) and
+        its route committed as it was, so it rests where it started.
+
+        :param conn: the link
+        :param lane: the lane to pull on
+        :param reads_head: the head sensor read
+        :return bool: True when the pull cleared the head sensor
+        """
+        channel = self._channel(lane)
+        route = conn.channel_route(channel)
+        start_m = conn.channel_meters(channel)
+        try:
+            self._retract_distance(conn, channel, self.head_probe_distance, from_rest=True,
+                                   stop_when=lambda: not reads_head())
+        except BMCUError as e:
+            self.logger.info(f"BMCU {self.name}: {lane.name} head probe pull ended: {e}")
+        try:
+            conn.refresh()
+        except BMCUError as e:
+            self.logger.debug(f"BMCU {self.name}: status refresh after the head probe of "
+                              f"{lane.name} failed: {e}")
+        moved = abs(conn.channel_meters(channel) - start_m) * 1000.0
+        if not reads_head():
+            self.logger.info(f"BMCU {self.name}: head probe: the head sensor cleared after "
+                             f"{lane.name} was pulled back {moved:.1f}mm")
+            return True
+        self.logger.info(f"BMCU {self.name}: head probe: the head sensor still reads after "
+                         f"{lane.name} was pulled back {moved:.1f}mm, feeding it back")
+        if moved >= FEED_MIN_MM:
+            try:
+                self._feed_distance(conn, channel, moved)
+            except BMCUError as e:
+                self.logger.warning(f"BMCU {self.name}: {lane.name} not fed back after its "
+                                    f"head probe: {e}")
+        # The pull and the feed back left the route UNCERTAIN: committed as it was.
+        if route == ROUTE_LOADED:
+            self._mark_strand_loaded(lane)
+        else:
+            self._mark_strand_unloaded(lane)
+        return False
+
+    def _find_head_strand(self, conn: BMCUConnection, cur_lane: AFCLane) -> Optional[AFCLane]:
+        """
+        Find the lane whose strand the head sensor reads by pulling on each in turn
+        (_head_probe_lanes, _probe_head_strand), the lane about to load first.
+
+        :param conn: the link
+        :param cur_lane: the lane about to load
+        :return Optional[AFCLane]: the lane whose pull cleared the sensor, None when none did
+        """
+        def reads_head() -> bool:
+            """
+            Read the head sensor.
+
+            :return bool: True while it reads filament
+            """
+            return bool(cur_lane.get_toolhead_pre_sensor_state())
+
+        for lane in self._head_probe_lanes(conn, cur_lane):
+            if self._probe_head_strand(conn, lane, reads_head):
+                return lane
+        return None
+
+    def _clear_head_sensor(self, conn: BMCUConnection, cur_lane: AFCLane,
+                           cur_extruder: AFCExtruder) -> bool:
+        """
+        The head sensor reads filament before a load and no record says whose it is. Unless
+        the extruder's gears may hold it (_tool_holders, a parked swap's leftover), each lane
+        of the head is pulled on to find it (_find_head_strand). The lane about to load is
+        recorded unretracted and its load feeds it to the head again; another lane is
+        retracted to the merger (_retract_lane) and the load goes on. Filament that no lane
+        moves is refused.
+
+        :param conn: the link
+        :param cur_lane: lane about to load
+        :param cur_extruder: its extruder
+        :return bool: True when the load can go on with the BMCU feed; False on a refusal
+            (reported through handle_lane_failure)
+        """
+        afc = self.afc
+        name = cur_lane.name
+        detects = f"The head sensor of {cur_extruder.name} detects filament before {name} loads"
+        holders = self._tool_holders(cur_lane)
+        if holders:
+            routes = "; ".join(f"{holder}: {self._holder_command(holder)}"
+                               for holder in holders)
+            message = (f"{detects}, and {', '.join(holders)} holds that head. {routes}. Then "
+                       f"load {name} again.")
+        elif self._parked_swap_leftover(cur_extruder):
+            message = (f"{detects}, and a parked lane swap that fed a lane to this toolhead "
+                       "may have left it: pull that lane back by hand or with LANE_MOVE "
+                       "LANE=<lane> DISTANCE=-<mm>, after retracting the extruder if the swap "
+                       f"had drawn the lane into its gears. Then load {name} again.")
+        else:
+            found = self._find_head_strand(conn, cur_lane)
+            if found is cur_lane:
+                self._console(f"{name} was already at the head sensor of {cur_extruder.name}; "
+                              "feeding it to the head again")
+                self._set_strand(cur_lane, "unretracted")
+                cur_lane.loaded_to_hub = True
+                self._mark_strand_loaded(cur_lane)
+                return True
+            if found is None:
+                message = (f"{detects}, and it still does after each lane of {self.name} on "
+                           f"that head was pulled back {self.head_probe_distance:.0f}mm and "
+                           "fed back: no lane of this unit holds it. Take the filament out "
+                           f"of the head by hand, then load {name} again.")
+            else:
+                self._console(f"{found.name}, not {name}, was at the head sensor of "
+                              f"{cur_extruder.name}; retracting {found.name} to the merger")
+                # The tip is just behind the head sensor: the whole distance to the merger.
+                self._unload_past_head_mm.pop(self._channel(found), None)
+                failure = self._retract_lane(conn, found)
+                if failure is None:
+                    # The routes as the retract left them, for the exclusive-route check.
+                    try:
+                        conn.refresh()
+                    except BMCUError as e:
+                        self.logger.debug(f"BMCU {self.name}: status refresh after the "
+                                          f"retract failed: {e}")
+                    return True
+                message = failure
+        if afc.function.in_print():
+            message += "\nOnce cleared, click resume to continue printing"
+        afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print())
+        return False
+
     def _strand_state(self, conn: BMCUConnection, cur_lane: AFCLane,
                       cur_extruder: AFCExtruder) -> Optional[str]:
         """
         Whose filament reads at the head sensor before a load, and how far it got. It is the
-        lane's own when the lane is recorded at the head or in the nozzle, AFC is loading it
-        or the extruder reports it loaded, or its BMCU route is LOADED or UNCERTAIN; only the
-        record or the extruder put it in the nozzle. It is not the lane's to carry on when
+        lane's own when the lane is recorded at the head, unretracted or in the nozzle, or
+        the extruder reports it loaded. AFC loading the lane, or its BMCU route reading
+        LOADED or UNCERTAIN, is no evidence: every load sets the first and every feed leaves
+        the second, so another lane's strand at the sensor was taken for this lane's. Those
+        are settled by pulling on the lanes (_clear_head_sensor). It is not the lane's to
+        carry on when
         another lane holds the head (see _head_holders) or
         AFC is loading another lane, nor while a lane of this head that a parked swap fed
         past the hub, and this unit no longer holds the record of (an AFC_BMCU_STOP or a
@@ -4271,8 +4496,8 @@ class afcBMCU(afcUnit):
         :return Optional[str]: "in_tool" when the filament is in the nozzle (recorded so
             after the coil confirmed it, or the extruder reporting the lane loaded),
             "at_head" when the tip is at the head sensor (recorded at the head or
-            unretracted, AFC is loading it, or its route reads LOADED or UNCERTAIN), None
-            when the filament is not known to be the lane's or is another lane's
+            unretracted), None when the filament is not known to be the lane's or is
+            another lane's
         """
         name = cur_lane.name
         loading = self.afc.current_loading
@@ -4291,12 +4516,6 @@ class afcBMCU(afcUnit):
             return None
         if cur_extruder.lane_loaded == name:
             return "in_tool"
-        # A route read alone (LOADED or UNCERTAIN), or AFC loading the lane, puts the tip at
-        # the head sensor and never in the nozzle: the head steps run (push, coil check).
-        route = conn.channel_route(self._channel(cur_lane))
-        if (loading == name
-            or route in (ROUTE_LOADED, ROUTE_UNCERTAIN)):
-            return "at_head"
         return None
 
     def _parked_swap_leftover(self, cur_extruder: AFCExtruder) -> bool:
