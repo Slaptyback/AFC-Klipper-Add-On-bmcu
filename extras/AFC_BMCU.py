@@ -2155,6 +2155,9 @@ class afcBMCU(afcUnit):
         self.u1_coil_threshold_soft = config.getfloat("u1_coil_threshold_soft", 800.0, minval=0.0)
         self.u1_prestage_park_timeout = config.getfloat("u1_prestage_park_timeout", 20.0,
                                                         minval=0.0, maxval=60.0)
+        # BMCU-Klipper docks a U1 head before the pull-back of an unload. A swap picks the
+        # head up again right after, so by default it stays on the carriage.
+        self.u1_park_on_unload = config.getboolean("u1_park_on_unload", False)
         self._feeder_saved: set[str] = set()
         # Lanes unloaded with the tip left past the merger and not retracted yet: they are in
         # the way of a swap, unlike a lane staged behind the merger. AFC's loaded_to_hub cannot
@@ -5789,7 +5792,9 @@ class afcBMCU(afcUnit):
             # The gears have let go: the BMCU must not go on pulling while the head parks.
             with contextlib.suppress(BMCUError):
                 self._end_unload_follow(conn, channel)
-            message = self._park_head(cur_extruder)
+            message = None
+            if self.u1_park_on_unload:
+                message = self._park_head(cur_extruder)
             if (message is None
                 and not head_cleared):
                 message = self._u1_pull_clear_head(conn, cur_lane, channel)
@@ -7117,7 +7122,8 @@ class afcBMCU(afcUnit):
                           cur_extruder: AFCExtruder, channel: int,
                           rewound: bool) -> Optional[str]:
         """
-        After a U1 pull-back: the head must still be parked and its sensor clear, then the
+        After a U1 pull-back: the head's sensor must be clear, and with u1_park_on_unload the
+        head must still be parked, then the
         channel is committed (BMCU-Klipper's _finish_unload_locked). When the tip is back
         behind the merger (rewound) the route is EMPTY. Otherwise the strand still fills the tube up
         to the head, so the route is LOADED with its motion idle.
@@ -7129,9 +7135,10 @@ class afcBMCU(afcUnit):
         :param rewound: True when the pull-back brought the tip behind the merger
         :return Optional[str]: why the unload is not finished, None once committed
         """
-        message = self._wait_head_parked(cur_extruder)
-        if message is not None:
-            return message
+        if self.u1_park_on_unload:
+            message = self._wait_head_parked(cur_extruder)
+            if message is not None:
+                return message
         if cur_lane.get_toolhead_pre_sensor_state():
             return (f"BMCU {self.name}: the head sensor of {cur_extruder.name} still reads "
                     f"filament after the pull-back of {cur_lane.name}")

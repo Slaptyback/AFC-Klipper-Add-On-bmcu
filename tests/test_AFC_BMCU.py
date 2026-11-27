@@ -4044,6 +4044,15 @@ class TestAfcBMCUInit:
         make_unit(monkeypatch, connected=False, connect_handler=False)
         assert calls == [((2,), {"minval": 0, "maxval": 5})]
 
+    def test_u1_park_on_unload_defaults_to_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch, connected=False, connect_handler=False)
+        assert rig.unit.u1_park_on_unload is False
+
+    def test_u1_park_on_unload_can_be_set(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch, connected=False, connect_handler=False,
+                        values={"u1_park_on_unload": True})
+        assert rig.unit.u1_park_on_unload is True
+
     def test_head_probe_distance_defaults_to_fifty(self, monkeypatch: pytest.MonkeyPatch
                                                    ) -> None:
         rig = make_unit(monkeypatch, connected=False, connect_handler=False)
@@ -16866,9 +16875,21 @@ class TestAfcBMCUU1FinishUnload:
         assert rig.wire.route[2] == ROUTE_EMPTY
         assert [item[3] for item in rig.wire.sent(MSG_MARK_UNLOADED)] == [bytes([2])]
 
+    def test_the_park_is_not_checked_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        self._ready(rig)
+        # no detector at all: with the park wanted this fails (see the next test)
+        rig.extruder.park_detector_obj = None
+        assert rig.unit.u1_park_on_unload is False
+        assert rig.unit._u1_finish_unload(connection_of(rig), rig.lane("lane1"), rig.extruder,
+                                          0, True) is None
+        assert rig.wire.route[0] == ROUTE_EMPTY
+        assert rig.logger.messages == []
+
     def test_a_head_that_is_not_parked_fails_first(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
+        rig.unit.u1_park_on_unload = True
         self._ready(rig)
         rig.extruder.park_detector_obj = None
         lane = rig.lane("lane1")
@@ -17304,6 +17325,7 @@ class TestAfcBMCUUnloadInner:
     def test_a_u1_unload_assists_parks_pulls_back_and_commits_empty(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, feeder, scripts = _u1_rig(monkeypatch)
+        rig.unit.u1_park_on_unload = True
         pulls, led = _unload_stubs(rig, monkeypatch)
         rig.extruder.custom_unselect = "PARK_EXTRUDER0"
         rig.extruder.park_detector_obj = _LoadPark(["PARKED"])
@@ -17328,6 +17350,44 @@ class TestAfcBMCUUnloadInner:
             ("info", "BMCU BMCU_1: U1 feeder left channel 2 AUTO off for extruder"),
             ("info", "BMCU BMCU_1: lane1 cleared the head sensor after a 5.0mm assist")]
 
+    def test_a_u1_unload_leaves_the_head_on_the_carriage_by_default(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, _feeder, scripts = _u1_rig(monkeypatch)
+        pulls, led = _unload_stubs(rig, monkeypatch)
+        # a park would run this macro and need the detector the head does not have here
+        rig.extruder.custom_unselect = "PARK_EXTRUDER0"
+        lane = rig.lane("lane1")
+        lane.sensor_readings = [True, False]
+        lane.loaded_to_hub = True
+        rig.wire.route[0] = ROUTE_LOADED
+        connection_of(rig).refresh()
+        assert rig.unit.u1_park_on_unload is False
+        assert _unload(rig) is True
+        assert scripts == ["FEED_AUTO MODULE=left CHANNEL=2 AUTO=0 SAVE=1"]
+        assert pulls.call_count == 1
+        assert rig.wire.route[0] == ROUTE_EMPTY
+        assert led.call_count == 1
+        assert _failures(rig) == []
+        assert rig.logger.messages == [
+            ("info", "BMCU BMCU_1: U1 feeder left channel 2 AUTO off for extruder"),
+            ("info", "BMCU BMCU_1: lane1 cleared the head sensor after a 5.0mm assist")]
+
+    def test_a_failed_assist_hands_off_to_the_bmcu_pull_without_a_park(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, _feeder, scripts = _u1_rig(monkeypatch)
+        pulls, _led = _unload_stubs(rig, monkeypatch, rewind=False)
+        rig.extruder.custom_unselect = "PARK_EXTRUDER0"
+        lane = rig.lane("lane1")
+        lane.sensor_readings = [True] * 25 + [False]
+        rig.wire.route[0] = ROUTE_LOADED
+        connection_of(rig).refresh()
+        assert _unload(rig) is True
+        assert scripts == ["FEED_AUTO MODULE=left CHANNEL=2 AUTO=0 SAVE=1"]
+        assert len(pulls.calls) == 1
+        assert pulls.calls[0][1]["limit_pct"] == 5
+        assert rig.wire.route[0] == ROUTE_LOADED
+        assert _failures(rig) == []
+
     def test_a_u1_head_that_is_not_selected_fails_before_the_motion(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, _feeder, scripts = _u1_rig(monkeypatch)
@@ -17345,6 +17405,7 @@ class TestAfcBMCUUnloadInner:
     def test_a_u1_assist_that_cannot_clear_hands_off_to_the_bmcu_pull(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, _feeder, scripts = _u1_rig(monkeypatch)
+        rig.unit.u1_park_on_unload = True
         pulls, led = _unload_stubs(rig, monkeypatch, rewind=False)
         rig.extruder.custom_unselect = "PARK_EXTRUDER0"
         rig.extruder.park_detector_obj = _LoadPark(["PARKED"])
@@ -17391,6 +17452,7 @@ class TestAfcBMCUUnloadInner:
     def test_a_u1_park_that_fails_after_a_failed_assist_runs_no_pull(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, _feeder, _scripts = _u1_rig(monkeypatch)
+        rig.unit.u1_park_on_unload = True
         pulls, led = _unload_stubs(rig, monkeypatch, rewind=False)
         rig.lane("lane1").sensor = True
         assert _unload(rig) is False
@@ -17421,6 +17483,7 @@ class TestAfcBMCUUnloadInner:
     def test_a_u1_park_that_fails_stops_before_the_pull_back(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, _feeder, scripts = _u1_rig(monkeypatch)
+        rig.unit.u1_park_on_unload = True
         pulls, led = _unload_stubs(rig, monkeypatch)
         rig.lane("lane1").sensor_readings = [False]
         assert _unload(rig) is False
@@ -17433,6 +17496,7 @@ class TestAfcBMCUUnloadInner:
     def test_a_u1_head_that_is_not_parked_after_the_pull_back_fails(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, _feeder, _scripts = _u1_rig(monkeypatch)
+        rig.unit.u1_park_on_unload = True
         pulls, led = _unload_stubs(rig, monkeypatch)
         rig.extruder.custom_unselect = "PARK_EXTRUDER0"
         rig.extruder.park_detector_obj = _LoadPark(["PARKED", "ACTIVATE"])
@@ -17564,6 +17628,7 @@ class TestAfcBMCUUnloadInner:
     def test_a_u1_unload_assists_parks_and_commits_empty_without_a_pull_back(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, feeder, scripts = _u1_rig(monkeypatch)
+        rig.unit.u1_park_on_unload = True
         pulls, led = _unload_stubs(rig, monkeypatch, rewind=False)
         delta = _delta(rig)
         rig.extruder.custom_unselect = "PARK_EXTRUDER0"
@@ -17596,6 +17661,7 @@ class TestAfcBMCUUnloadInner:
         # In BEFORE_PULL_BACK the firmware pulls a strand the gears have let go of: here
         # 200mm during the tip form, with the nozzle 50mm from the head sensor.
         rig, _feeder, scripts = _u1_rig(monkeypatch)
+        rig.unit.u1_park_on_unload = True
         pulls, _led = _unload_stubs(rig, monkeypatch, rewind=False)
         rig.extruder.custom_unselect = "PARK_EXTRUDER0"
         rig.extruder.park_detector_obj = _LoadPark(["PARKED"])
@@ -17638,6 +17704,7 @@ class TestAfcBMCUUnloadInner:
     def test_a_u1_head_that_is_not_parked_fails_and_leaves_the_hub_state(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, _feeder, _scripts = _u1_rig(monkeypatch)
+        rig.unit.u1_park_on_unload = True
         pulls, led = _unload_stubs(rig, monkeypatch, rewind=False)
         rig.extruder.custom_unselect = "PARK_EXTRUDER0"
         rig.extruder.park_detector_obj = _LoadPark(["PARKED", "ACTIVATE"])

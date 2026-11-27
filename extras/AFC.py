@@ -273,6 +273,11 @@ class afc:
         self.z_hop                  = config.getfloat("z_hop", 0)                   # Height to move up before and after a tool change completes
         self.xy_resume              = config.getboolean("xy_resume", False)         # Need description or remove as this is currently an unused variable
         self.resume_speed           = config.getfloat("resume_speed", self.speed)   # Speed mm/s of resume move. Set to 0 to use gcode speed
+        # Whether a tool change outside a print moves the toolhead back to where it was before
+        # the change. A Snapmaker ends a load over its purge chute, and moving back from there
+        # drags a string across the bed, so it stays there by default.
+        self.restore_position_outside_print = config.getboolean(
+            "restore_position_outside_print", not self.snapmaker_printer)
         self.error_timeout: float   = config.getfloat("error_timeout", 36000)      # Timeout in seconds to pause before erroring out when AFC is in error state
         self.resume_z_speed         = config.getfloat("resume_z_speed", self.speed) # Speed mm/s of resume move in Z. Set to 0 to use gcode speed
 
@@ -1278,12 +1283,14 @@ class afc:
                 f"in toolchange: {self.in_toolchange}, POS: "
             )
 
-    def restore_pos(self, move_z_first=True):
+    def restore_pos(self, move_z_first=True, move: bool=True):
         """
         restore_pos function restores the previous saved position, speed and coord type. The resume uses
         the z_hop value to lift, move to previous x,y coords, then lower to saved z position.
 
         :param move_z_first: Enable to move z before moving x,y
+        :param move: Set False to restore the gcode state (offsets, speed, coord types) and
+                     leave the toolhead where it is
         """
         # Only restore position if a valid position was saved, otherwise just return
         if not self.position_saved:
@@ -1311,13 +1318,15 @@ class afc:
         newpos = self.gcode_move.last_position
 
         # Move toolhead to previous z location with z-hop added
-        if move_z_first:
+        if (move
+            and move_z_first):
             newpos[2] = self.move_z_pos(self.last_gcode_position[2] + self.z_hop, "restore_pos")
 
-        # Move to previous x,y location
-        newpos[:2] = self.last_gcode_position[:2]
-        self.gcode_move.move_with_transform(newpos, self._get_resume_speed() )
-        self.function.log_toolhead_pos("Resume prev xy: ")
+        if move:
+            # Move to previous x,y location
+            newpos[:2] = self.last_gcode_position[:2]
+            self.gcode_move.move_with_transform(newpos, self._get_resume_speed() )
+            self.function.log_toolhead_pos("Resume prev xy: ")
 
         # Update GCODE STATE variables
         self.gcode_move.base_position       = list(self.base_position)
@@ -1333,11 +1342,12 @@ class afc:
         # Restore the relative E position
         e_diff = self.gcode_move.last_position[3] - self.last_gcode_position[3]
         self.gcode_move.base_position[3] += e_diff
-        self.gcode_move.last_position[:3] = self.last_gcode_position[:3]
+        if move:
+            self.gcode_move.last_position[:3] = self.last_gcode_position[:3]
 
-        # Return to previous xyz
-        self.gcode_move.move_with_transform(self.gcode_move.last_position,
-                                            self._get_resume_speedz() )
+            # Return to previous xyz
+            self.gcode_move.move_with_transform(self.gcode_move.last_position,
+                                                self._get_resume_speedz() )
         self.function.log_toolhead_pos(
             f"Resume final z, Error State: {self.error_state}, Is Paused {self.function.is_paused()}, "
             f"Position_saved {self.position_saved}, in toolchange: {self.in_toolchange}, POS: "
@@ -2825,7 +2835,9 @@ class afc:
                 if (self.TOOL_LOAD(cur_lane, purge_length, set_start_time=False, gcmd=gcmd)
                     and not self.error_state):
                     if restore_pos:
-                        self.restore_pos()
+                        # Outside a print nothing needs the toolhead back where it was.
+                        self.restore_pos(move=(self.restore_position_outside_print
+                                               or self.function.in_print()))
                     total_time = self.afcDeltaTime.log_total_time("Total change time:")
                     self.afc_stats.average_toolchange_time.average_time(total_time)
                     self.in_toolchange = False

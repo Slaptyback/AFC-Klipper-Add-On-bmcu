@@ -1069,6 +1069,7 @@ def _make_afc_for_change_tool(lane_name="lane2", next_extruder_name="extruder1",
     obj.testing = False
     obj.save_pos = MagicMock()
     obj.restore_pos = MagicMock()
+    obj.restore_position_outside_print = True
     obj.TOOL_LOAD = MagicMock(return_value=True)
     obj.TOOL_UNLOAD = MagicMock(return_value=True)
     obj.LANE_UNLOAD = MagicMock(return_value=True)
@@ -1610,6 +1611,25 @@ class TestChangeTool_LoadPath:
         obj, cur_lane, _ = _make_afc_for_change_tool()
         obj.CHANGE_TOOL(cur_lane)
         obj.restore_pos.assert_called_once()
+
+    def test_restore_pos_moves_back_outside_a_print_when_the_option_is_on(self):
+        obj, cur_lane, _ = _make_afc_for_change_tool()
+        obj.CHANGE_TOOL(cur_lane)
+        obj.restore_pos.assert_called_once_with(move=True)
+
+    def test_restore_pos_leaves_the_toolhead_outside_a_print_when_the_option_is_off(self):
+        """The gcode state is still restored, the toolhead stays where the load left it."""
+        obj, cur_lane, _ = _make_afc_for_change_tool()
+        obj.restore_position_outside_print = False
+        obj.CHANGE_TOOL(cur_lane)
+        obj.restore_pos.assert_called_once_with(move=False)
+
+    def test_restore_pos_always_moves_back_in_a_print(self):
+        obj, cur_lane, _ = _make_afc_for_change_tool()
+        obj.restore_position_outside_print = False
+        obj.function.in_print.return_value = True
+        obj.CHANGE_TOOL(cur_lane)
+        obj.restore_pos.assert_called_once_with(move=True)
 
     def test_restore_pos_not_called_with_restore_pos_false(self):
         """restore_pos() is NOT called when restore_pos=False even on a successful load."""
@@ -3470,6 +3490,36 @@ class TestRestorePos:
         obj.restore_pos(move_z_first=False)
 
         obj.move_z_pos.assert_not_called()
+
+    def test_move_false_restores_the_gcode_state_without_moving(self):
+        obj = _make_afc_for_restore_pos()
+        obj.current_state = State.RESTORING_POS
+
+        obj.restore_pos(move_z_first=True, move=False)
+
+        # no z lift, no xy move and no final move: the toolhead stays where it is
+        obj.move_z_pos.assert_not_called()
+        obj.gcode_move.move_with_transform.assert_not_called()
+        assert obj.gcode_move.last_position == [10.0, 20.0, 5.0, 100.0]
+        # the gcode state is the saved one again
+        assert obj.gcode_move.homing_position == [0.0, 0.0, 0.0, 0.0]
+        assert obj.gcode_move.absolute_coord is True
+        assert obj.gcode_move.speed == 350.0
+        assert obj.gcode_move.speed_factor == 0.016666666666666666
+        assert obj.gcode_move.extrude_factor == 1.0
+        # and the relative E position: the saved base moved by what E moved since
+        assert obj.gcode_move.base_position == [
+            -0.075907456, 0.072678123, 0.0, 2847.634679999981 + (100.0 - 2882.80021999998)]
+        assert obj.current_state == State.IDLE
+        assert obj.position_saved is False
+
+    def test_move_true_makes_the_xy_move_and_the_final_move(self):
+        obj = _make_afc_for_restore_pos()
+
+        obj.restore_pos(move_z_first=False, move=True)
+
+        assert obj.gcode_move.move_with_transform.call_count == 2
+        assert obj.gcode_move.last_position[:3] == [165.174093123, 256.300678987, 2.94]
 
     def test_current_state_and_position_saved_reset_on_completion(self):
         obj = _make_afc_for_restore_pos()
