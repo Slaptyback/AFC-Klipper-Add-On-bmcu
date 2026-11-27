@@ -680,6 +680,47 @@ class TestAFCMoonraker:
         warnings = [m for lvl, m in mr.logger.messages if lvl == "warning"]
         assert len(warnings) == 1
 
+    # ── wait_for_spoolman ─────────────────────────────────────────────────────
+
+    def test_wait_for_spoolman_connected_at_once_returns_true(self):
+        mr = self._make_moonraker()
+        mr.logger.messages.clear()
+        toolhead = MagicMock()
+        mr._get_results = MagicMock(return_value={"spoolman_connected": True})
+        assert mr.wait_for_spoolman(toolhead, timeout=5) is True
+        toolhead.dwell.assert_not_called()
+        mr._get_results.assert_called_once_with(
+            "http://localhost:7125/server/spoolman/status", print_error=False)
+        assert mr.logger.messages == [
+            ("info", "Waiting max 5s for moonraker to connect to Spoolman"),
+            ("debug", "Moonraker connected to Spoolman after 0 tries")]
+
+    def test_wait_for_spoolman_waits_through_no_answer_and_not_connected(self):
+        mr = self._make_moonraker()
+        mr.logger.messages.clear()
+        toolhead = MagicMock()
+        # no answer alone and an answer that says not connected each keep it waiting
+        mr._get_results = MagicMock(side_effect=[None, {"spoolman_connected": False},
+                                                 {"spoolman_connected": True}])
+        assert mr.wait_for_spoolman(toolhead, timeout=5) is True
+        assert toolhead.dwell.call_args_list == [((1,), {}), ((1,), {})]
+        assert mr.logger.messages == [
+            ("info", "Waiting max 5s for moonraker to connect to Spoolman"),
+            ("debug", "Moonraker connected to Spoolman after 2 tries")]
+
+    def test_wait_for_spoolman_timeout_returns_false(self):
+        mr = self._make_moonraker()
+        mr.logger.messages.clear()
+        toolhead = MagicMock()
+        mr._get_results = MagicMock(return_value={"spoolman_connected": False})
+        assert mr.wait_for_spoolman(toolhead, timeout=3) is False
+        assert mr._get_results.call_count == 3
+        assert toolhead.dwell.call_count == 3
+        assert mr.logger.messages == [
+            ("info", "Waiting max 3s for moonraker to connect to Spoolman"),
+            ("warning", "Moonraker is not connected to Spoolman after 3 seconds, lanes keep "
+                        "their saved filament data until their spool is set again")]
+
     # ── get_td1_data ──────────────────────────────────────────────────────────
 
     def test_get_td1_data_returns_devices_on_success(self):

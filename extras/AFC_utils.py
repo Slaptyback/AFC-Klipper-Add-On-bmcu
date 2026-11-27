@@ -888,6 +888,31 @@ class AFC_moonraker:
             self._log_async(self.logger.info, f"SpoolID: {id} not found")
         self.reactor.register_async_callback(lambda et, resp=resp: callback(resp))
 
+    def wait_for_spoolman(self, toolhead: Any, timeout: int=30) -> bool:
+        """
+        Function to wait for moonraker to be connected to Spoolman, times out after passed in
+        timeout value. Moonraker answers requests before it has reached Spoolman, and until then
+        answers a spool lookup with a 503.
+
+        :param toolhead: Toolhead object so that non blocking waits can happen
+        :param timeout: Timeout out trying after this many seconds
+
+        :return: Returns True once moonraker reports that Spoolman is connected, returns False if
+                 it does not after waiting max timeout value
+        """
+        self.logger.info(f"Waiting max {timeout}s for moonraker to connect to Spoolman")
+        for i in range(0, timeout):
+            resp = self._get_results(urljoin(self.host, 'server/spoolman/status'),
+                                     print_error=False)
+            if (resp is not None
+                and resp.get('spoolman_connected')):
+                self.logger.debug(f"Moonraker connected to Spoolman after {i} tries")
+                return True
+            toolhead.dwell(1)
+        self.logger.warning(f"Moonraker is not connected to Spoolman after {timeout} seconds, "
+                            "lanes keep their saved filament data until their spool is set again")
+        return False
+
     def check_for_td1(self) -> tuple[bool, bool, bool]:
         """
         Checks moonrakers server/config endpoint to see if user has `[td1]` and `[lane_data]`

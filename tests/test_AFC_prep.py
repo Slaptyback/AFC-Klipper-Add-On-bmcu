@@ -249,17 +249,44 @@ class TestPrepRestoreFilamentInfo:
         assert lane.spool_vendor == ""
         assert lane.filament_name == "PLA"
 
-    def test_spoolman_with_spool_id_defers_to_spoolman(self, tmp_path):
-        lane, afc = self._run_prep({"spool_id": 5, "spool_vendor": "Stale",
-                                    "filament_name": "Stale"},
+    def test_spoolman_with_spool_id_restores_saved_values_then_asks_spoolman(self, tmp_path):
+        # a lookup that fails (moonraker not connected to Spoolman yet) must not leave the
+        # lane without its filament data
+        lane, afc = self._run_prep({"spool_id": 5, "spool_vendor": "Saved",
+                                    "filament_name": "Saved name", "material": "PLA",
+                                    "color": "#3584E4", "weight": "53.7"},
                                    spoolman=MagicMock(), tmp_path=tmp_path)
         afc.spool.set_spoolID.assert_called_once()
         args, kwargs = afc.spool.set_spoolID.call_args
         assert args == (lane, 5)
         assert kwargs["save_vars"] is False
         assert callable(kwargs["on_done"])
-        assert lane.spool_vendor == ""
-        assert lane.filament_name == ""
+        assert (lane.spool_vendor, lane.filament_name) == ("Saved", "Saved name")
+        assert (lane.material, lane.color, lane.weight) == ("PLA", "#3584E4", 53.7)
+
+    def test_restores_the_spool_measures(self, tmp_path):
+        lane, _ = self._run_prep({"density": 1.24, "diameter": 1.75, "empty_spool_weight": 190,
+                                  "bed_temp": 60.0, "extruder_temp": 215.5, "weight": 800.0},
+                                 tmp_path=tmp_path)
+        assert (lane.filament_density, lane.filament_diameter, lane.empty_spool_weight) == (
+            1.24, 1.75, 190)
+        # floats are kept as they were saved
+        assert (lane.bed_temp, lane.extruder_temp, lane.weight) == (60.0, 215.5, 800.0)
+
+    def test_saved_numbers_are_cleaned_up(self, tmp_path):
+        lane, _ = self._run_prep({"bed_temp": "", "extruder_temp": "210", "weight": "abc"},
+                                 tmp_path=tmp_path)
+        # empty is none, a numeric string its number, anything else 0
+        assert lane.bed_temp is None
+        assert lane.extruder_temp == 210.0
+        assert lane.weight == 0
+
+    def test_a_saved_none_marker_or_zero_is_cleaned_up(self, tmp_path):
+        lane, _ = self._run_prep({"bed_temp": "NONE", "extruder_temp": 0, "weight": 0.0},
+                                 tmp_path=tmp_path)
+        assert lane.bed_temp is None
+        assert lane.extruder_temp == 0
+        assert lane.weight == 0.0
 
     def test_spoolman_without_spool_id_restores_saved_values(self, tmp_path):
         lane, afc = self._run_prep({"spool_vendor": "Elegoo", "filament_name": "PLA"},
@@ -267,6 +294,51 @@ class TestPrepRestoreFilamentInfo:
         afc.spool.set_spoolID.assert_not_called()
         assert lane.spool_vendor == "Elegoo"
         assert lane.filament_name == "PLA"
+
+
+class TestPrepWaitForSpoolman:
+    @staticmethod
+    def _prep(spoolman, moonraker):
+        from tests.conftest import MockConfig, MockAFC, MockPrinter
+        afc = MockAFC()
+        prep = afcPrep(MockConfig(name="AFC_prep", printer=MockPrinter(afc=afc)))
+        prep.afc = afc
+        afc.spoolman = spoolman
+        afc.moonraker = moonraker
+        return prep, afc
+
+    def test_waits_for_moonrakers_spoolman_connection(self):
+        moonraker = MagicMock()
+        prep, afc = self._prep("http://spoolman:7912", moonraker)
+        prep._wait_for_spoolman()
+        moonraker.wait_for_spoolman.assert_called_once_with(toolhead=afc.toolhead, timeout=30)
+
+    def test_nothing_is_waited_for_without_spoolman(self):
+        moonraker = MagicMock()
+        prep, _afc = self._prep(None, moonraker)
+        prep._wait_for_spoolman()
+        moonraker.wait_for_spoolman.assert_not_called()
+
+    def test_nothing_is_waited_for_without_moonraker(self):
+        prep, _afc = self._prep("http://spoolman:7912", None)
+        assert prep._wait_for_spoolman() is None
+
+    def test_prep_waits_after_connecting_to_moonraker_and_before_the_lookups(self, tmp_path):
+        order = []
+        runner = TestPrepRestoreFilamentInfo()
+        original = afcPrep._wait_for_spoolman
+
+        def waits(self):
+            order.append(("wait", self.afc.handle_moonraker_connect.call_count,
+                          self.afc.spool.set_spoolID.call_count))
+        afcPrep._wait_for_spoolman = waits
+        try:
+            _lane, afc = runner._run_prep({"spool_id": 5}, spoolman=MagicMock(),
+                                          tmp_path=tmp_path)
+        finally:
+            afcPrep._wait_for_spoolman = original
+        assert order == [("wait", 1, 0)]
+        afc.spool.set_spoolID.assert_called_once()
 
 
 def _make_prep_for_wait():

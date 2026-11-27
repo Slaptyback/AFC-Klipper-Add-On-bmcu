@@ -509,6 +509,9 @@ class MockMoonraker:
     def remove_database_entry(self, namespace, key):
         pass
 
+    def wait_for_spoolman(self, toolhead, timeout=30):
+        return True
+
 
 class MockAFC:
     """Mock for the main afc object that most extras modules depend on."""
