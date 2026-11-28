@@ -2158,6 +2158,16 @@ class afcBMCU(afcUnit):
         # BMCU-Klipper docks a U1 head before the pull-back of an unload. A swap picks the
         # head up again right after, so by default it stays on the carriage.
         self.u1_park_on_unload = config.getboolean("u1_park_on_unload", False)
+        # A lane left following the extruder runs its motor whenever the buffer leaves its
+        # band, with no stall cutoff, so following stops when Klipper's idle timeout fires.
+        self.stop_follow_on_idle = config.getboolean("stop_follow_on_idle", True)
+        # Channel readings written to AFC.log (never the console): a status is asked for
+        # every readings_log_interval seconds (0: off) and logged while a motor runs or an
+        # operation is active, on a state change, or every readings_log_idle_interval.
+        self.readings_log_interval = config.getfloat("readings_log_interval", 2.0, minval=0.0,
+                                                     maxval=60.0)
+        self.readings_log_idle_interval = config.getfloat("readings_log_idle_interval", 60.0,
+                                                          minval=1.0, maxval=3600.0)
         self._feeder_saved: set[str] = set()
         # Lanes unloaded with the tip left past the merger and not retracted yet: they are in
         # the way of a swap, unlike a lane staged behind the merger. AFC's loaded_to_hub cannot
@@ -2238,6 +2248,14 @@ class afcBMCU(afcUnit):
         # Per channel: mm the last unload already left the tip behind the head (see
         # _note_unload_travel). The retract to the merger is shortened by it.
         self._unload_past_head_mm: Dict[int, float] = {}
+        # Lanes whose following the idle timeout stopped, resumed on the next activity.
+        self._idle_stopped: set[str] = set()
+        # Readings log: its timer, whether the next status frame is the one it asked for,
+        # when a line was last written and the channel states it showed.
+        self._readings_timer: Any = None
+        self._readings_due = False
+        self._readings_logged_at = 0.0
+        self._readings_state: Optional[Tuple[Any, ...]] = None
         self._prev_states_stale = False
         self._calibration: Optional[CalibrationRun] = None
         self._prev_present: Dict[str, bool] = {}
@@ -2247,6 +2265,8 @@ class afcBMCU(afcUnit):
 
         self.gcode: GCodeDispatch = self.printer.lookup_object("gcode")
         self.printer.register_event_handler("klippy:disconnect", self._handle_klippy_disconnect)
+        self.printer.register_event_handler("idle_timeout:idle", self._handle_idle)
+        self.printer.register_event_handler("idle_timeout:printing", self._handle_active)
         self.gcode.register_mux_command("AFC_BMCU_STATUS", "UNIT", self.name,
                                         self.cmd_AFC_BMCU_STATUS,
                                         desc=self.cmd_AFC_BMCU_STATUS_help)
@@ -2286,13 +2306,18 @@ class afcBMCU(afcUnit):
     def handle_ready(self) -> None:
         """
         `klippy:ready`: sort the lanes, seed the virtual hub, then defer the serial connect
-        onto a reactor callback so it runs once the reactor is fully up.
+        onto a reactor callback so it runs once the reactor is fully up. Starts the
+        readings log's timer unless readings_log_interval is 0.
         """
         super().handle_ready()
         for lane in self.lanes.values():
             self._set_hub_state(lane)
         self._first_connect_pending = True
         self.afc.reactor.register_callback(self._deferred_connect)
+        if self.readings_log_interval > 0:
+            waketime = self.afc.reactor.monotonic() + self.readings_log_interval
+            self._readings_timer = self.afc.reactor.register_timer(self._readings_tick,
+                                                                   waketime)
 
     def _handle_klippy_disconnect(self) -> None:
         """
@@ -2520,6 +2545,133 @@ class afcBMCU(afcUnit):
             self.logger.info(f"BMCU {self.name}: {lane.name} follows the extruder again after "
                              "the reconnect")
 
+    def _handle_idle(self, print_time: float) -> None:
+        """
+        `idle_timeout:idle`: stop the lanes following the extruder, from a reactor callback
+        since the event may not wait on the serial link.
+
+        :param print_time: the event's print time (unused)
+        """
+        if self.stop_follow_on_idle:
+            self.afc.reactor.register_callback(self._stop_follow_idle)
+
+    def _stop_follow_idle(self, eventtime: float) -> None:
+        """
+        Reactor callback of the idle timeout: set every channel that follows the extruder
+        idle and remember its lane, so `_resume_follow_active` follows again on the next
+        activity. The route stays LOADED. Best effort: a refusal is a warning.
+
+        :param eventtime: reactor event time (unused)
+        """
+        conn = self._connected()
+        if (conn is None
+            or self._operation_active):
+            return
+        try:
+            conn.refresh()
+        except BMCUError as e:
+            self.logger.warning(f"BMCU {self.name}: could not read the channels at the idle "
+                                f"timeout, a lane may still follow the extruder: {e}")
+            return
+        for lane in self.lanes.values():
+            channel = self._channel(lane)
+            if conn.channel_motion(channel) != MOTION_ON_USE:
+                continue
+            with self._operation():
+                try:
+                    conn.set_motion(channel, MOTION_IDLE)
+                except BMCUError as e:
+                    self.logger.warning(f"BMCU {self.name}: could not stop {lane.name} "
+                                        f"following the extruder at the idle timeout: {e}")
+                    continue
+            self._idle_stopped.add(lane.name)
+            self.logger.info(f"BMCU {self.name}: the printer is idle, {lane.name} no longer "
+                             "follows the extruder until the next activity")
+
+    def _handle_active(self, print_time: float) -> None:
+        """
+        `idle_timeout:printing` (the toolhead moves again): resume following for the lanes
+        the idle timeout stopped, from a reactor callback.
+
+        :param print_time: the event's print time (unused)
+        """
+        if self._idle_stopped:
+            self.afc.reactor.register_callback(self._resume_follow_active)
+
+    def _resume_follow_active(self, eventtime: float) -> None:
+        """
+        Reactor callback of the first activity after an idle timeout: a lane the timeout
+        stopped follows the extruder again when it is still the one loaded in its toolhead
+        and its channel is still LOADED and idle. An operation that already runs owns its
+        channel, so nothing is resumed then.
+
+        :param eventtime: reactor event time (unused)
+        """
+        names = sorted(self._idle_stopped)
+        self._idle_stopped.clear()
+        conn = self._connected()
+        if (conn is None
+            or self._operation_active):
+            return
+        for name in names:
+            lane = self.lanes[name]
+            channel = self._channel(lane)
+            if (not lane.tool_loaded
+                or lane.extruder_obj.lane_loaded != lane.name
+                or conn.channel_route(channel) != ROUTE_LOADED
+                or conn.channel_motion(channel) != MOTION_IDLE):
+                continue
+            self._resume_following(conn, lane, channel)
+
+    def _readings_tick(self, eventtime: float) -> float:
+        """
+        Reactor timer of the readings log: ask the BMCU for a status, whose frame
+        `_log_readings` then looks at. Nothing waits for the answer.
+
+        :param eventtime: reactor event time
+        :return float: the next tick
+        """
+        conn = self._connected()
+        if conn is not None:
+            self._readings_due = True
+            with contextlib.suppress(BMCUError):
+                conn.send(MSG_GET_STATUS)
+        return eventtime + self.readings_log_interval
+
+    def _log_readings(self, status: Dict[str, Any]) -> None:
+        """
+        Write the channels' readings to AFC.log when the readings timer asked for this
+        frame: always while a motor runs or an operation is active, otherwise on a change
+        of route, motion or filament switch, or once per readings_log_idle_interval.
+        Informational only: nothing acts on it and it never reaches the console.
+
+        :param status: parse_status result
+        """
+        if not self._readings_due:
+            return
+        self._readings_due = False
+        now = self.afc.reactor.monotonic()
+        state = (tuple(status["route_state"]), tuple(status["motion"]),
+                 tuple(status["present"]))
+        if (not self._operation_active
+            and not any(status["motor_pwm"])
+            and state == self._readings_state
+            and now - self._readings_logged_at < self.readings_log_idle_interval):
+            return
+        self._readings_state = state
+        self._readings_logged_at = now
+        parts = []
+        for lane in self.lanes.values():
+            channel = self._channel(lane)
+            parts.append(f"{lane.name} {ROUTE_NAMES[status['route_state'][channel]]} "
+                         f"{MOTION_NAMES[status['motion'][channel]]} "
+                         f"sw {status['present'][channel]} "
+                         f"buf {status['buffer_pct'][channel]}% "
+                         f"raw {status['buffer_raw'][channel]:.3f} "
+                         f"pwm {status['motor_pwm'][channel]} "
+                         f"odo {status['meters'][channel]:.3f}m")
+        self.logger.debug(f"BMCU {self.name}: readings: {' | '.join(parts)}", only_debug=True)
+
     def _wait_first_connect(self) -> None:
         """
         Let the first connect attempt after ready finish before PREP reads the unit, so a
@@ -2690,10 +2842,12 @@ class afcBMCU(afcUnit):
 
     def _on_status(self, status: Dict[str, Any]) -> None:
         """
-        Status stream callback: keep the lanes in step with the hardware when idle.
+        Status stream callback: log the readings when the readings timer asked for this
+        frame, and keep the lanes in step with the hardware when idle.
 
         :param status: parse_status result
         """
+        self._log_readings(status)
         if self._operation_active:
             return
         self._sync_channel_states(status)
