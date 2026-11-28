@@ -1827,17 +1827,23 @@ class TestSetSpoolID:
         # extruder_temp should NOT be overwritten when the flag is True
         assert lane.extruder_temp is None
 
-    def test_none_result_from_get_spool_calls_afc_error(self):
-        """A failed/not-found lookup delivers None to the callback (get_spool
-        already logs its own "not found" message); _apply_spool_data must
-        still report it via AFC_error rather than crashing."""
+    def test_none_result_from_get_spool_leaves_the_lane_and_reports_nothing_more(self):
+        """A failed/not-found lookup delivers None to the callback. get_spool
+        already reported why, so _apply_spool_data adds no second error and
+        the lane keeps what it had."""
         spool = self._make_spool_with_spoolman()
         lane = _make_lane()
         lane.remember_spool = False
+        lane.material = "PETG"
+        lane.spool_id = 7
+        done = MagicMock()
         _stub_get_spool(spool, None)
-        spool.set_spoolID(lane, 42)
-        spool.afc.error.AFC_error.assert_called_once()
-        assert "42" in spool.afc.error.AFC_error.call_args[0][0]
+        spool.set_spoolID(lane, 42, on_done=done)
+        spool.afc.error.AFC_error.assert_not_called()
+        assert lane.material == "PETG"
+        assert lane.spool_id == 7
+        done.assert_called_once_with()
+        spool.afc.save_vars.assert_called_once()
 
     def test_exception_while_applying_spool_data_calls_afc_error(self):
         """An exception raised while processing a successful response (e.g.

@@ -788,7 +788,9 @@ class AFCSpool:
         try:
             try:
                 if result is None:
-                    raise ValueError(f"No spool data returned for SpoolID {SpoolID}")
+                    # The lookup already reported why it has no data (the spool is not in
+                    # Spoolman, or Spoolman was not reached): the lane keeps what it had.
+                    return
 
                 cur_lane.spool_id = SpoolID
                 cur_lane.auto_switch_triggered = False

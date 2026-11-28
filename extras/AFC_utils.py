@@ -691,13 +691,16 @@ class AFC_moonraker:
                 self._log_async(self.logger.error, "Unexpected error in moonraker background writer")
                 self._log_async(self.logger.debug, traceback.format_exc())
 
-    def _get_results(self, url_string: Union[str, Request], print_error: bool=True) -> Optional[Any]:
+    def _get_results(self, url_string: Union[str, Request], print_error: bool=True,
+                     errors: Optional[List[BaseException]]=None) -> Optional[Any]:
         """
         Helper function to get results, check for errors and return data if successful
 
         :param url_string: URL encoded string or Request to fetch/post data to moonraker
         :param print_error: Set to True for error to be displayed in console/mainsail panel, setting
                             to False will still write error to log via debug message
+        :param errors: List the exception of a failed request is appended to, so the caller can
+                       tell why it failed
 
         :returns: Returns result dictionary if data is valid, returns None if and error occurred
         """
@@ -718,8 +721,10 @@ class AFC_moonraker:
                 else:
                     self._log_async(logger, self.ERROR_STRING)
                     self._log_async(logger, f"Response: {resp.status} Reason: {resp.reason}")
-        except:
+        except Exception as e:
             self._log_async(logger, self.ERROR_STRING, traceback=traceback.format_exc())
+            if errors is not None:
+                errors.append(e)
             data = None
         return data['result'] if data is not None else data
 
@@ -871,7 +876,9 @@ class AFC_moonraker:
     def _get_spool_sync(self, id: int, callback: Callable[[Optional[dict[str, Any]]], None]) -> None:
         """
         Does the actual GET for a spool's data from spoolman. Called from the
-        background writer thread; schedules callback on the reactor thread.
+        background writer thread; schedules callback on the reactor thread. A failure is
+        reported once, as what it is: the spool is not in Spoolman (a 404), or Spoolman could
+        not be reached.
 
         :param id: SpoolID to lookup and fetch data from spoolman
         :param callback: Called with the spool data dict (or None on failure)
@@ -883,9 +890,18 @@ class AFC_moonraker:
         spool_url = urljoin(self.host, 'server/spoolman/proxy')
         req = Request( spool_url, urlencode(request_payload).encode() )
 
-        resp = self._get_results(req)
+        errors: List[BaseException] = []
+        resp = self._get_results(req, print_error=False, errors=errors)
         if resp is None:
-            self._log_async(self.logger.info, f"SpoolID: {id} not found")
+            cause = errors[0] if errors else None
+            if (isinstance(cause, HTTPError)
+                and cause.code == 404):
+                message = f"SpoolID {id} not found in Spoolman"
+            else:
+                reason = f": {cause}" if cause is not None else ""
+                message = (f"Cannot connect to Spoolman, SpoolID {id} was not looked up"
+                           f"{reason}")
+            self._log_async(self.logger.error, message)
         self.reactor.register_async_callback(lambda et, resp=resp: callback(resp))
 
     def wait_for_spoolman(self, toolhead: Any, timeout: int=30) -> bool:
@@ -909,8 +925,9 @@ class AFC_moonraker:
                 self.logger.debug(f"Moonraker connected to Spoolman after {i} tries")
                 return True
             toolhead.dwell(1)
-        self.logger.warning(f"Moonraker is not connected to Spoolman after {timeout} seconds, "
-                            "lanes keep their saved filament data until their spool is set again")
+        self.logger.error(f"Cannot connect to Spoolman: moonraker has not reached it after "
+                          f"{timeout} seconds. Lanes keep their saved filament data until "
+                          "their spool is set again or Klipper is restarted.")
         return False
 
     def check_for_td1(self) -> tuple[bool, bool, bool]:

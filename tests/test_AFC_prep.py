@@ -310,18 +310,42 @@ class TestPrepWaitForSpoolman:
     def test_waits_for_moonrakers_spoolman_connection(self):
         moonraker = MagicMock()
         prep, afc = self._prep("http://spoolman:7912", moonraker)
+        moonraker.wait_for_spoolman.return_value = True
+        assert prep._wait_for_spoolman() is True
+        moonraker.wait_for_spoolman.assert_called_once_with(toolhead=afc.toolhead, timeout=60)
+
+    def test_a_spoolman_that_was_not_reached_is_reported_as_not_ready(self):
+        moonraker = MagicMock()
+        moonraker.wait_for_spoolman.return_value = False
+        prep, _afc = self._prep("http://spoolman:7912", moonraker)
+        assert prep._wait_for_spoolman() is False
+
+    def test_the_wait_follows_the_spoolman_wait_option(self):
+        from tests.conftest import MockConfig, MockAFC, MockPrinter
+        afc = MockAFC()
+        prep = afcPrep(MockConfig(name="AFC_prep", printer=MockPrinter(afc=afc),
+                                  values={"spoolman_wait": 120}))
+        prep.afc = afc
+        afc.spoolman = "http://spoolman:7912"
+        afc.moonraker = MagicMock()
+        assert prep.spoolman_wait == 120
         prep._wait_for_spoolman()
-        moonraker.wait_for_spoolman.assert_called_once_with(toolhead=afc.toolhead, timeout=30)
+        afc.moonraker.wait_for_spoolman.assert_called_once_with(toolhead=afc.toolhead,
+                                                                timeout=120)
+
+    def test_the_wait_defaults_to_sixty_seconds(self):
+        prep, _afc = self._prep(None, None)
+        assert prep.spoolman_wait == 60
 
     def test_nothing_is_waited_for_without_spoolman(self):
         moonraker = MagicMock()
         prep, _afc = self._prep(None, moonraker)
-        prep._wait_for_spoolman()
+        assert prep._wait_for_spoolman() is True
         moonraker.wait_for_spoolman.assert_not_called()
 
     def test_nothing_is_waited_for_without_moonraker(self):
         prep, _afc = self._prep("http://spoolman:7912", None)
-        assert prep._wait_for_spoolman() is None
+        assert prep._wait_for_spoolman() is True
 
     def test_prep_waits_after_connecting_to_moonraker_and_before_the_lookups(self, tmp_path):
         order = []
@@ -331,6 +355,7 @@ class TestPrepWaitForSpoolman:
         def waits(self):
             order.append(("wait", self.afc.handle_moonraker_connect.call_count,
                           self.afc.spool.set_spoolID.call_count))
+            return True
         afcPrep._wait_for_spoolman = waits
         try:
             _lane, afc = runner._run_prep({"spool_id": 5}, spoolman=MagicMock(),
@@ -339,6 +364,19 @@ class TestPrepWaitForSpoolman:
             afcPrep._wait_for_spoolman = original
         assert order == [("wait", 1, 0)]
         afc.spool.set_spoolID.assert_called_once()
+
+    def test_prep_looks_no_spool_up_when_spoolman_was_not_reached(self, tmp_path):
+        runner = TestPrepRestoreFilamentInfo()
+        original = afcPrep._wait_for_spoolman
+        afcPrep._wait_for_spoolman = lambda self: False
+        try:
+            lane, afc = runner._run_prep({"spool_id": 5, "material": "PETG"},
+                                         spoolman=MagicMock(), tmp_path=tmp_path)
+        finally:
+            afcPrep._wait_for_spoolman = original
+        afc.spool.set_spoolID.assert_not_called()
+        # the lane keeps what was saved
+        assert lane.material == "PETG"
 
 
 def _make_prep_for_wait():

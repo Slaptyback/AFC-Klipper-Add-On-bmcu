@@ -20,8 +20,8 @@ if TYPE_CHECKING:
 class afcPrep:
     # Most seconds PREP waits for Spoolman lookups to be applied before any unit moves
     SPOOL_DATA_WAIT = 30.0
-    # Seconds PREP waits for moonraker to be connected to Spoolman
-    SPOOLMAN_WAIT = 30
+    # Default seconds PREP waits for moonraker to be connected to Spoolman
+    SPOOLMAN_WAIT = 60
 
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -30,6 +30,8 @@ class afcPrep:
         self.enable             = config.getboolean("enable", False)                            # Set True to disable PREP checks
         self.dis_unload_macro   = config.getboolean("disable_unload_filament_remapping", False) # Set to True to disable remapping UNLOAD_FILAMENT macro to TOOL_UNLOAD macro
         self.get_td1_data       = config.getboolean("capture_td1_data", False)                  # Set to True to capture TD-1 data for all lanes during prep
+        # Seconds PREP waits for moonraker to be connected to Spoolman before it looks spools up
+        self.spoolman_wait      = config.getint("spoolman_wait", self.SPOOLMAN_WAIT, minval=1)
 
         # Flag to set once resume rename as occurred for the first time
         self.rename_occurred = False
@@ -117,18 +119,21 @@ class afcPrep:
             self.logger.info(f"Spoolman data for {', '.join(pending)} not applied after "
                              f"{self.SPOOL_DATA_WAIT:.0f}s, continuing PREP")
 
-    def _wait_for_spoolman(self) -> None:
+    def _wait_for_spoolman(self) -> bool:
         """
         Waits for moonraker to be connected to Spoolman before PREP looks the lanes' spools up.
         Moonraker answers right after a restart, before it has reached Spoolman, and until then
         answers every spool lookup with a 503, which left the lanes without their filament data.
         Does nothing when Spoolman is not configured.
+
+        :return bool: False when Spoolman is configured but was not reached in time, so PREP
+                      looks no spool up; True otherwise
         """
         if (self.afc.spoolman is None
             or self.afc.moonraker is None):
-            return
-        self.afc.moonraker.wait_for_spoolman(toolhead=self.afc.toolhead,
-                                             timeout=self.SPOOLMAN_WAIT)
+            return True
+        return bool(self.afc.moonraker.wait_for_spoolman(toolhead=self.afc.toolhead,
+                                                         timeout=self.spoolman_wait))
 
     def PREP(self, gcmd):
         overrall_status = True
@@ -139,7 +144,7 @@ class afcPrep:
 
         # Try and connect to moonraker
         self.afc.handle_moonraker_connect()
-        self._wait_for_spoolman()
+        spoolman_ready = self._wait_for_spoolman()
 
         ## load Unit stored variables
         units={}
@@ -237,8 +242,11 @@ class afcPrep:
                                 setattr(cur_lane, attr_name, 0)
 
                     # Spoolman's values replace the saved ones once its lookup answers. A lookup
-                    # that fails leaves the lane with what it had when it was last saved.
-                    if self.afc.spoolman is not None and cur_lane.spool_id:
+                    # that fails leaves the lane with what it had when it was last saved, and
+                    # no lookup is made when Spoolman was not reached.
+                    if (self.afc.spoolman is not None
+                        and spoolman_ready
+                        and cur_lane.spool_id):
                         pending_spool_data.append(cur_lane.name)
                         self.afc.spool.set_spoolID(
                             cur_lane, cur_lane.spool_id, save_vars=False,

@@ -556,14 +556,84 @@ class TestAFCMoonraker:
             (mr._get_spool_sync, (42, callback)))
         callback.assert_not_called()
 
-    def test_get_spool_sync_not_found_logs_info(self):
+    @staticmethod
+    def _failing_results(error):
+        """A _get_results stand-in that fails, recording `error` the way the real one does."""
+        def results(request, print_error=True, errors=None):
+            assert print_error is False
+            if error is not None:
+                errors.append(error)
+            return None
+        return results
+
+    def test_get_spool_sync_reports_a_spool_that_is_not_in_spoolman(self):
+        from urllib.error import HTTPError
         mr = self._make_moonraker()
-        mr._get_results = MagicMock(return_value=None)
+        mr.logger.messages.clear()
+        mr._get_results = self._failing_results(HTTPError("url", 404, "Not Found", None, None))
         callback = MagicMock()
         mr._get_spool_sync(42, callback)
         callback.assert_called_once_with(None)
-        infos = [m for lvl, m in mr.logger.messages if lvl == "info"]
-        assert any("42" in m for m in infos)
+        assert mr.logger.messages == [("error", "SpoolID 42 not found in Spoolman")]
+
+    def test_get_spool_sync_reports_an_unreachable_spoolman_as_such(self):
+        from urllib.error import HTTPError
+        mr = self._make_moonraker()
+        mr.logger.messages.clear()
+        mr._get_results = self._failing_results(
+            HTTPError("url", 503, "Spoolman server not available", None, None))
+        callback = MagicMock()
+        mr._get_spool_sync(42, callback)
+        callback.assert_called_once_with(None)
+        assert mr.logger.messages == [("error", (
+            "Cannot connect to Spoolman, SpoolID 42 was not looked up: HTTP Error 503: "
+            "Spoolman server not available"))]
+
+    def test_get_spool_sync_reports_a_failure_that_is_no_http_error_as_no_connection(self):
+        mr = self._make_moonraker()
+        mr.logger.messages.clear()
+        mr._get_results = self._failing_results(OSError("connection refused"))
+        mr._get_spool_sync(42, MagicMock())
+        assert mr.logger.messages == [("error", (
+            "Cannot connect to Spoolman, SpoolID 42 was not looked up: connection refused"))]
+
+    def test_get_spool_sync_reports_a_failure_without_a_cause(self):
+        mr = self._make_moonraker()
+        mr.logger.messages.clear()
+        mr._get_results = self._failing_results(None)
+        mr._get_spool_sync(42, MagicMock())
+        assert mr.logger.messages == [
+            ("error", "Cannot connect to Spoolman, SpoolID 42 was not looked up")]
+
+    def test_get_spool_sync_logs_nothing_when_found(self):
+        mr = self._make_moonraker()
+        mr.logger.messages.clear()
+        mr._get_results = MagicMock(return_value={"id": 42})
+        mr._get_spool_sync(42, MagicMock())
+        assert mr.logger.messages == []
+
+    def test_get_results_records_the_exception_of_a_failed_request(self):
+        mr = self._make_moonraker()
+        failure = OSError("connection refused")
+        errors = []
+        with patch("extras.AFC_utils.urlopen", side_effect=failure):
+            result = mr._get_results("http://localhost:7125/server/info", print_error=False,
+                                     errors=errors)
+        assert result is None
+        assert errors == [failure]
+
+    def test_get_results_records_nothing_for_a_good_request(self):
+        mr = self._make_moonraker()
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_resp.__enter__ = lambda s: s
+        mock_resp.__exit__ = MagicMock(return_value=False)
+        errors = []
+        with patch("extras.AFC_utils.urlopen", return_value=mock_resp), \
+             patch("extras.AFC_utils.json.load", return_value={"result": {"a": 1}}):
+            result = mr._get_results("http://localhost:7125/server/info", errors=errors)
+        assert result == {"a": 1}
+        assert errors == []
 
     def test_get_file_metadata_queues_sync_read(self):
         mr = self._make_moonraker()
@@ -718,8 +788,9 @@ class TestAFCMoonraker:
         assert toolhead.dwell.call_count == 3
         assert mr.logger.messages == [
             ("info", "Waiting max 3s for moonraker to connect to Spoolman"),
-            ("warning", "Moonraker is not connected to Spoolman after 3 seconds, lanes keep "
-                        "their saved filament data until their spool is set again")]
+            ("error", "Cannot connect to Spoolman: moonraker has not reached it after 3 "
+                      "seconds. Lanes keep their saved filament data until their spool is set "
+                      "again or Klipper is restarted.")]
 
     # ── get_td1_data ──────────────────────────────────────────────────────────
 
