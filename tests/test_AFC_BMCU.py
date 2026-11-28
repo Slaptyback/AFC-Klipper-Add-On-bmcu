@@ -32,7 +32,8 @@ from extras.AFC_BMCU import (
     BMCUTimeoutError, CalibrationRun, cobs_decode, cobs_encode, crc32, decode_packet,
     encode_packet, GATE_POLL_S, HOST_MOTION_SETTLE_S, load_config_prefix, merger_bump,
     merger_step, MOTION_BEFORE_ON_USE, MOTION_BEFORE_PULL_BACK, MOTION_IDLE, MOTION_ON_USE,
-    MOTION_PULL_BACK, MotionGateWatch, MSG_ABORT_OP, MSG_ACK, MSG_CAL_AUTO_START,
+    MOTION_PULL_BACK, MOTION_STOP_ON_USE, MotionGateWatch, MSG_ABORT_OP, MSG_ACK,
+    MSG_CAL_AUTO_START,
     MSG_CALIBRATION, MSG_CAPS, MSG_CHANNEL_RETRACT, MSG_CONFIG_VAL, MSG_ERROR,
     MSG_FEED_DISTANCE, MSG_FEED_TO_CONTACT, MSG_GET_OP_RESULT, MSG_GET_SNAPSHOT,
     MSG_GET_STATUS, MSG_HELLO, MSG_HELLO_ACK, MSG_JAM, MSG_MARK_LOADED, MSG_MARK_UNLOADED,
@@ -6469,6 +6470,7 @@ class TestAfcBMCUSystemTest:
     def test_a_lane_found_in_the_active_tool_is_tooled_and_followed_again(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
+        rig.unit._toolhead_active = True
         lane = _in_tool(rig)
         lane.sensor = True
         lane.extruder_obj.prep_on_shuttle_check = Recorder(result=" SHUTTLE")
@@ -6495,6 +6497,7 @@ class TestAfcBMCUSystemTest:
     def test_a_lane_found_in_an_idle_tool_is_tooled_idle(self, monkeypatch: pytest.MonkeyPatch
                                                          ) -> None:
         rig = make_unit(monkeypatch)
+        rig.unit._toolhead_active = True
         lane = _in_tool(rig, "lane2")
         lane.sensor = True
         rig.afc.current = "lane1"
@@ -6512,6 +6515,7 @@ class TestAfcBMCUSystemTest:
 
     def test_a_refused_resume_warns(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
+        rig.unit._toolhead_active = True
         lane = _in_tool(rig)
         lane.sensor = True
         rig.afc.current = "lane1"
@@ -12243,6 +12247,7 @@ class TestAfcBMCUStockUnloadAfterADockedTipForm:
         rig = make_unit(monkeypatch)
         self._failed_mid_tip(rig)
         again = make_unit(monkeypatch, wire=rig.wire)
+        again.unit._toolhead_active = True
         lane = _loaded_lane(again)
         lane.sensor = True
         # PREP takes a lane AFC has in the tool as loaded and sets the BMCU following it
@@ -21390,6 +21395,7 @@ class TestAfcBMCUSystemTestHeadClear:
     def test_a_tool_loaded_lane_on_a_head_without_a_sensor_is_tooled_as_before(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, tool_start=None)
+        rig.unit._toolhead_active = True
         lane = _in_tool(rig)
         rig.afc.current = "lane1"
         assert rig.unit.system_Test(lane, 0.0, False, False) is True
@@ -22060,15 +22066,22 @@ class TestAfcBMCUInitIdleAndReadings:
         assert unit._readings_due is False
         assert unit._readings_logged_at == 0.0
         assert unit._readings_state is None
+        assert unit._toolhead_active is False
+        assert unit.passive_when_idle is True
+        assert unit._resting == set()
+        assert unit._rest_timer is None
         handlers = rig.printer._event_handlers
         assert unit._handle_idle in handlers["idle_timeout:idle"]
+        assert unit._handle_idle in handlers["idle_timeout:ready"]
         assert unit._handle_active in handlers["idle_timeout:printing"]
+        assert unit._handle_shutdown in handlers["klippy:shutdown"]
 
     def test_options_are_read(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, connected=False, values={
             "stop_follow_on_idle": False, "readings_log_interval": 0.5,
-            "readings_log_idle_interval": 300.0})
+            "readings_log_idle_interval": 300.0, "passive_when_idle": False})
         assert rig.unit.stop_follow_on_idle is False
+        assert rig.unit.passive_when_idle is False
         assert rig.unit.readings_log_interval == 0.5
         assert rig.unit.readings_log_idle_interval == 300.0
 
@@ -22086,121 +22099,31 @@ class TestAfcBMCUHandleReadyReadingsTimer:
         rig = make_unit(monkeypatch, connected=False, values={"readings_log_interval": 0.0})
         rig.unit.handle_ready()
         assert rig.unit._readings_timer is None
-        assert rig.reactor.timers == []
+        assert rig.reactor.timers == [rig.unit._rest_timer]
         assert rig.logger.messages == []
 
+    def test_registers_the_rest_timer_unscheduled(self, monkeypatch: pytest.MonkeyPatch
+                                                  ) -> None:
+        rig = make_unit(monkeypatch, connected=False)
+        rig.unit.handle_ready()
+        assert rig.unit._rest_timer == (rig.unit._rest_tick, rig.reactor.NEVER)
+        assert rig.unit._rest_timer in rig.reactor.timers
 
-class TestAfcBMCUHandleIdle:
-    def test_queues_the_stop(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        rig = make_unit(monkeypatch)
-        rig.unit._handle_idle(12.0)
-        assert rig.reactor.callbacks == [(rig.unit._stop_follow_idle, None)]
-        assert rig.logger.messages == []
+    @pytest.mark.parametrize("values", [
+        {"stop_follow_on_idle": False}, {"passive_when_idle": False}])
+    def test_either_option_alone_keeps_the_rest_timer(
+            self, monkeypatch: pytest.MonkeyPatch, values: Dict[str, Any]) -> None:
+        rig = make_unit(monkeypatch, connected=False, values=values)
+        rig.unit.handle_ready()
+        assert rig.unit._rest_timer == (rig.unit._rest_tick, rig.reactor.NEVER)
 
-    def test_switched_off_it_queues_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        rig = make_unit(monkeypatch, values={"stop_follow_on_idle": False})
-        rig.unit._handle_idle(12.0)
-        assert rig.reactor.callbacks == []
-        assert rig.logger.messages == []
-
-
-class TestAfcBMCUStopFollowIdle:
-    def test_a_following_lane_is_set_idle_and_remembered(
+    def test_with_both_options_off_there_is_no_rest_timer(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
-        rig = make_unit(monkeypatch)
-        _following(rig, "lane3")
-        rig.unit._stop_follow_idle(0.0)
-        assert [(item[0], item[3]) for item in rig.wire.received] == [
-            (MSG_GET_STATUS, b""), (MSG_SET_MOTION, bytes([2, MOTION_IDLE]))]
-        assert rig.wire.motion == [MOTION_IDLE] * 4
-        assert rig.wire.route[2] == ROUTE_LOADED
-        assert rig.unit._idle_stopped == {"lane3"}
-        assert rig.unit._operation_active is False
-        assert rig.logger.messages == [("info", (
-            f"BMCU {UNIT}: the printer is idle, lane3 no longer follows the extruder until "
-            "the next activity"))]
-
-    def test_every_following_lane_is_stopped(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        rig = make_unit(monkeypatch)
-        _following(rig, "lane1", "lane4")
-        rig.unit._stop_follow_idle(0.0)
-        assert [item[3] for item in rig.wire.sent(MSG_SET_MOTION)] == [
-            bytes([0, MOTION_IDLE]), bytes([3, MOTION_IDLE])]
-        assert rig.unit._idle_stopped == {"lane1", "lane4"}
-        assert rig.logger.messages == [
-            ("info", (f"BMCU {UNIT}: the printer is idle, lane1 no longer follows the "
-                      "extruder until the next activity")),
-            ("info", (f"BMCU {UNIT}: the printer is idle, lane4 no longer follows the "
-                      "extruder until the next activity"))]
-
-    def test_the_status_is_read_fresh(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        rig = make_unit(monkeypatch)
-        # The last status the host holds still says idle.
-        rig.wire.route[0] = ROUTE_LOADED
-        rig.wire.motion[0] = MOTION_ON_USE
-        rig.unit._stop_follow_idle(0.0)
-        assert rig.wire.motion[0] == MOTION_IDLE
-        assert rig.unit._idle_stopped == {"lane1"}
-
-    def test_lanes_that_do_not_follow_are_left_alone(self, monkeypatch: pytest.MonkeyPatch
-                                                     ) -> None:
-        rig = make_unit(monkeypatch)
-        rig.wire.route[0] = ROUTE_LOADED
-        _fresh(rig)
-        rig.unit._stop_follow_idle(0.0)
-        assert rig.wire.sent(MSG_SET_MOTION) == []
-        assert rig.unit._idle_stopped == set()
-        assert rig.logger.messages == []
-
-    def test_without_a_link_nothing_happens(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        rig = make_unit(monkeypatch)
-        _following(rig, "lane1")
-        rig.unit._conn = None
-        rig.unit._stop_follow_idle(0.0)
-        assert rig.wire.received == []
-        assert rig.wire.motion[0] == MOTION_ON_USE
-        assert rig.unit._idle_stopped == set()
-        assert rig.logger.messages == []
-
-    def test_during_an_operation_nothing_happens(self, monkeypatch: pytest.MonkeyPatch
-                                                 ) -> None:
-        rig = make_unit(monkeypatch)
-        _following(rig, "lane1")
-        rig.unit._operation_active = True
-        rig.unit._stop_follow_idle(0.0)
-        assert rig.wire.received == []
-        assert rig.wire.motion[0] == MOTION_ON_USE
-        assert rig.unit._idle_stopped == set()
-        assert rig.logger.messages == []
-
-    def test_a_failed_status_read_is_a_warning(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        rig = make_unit(monkeypatch)
-        _following(rig, "lane1")
-        rig.wire.refuse[MSG_GET_STATUS] = 3
-        rig.unit._stop_follow_idle(0.0)
-        assert rig.wire.sent(MSG_SET_MOTION) == []
-        assert rig.wire.motion[0] == MOTION_ON_USE
-        assert rig.unit._idle_stopped == set()
-        assert rig.logger.messages == [("warning", (
-            f"BMCU {UNIT}: could not read the channels at the idle timeout, a lane may still "
-            f"follow the extruder: BMCU {UNIT}: command rejected, error 3"))]
-
-    def test_a_refused_stop_is_a_warning_and_the_next_lane_is_still_tried(
-            self, monkeypatch: pytest.MonkeyPatch) -> None:
-        rig = make_unit(monkeypatch)
-        _following(rig, "lane1", "lane2")
-        rig.wire.refuse[MSG_SET_MOTION] = 3
-        rig.unit._stop_follow_idle(0.0)
-        assert [item[3] for item in rig.wire.sent(MSG_SET_MOTION)] == [
-            bytes([0, MOTION_IDLE]), bytes([1, MOTION_IDLE])]
-        assert rig.wire.motion[:2] == [MOTION_ON_USE, MOTION_ON_USE]
-        assert rig.unit._idle_stopped == set()
-        assert rig.unit._operation_active is False
-        assert rig.logger.messages == [
-            ("warning", (f"BMCU {UNIT}: could not stop lane1 following the extruder at the "
-                         f"idle timeout: BMCU {UNIT}: command rejected, error 3")),
-            ("warning", (f"BMCU {UNIT}: could not stop lane2 following the extruder at the "
-                         f"idle timeout: BMCU {UNIT}: command rejected, error 3"))]
+        rig = make_unit(monkeypatch, connected=False, values={
+            "stop_follow_on_idle": False, "passive_when_idle": False})
+        rig.unit.handle_ready()
+        assert rig.unit._rest_timer is None
+        assert rig.reactor.timers == [rig.unit._readings_timer]
 
 
 class TestAfcBMCUHandleActive:
@@ -22208,6 +22131,7 @@ class TestAfcBMCUHandleActive:
         rig = make_unit(monkeypatch)
         rig.unit._idle_stopped.add("lane1")
         rig.unit._handle_active(12.0)
+        assert rig.unit._toolhead_active is True
         assert rig.reactor.callbacks == [(rig.unit._resume_follow_active, None)]
         assert rig.unit._idle_stopped == {"lane1"}
 
@@ -22215,6 +22139,7 @@ class TestAfcBMCUHandleActive:
                                                     ) -> None:
         rig = make_unit(monkeypatch)
         rig.unit._handle_active(12.0)
+        assert rig.unit._toolhead_active is True
         assert rig.reactor.callbacks == []
 
 
@@ -22227,8 +22152,35 @@ class TestAfcBMCUResumeFollowActive:
             bytes([0, MOTION_ON_USE])]
         assert rig.wire.motion[0] == MOTION_ON_USE
         assert rig.unit._idle_stopped == set()
+        assert rig.unit._operation_active is False
         assert rig.logger.messages == [
-            ("info", f"BMCU {UNIT}: lane1 follows the extruder again")]
+            ("debug", f"BMCU {UNIT}: lane1 follows the extruder again")]
+
+    def test_a_resting_lane_follows_again_and_the_others_stay_at_rest(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        _idle_stopped_lane(rig)
+        rig.wire.motion[:2] = [MOTION_STOP_ON_USE, MOTION_STOP_ON_USE]
+        rig.unit._resting.update({0, 1})
+        _fresh(rig)
+        rig.unit._resume_follow_active(0.0)
+        assert [item[3] for item in rig.wire.sent(MSG_SET_MOTION)] == [
+            bytes([0, MOTION_ON_USE])]
+        assert rig.wire.motion[:2] == [MOTION_ON_USE, MOTION_STOP_ON_USE]
+        assert rig.unit._resting == {1}
+
+    def test_a_refused_resume_is_a_warning(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        _idle_stopped_lane(rig)
+        rig.unit._resting.add(0)
+        rig.wire.refuse[MSG_SET_MOTION] = 3
+        rig.unit._resume_follow_active(0.0)
+        assert rig.wire.motion[0] == MOTION_IDLE
+        assert rig.unit._resting == {0}
+        assert rig.unit._idle_stopped == set()
+        assert rig.logger.messages == [("warning", (
+            f"BMCU {UNIT}: could not resume following for lane1: BMCU {UNIT}: command "
+            "rejected, error 3"))]
 
     def test_lanes_resume_in_name_order(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
@@ -22251,16 +22203,23 @@ class TestAfcBMCUResumeFollowActive:
         assert rig.unit._idle_stopped == set()
         assert rig.logger.messages == []
 
-    def test_during_an_operation_nothing_is_resumed(self, monkeypatch: pytest.MonkeyPatch
-                                                    ) -> None:
+    def test_during_an_operation_it_waits_and_tries_again(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         _idle_stopped_lane(rig)
         rig.unit._operation_active = True
         rig.unit._resume_follow_active(0.0)
         assert rig.wire.received == []
         assert rig.wire.motion[0] == MOTION_IDLE
-        assert rig.unit._idle_stopped == set()
+        assert rig.unit._idle_stopped == {"lane1"}
+        assert rig.reactor.callbacks == [
+            (rig.unit._resume_follow_active, rig.reactor.monotonic() + 0.5)]
         assert rig.logger.messages == []
+        # Once the operation is over the retry resumes it.
+        rig.unit._operation_active = False
+        rig.reactor.run_callbacks()
+        assert rig.wire.motion[0] == MOTION_ON_USE
+        assert rig.unit._idle_stopped == set()
 
     def test_a_lane_no_longer_in_the_toolhead_is_skipped(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -22466,3 +22425,526 @@ class TestAfcBMCUOnStatusReadings:
         assert [item[0] for item in rig.wire.received] == [MSG_GET_STATUS]
         assert rig.logger.messages == [("debug", READINGS_REST)]
         assert rig.afc.error.AFC_error.call_count == 0
+
+
+class TestAfcBMCUHandleShutdown:
+    def test_stops_every_channel_without_waiting(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        _following(rig, "lane1")
+        rig.unit._idle_stopped.add("lane2")
+        pauses = len(rig.reactor.pauses)
+        rig.unit._handle_shutdown()
+        assert len(rig.reactor.pauses) == pauses
+        rig.reactor.idle()
+        assert [item[0] for item in rig.wire.received] == [MSG_STOP_ALL]
+        assert rig.wire.motion == [MOTION_IDLE] * 4
+        assert rig.unit._idle_stopped == set()
+        assert rig.logger.messages == []
+
+    def test_without_a_link_it_only_forgets_the_stopped_lanes(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.unit._idle_stopped.add("lane2")
+        rig.unit._conn = None
+        rig.unit._handle_shutdown()
+        rig.reactor.idle()
+        assert rig.wire.received == []
+        assert rig.unit._idle_stopped == set()
+        assert rig.logger.messages == []
+
+    def test_a_failed_send_is_swallowed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+
+        def send(msg_type: int) -> int:
+            raise BMCUError("port gone")
+        monkeypatch.setattr(connection_of(rig), "send", send)
+        rig.unit._handle_shutdown()
+        assert rig.wire.received == []
+        assert rig.logger.messages == []
+
+
+class TestAfcBMCUSystemTestFollow:
+    @staticmethod
+    def _prep(rig: UnitRig) -> FakeLane:
+        lane = _in_tool(rig)
+        lane.sensor = True
+        rig.afc.current = "lane1"
+        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        return lane
+
+    def test_with_the_toolhead_still_following_waits_for_the_next_activity(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        lane = self._prep(rig)
+        assert rig.wire.sent(MSG_SET_MOTION) == []
+        assert rig.wire.motion[0] == MOTION_IDLE
+        assert rig.unit._idle_stopped == {"lane1"}
+        assert lane.status == AFCLaneState.TOOLED
+
+    def test_with_the_toolhead_active_it_follows_at_once(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.unit._toolhead_active = True
+        self._prep(rig)
+        assert [item[3] for item in rig.wire.sent(MSG_SET_MOTION)] == [
+            bytes([0, MOTION_ON_USE])]
+        assert rig.unit._idle_stopped == set()
+
+    def test_with_the_option_off_it_follows_at_once(self, monkeypatch: pytest.MonkeyPatch
+                                                    ) -> None:
+        rig = make_unit(monkeypatch, values={"stop_follow_on_idle": False})
+        self._prep(rig)
+        assert [item[3] for item in rig.wire.sent(MSG_SET_MOTION)] == [
+            bytes([0, MOTION_ON_USE])]
+        assert rig.unit._idle_stopped == set()
+
+
+# Channels at rest (passive_when_idle)
+def _rest_schedules(rig: UnitRig, monkeypatch: pytest.MonkeyPatch) -> Recorder:
+    """
+    Record the reactor's update_timer calls, which is how a rest is scheduled.
+
+    :param rig: the unit rig
+    :param monkeypatch: pytest monkeypatch
+    :return Recorder: the recorder
+    """
+    updates = Recorder()
+    monkeypatch.setattr(rig.reactor, "update_timer", updates)
+    return updates
+
+
+def _rest_due(rig: UnitRig) -> List[Any]:
+    """
+    :param rig: the unit rig
+    :return list: the update_timer call that schedules one rest from the current clock
+    """
+    return [((rig.unit._rest_timer, rig.reactor.monotonic() + 1.0), {})]
+
+
+def _moved(rig: UnitRig) -> List[Tuple[int, int]]:
+    """
+    :param rig: the unit rig
+    :return list: (channel, motion) of every SET_MOTION the fake BMCU received
+    """
+    return [(item[3][0], item[3][1]) for item in rig.wire.sent(MSG_SET_MOTION)]
+
+
+class TestAfcBMCUHandleIdle:
+    def test_marks_the_toolhead_still_and_schedules_a_rest(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        updates = _rest_schedules(rig, monkeypatch)
+        rig.unit._toolhead_active = True
+        rig.unit._handle_idle(12.0)
+        assert rig.unit._toolhead_active is False
+        assert updates.calls == _rest_due(rig)
+        assert rig.reactor.callbacks == []
+        assert rig.logger.messages == []
+
+
+class TestAfcBMCUScheduleRest:
+    def test_sets_the_rest_timer_a_second_ahead(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        updates = _rest_schedules(rig, monkeypatch)
+        rig.reactor.advance(7.0)
+        rig.unit._schedule_rest()
+        assert updates.calls == [((rig.unit._rest_timer, 108.0), {})]
+
+    def test_without_the_timer_nothing_is_scheduled(self, monkeypatch: pytest.MonkeyPatch
+                                                    ) -> None:
+        rig = make_unit(monkeypatch, connected=False)
+        updates = _rest_schedules(rig, monkeypatch)
+        assert rig.unit._rest_timer is None
+        rig.unit._schedule_rest()
+        assert updates.calls == []
+
+
+class TestAfcBMCURestTick:
+    def test_rests_the_channels_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rest = Recorder()
+        rig.unit._rest_channels = rest  # type: ignore[method-assign]
+        assert rig.unit._rest_tick(5.0) == rig.reactor.NEVER
+        assert rest.calls == [((), {})]
+
+
+class TestAfcBMCURestChannels:
+    def test_channels_with_filament_rest_and_empty_ones_stay_idle(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.unit._rest_channels()
+        assert [item[0] for item in rig.wire.received] == [
+            MSG_GET_STATUS, MSG_SET_MOTION, MSG_SET_MOTION]
+        assert _moved(rig) == [(0, MOTION_STOP_ON_USE), (1, MOTION_STOP_ON_USE)]
+        assert rig.wire.motion == [MOTION_STOP_ON_USE, MOTION_STOP_ON_USE, MOTION_IDLE,
+                                   MOTION_IDLE]
+        assert rig.unit._resting == {0, 1}
+        assert rig.unit._idle_stopped == set()
+        assert rig.unit._operation_active is False
+        assert rig.logger.messages == [
+            ("debug", f"BMCU {UNIT}: the toolhead is still, lane1 idle -> stop_on_use"),
+            ("debug", f"BMCU {UNIT}: the toolhead is still, lane2 idle -> stop_on_use")]
+
+    def test_the_log_never_reaches_the_console(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch, lanes=[("lane1", 1)])
+        debug = Recorder()
+        rig.logger.debug = debug  # type: ignore[method-assign]
+        rig.unit._rest_channels()
+        assert debug.calls == [((
+            f"BMCU {UNIT}: the toolhead is still, lane1 idle -> stop_on_use",),
+            {"only_debug": True})]
+
+    def test_a_following_lane_rests_and_is_remembered(self, monkeypatch: pytest.MonkeyPatch
+                                                      ) -> None:
+        rig = make_unit(monkeypatch, lanes=[("lane1", 1)])
+        _following(rig, "lane1")
+        rig.unit._rest_channels()
+        assert _moved(rig) == [(0, MOTION_STOP_ON_USE)]
+        assert rig.wire.route[0] == ROUTE_LOADED
+        assert rig.unit._resting == {0}
+        assert rig.unit._idle_stopped == {"lane1"}
+        assert rig.logger.messages == [
+            ("debug", f"BMCU {UNIT}: the toolhead is still, lane1 on_use -> stop_on_use")]
+
+    def test_the_status_is_read_fresh(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch, lanes=[("lane1", 1)])
+        # The last status the host holds still says idle.
+        rig.wire.route[0] = ROUTE_LOADED
+        rig.wire.motion[0] = MOTION_ON_USE
+        rig.unit._rest_channels()
+        assert rig.unit._idle_stopped == {"lane1"}
+
+    def test_a_following_lane_with_no_filament_at_its_switch_goes_idle(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch, lanes=[("lane3", 3)])
+        _following(rig, "lane3")
+        rig.unit._rest_channels()
+        assert _moved(rig) == [(2, MOTION_IDLE)]
+        assert rig.unit._resting == set()
+        assert rig.unit._idle_stopped == {"lane3"}
+        assert rig.logger.messages == [
+            ("debug", f"BMCU {UNIT}: the toolhead is still, lane3 on_use -> idle")]
+
+    def test_without_passive_a_following_lane_goes_idle_and_the_rest_are_left(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch, values={"passive_when_idle": False})
+        _following(rig, "lane1")
+        rig.unit._rest_channels()
+        assert _moved(rig) == [(0, MOTION_IDLE)]
+        assert rig.wire.motion == [MOTION_IDLE] * 4
+        assert rig.unit._resting == set()
+        assert rig.unit._idle_stopped == {"lane1"}
+
+    def test_without_stop_follow_a_following_lane_keeps_following(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch, values={"stop_follow_on_idle": False})
+        _following(rig, "lane1")
+        rig.unit._rest_channels()
+        assert _moved(rig) == [(1, MOTION_STOP_ON_USE)]
+        assert rig.wire.motion[0] == MOTION_ON_USE
+        assert rig.unit._resting == {1}
+        assert rig.unit._idle_stopped == set()
+
+    def test_a_channel_in_another_motion_is_left_alone(self, monkeypatch: pytest.MonkeyPatch
+                                                       ) -> None:
+        rig = make_unit(monkeypatch, lanes=[("lane1", 1)])
+        rig.wire.motion[0] = MOTION_PULL_BACK
+        rig.unit._rest_channels()
+        assert _moved(rig) == []
+        assert rig.unit._resting == set()
+        assert rig.logger.messages == []
+
+    def test_a_channel_already_at_rest_is_left_alone(self, monkeypatch: pytest.MonkeyPatch
+                                                     ) -> None:
+        rig = make_unit(monkeypatch, lanes=[("lane1", 1)])
+        rig.wire.motion[0] = MOTION_STOP_ON_USE
+        rig.unit._resting.add(0)
+        rig.unit._rest_channels()
+        assert _moved(rig) == []
+        assert rig.unit._resting == {0}
+        assert rig.logger.messages == []
+
+    def test_a_resting_channel_whose_filament_left_goes_idle(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch, lanes=[("lane1", 1)])
+        rig.wire.motion[0] = MOTION_STOP_ON_USE
+        rig.wire.present[0] = 0
+        rig.unit._resting.add(0)
+        rig.unit._rest_channels()
+        assert _moved(rig) == [(0, MOTION_IDLE)]
+        assert rig.unit._resting == set()
+        assert rig.unit._idle_stopped == set()
+        assert rig.logger.messages == [
+            ("debug", f"BMCU {UNIT}: the toolhead is still, lane1 stop_on_use -> idle")]
+
+    def test_without_a_link_nothing_happens(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.unit._conn = None
+        rig.unit._rest_channels()
+        assert rig.wire.received == []
+        assert rig.unit._resting == set()
+        assert rig.logger.messages == []
+
+    def test_during_an_operation_nothing_happens(self, monkeypatch: pytest.MonkeyPatch
+                                                 ) -> None:
+        rig = make_unit(monkeypatch)
+        rig.unit._operation_active = True
+        rig.unit._rest_channels()
+        assert rig.wire.received == []
+        assert rig.unit._resting == set()
+        assert rig.logger.messages == []
+
+    def test_with_the_toolhead_active_nothing_happens(self, monkeypatch: pytest.MonkeyPatch
+                                                      ) -> None:
+        rig = make_unit(monkeypatch)
+        _following(rig, "lane1")
+        rig.unit._toolhead_active = True
+        rig.unit._rest_channels()
+        assert rig.wire.received == []
+        assert rig.wire.motion[0] == MOTION_ON_USE
+        assert rig.unit._idle_stopped == set()
+        assert rig.logger.messages == []
+
+    def test_a_failed_status_read_is_a_warning(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.wire.refuse[MSG_GET_STATUS] = 3
+        rig.unit._rest_channels()
+        assert _moved(rig) == []
+        assert rig.unit._resting == set()
+        assert rig.logger.messages == [("warning", (
+            f"BMCU {UNIT}: could not read the channels with the toolhead still, a motor may "
+            f"still run: BMCU {UNIT}: command rejected, error 3"))]
+
+    def test_a_refusal_is_a_warning_and_the_next_lane_is_still_tried(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        _following(rig, "lane1")
+        rig.wire.refuse[MSG_SET_MOTION] = 3
+        rig.unit._rest_channels()
+        assert _moved(rig) == [(0, MOTION_STOP_ON_USE), (1, MOTION_STOP_ON_USE)]
+        assert rig.wire.motion[:2] == [MOTION_ON_USE, MOTION_IDLE]
+        assert rig.unit._resting == set()
+        assert rig.unit._idle_stopped == set()
+        assert rig.logger.messages == [
+            ("warning", (f"BMCU {UNIT}: could not set lane1 stop_on_use with the toolhead "
+                         f"still: BMCU {UNIT}: command rejected, error 3")),
+            ("warning", (f"BMCU {UNIT}: could not set lane2 stop_on_use with the toolhead "
+                         f"still: BMCU {UNIT}: command rejected, error 3"))]
+
+    def test_a_refused_return_to_idle_keeps_the_channel_recorded(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch, lanes=[("lane1", 1)])
+        rig.wire.motion[0] = MOTION_STOP_ON_USE
+        rig.wire.present[0] = 0
+        rig.wire.refuse[MSG_SET_MOTION] = 3
+        rig.unit._rest_channels()
+        assert rig.unit._resting == set()
+        assert rig.logger.messages == [("warning", (
+            f"BMCU {UNIT}: could not set lane1 idle with the toolhead still: BMCU {UNIT}: "
+            "command rejected, error 3"))]
+
+    @pytest.mark.parametrize("flag", ["_operation_active", "_toolhead_active"])
+    def test_it_stops_when_work_begins_while_it_waits_on_the_link(
+            self, monkeypatch: pytest.MonkeyPatch, flag: str) -> None:
+        rig = make_unit(monkeypatch)
+        conn = connection_of(rig)
+        real = conn.set_motion
+        seen: List[set] = []
+
+        def set_motion(channel: int, motion: int) -> None:
+            # The channel is recorded before the command goes out.
+            seen.append(set(rig.unit._resting))
+            real(channel, motion)
+            setattr(rig.unit, flag, True)
+        monkeypatch.setattr(conn, "set_motion", set_motion)
+        rig.unit._rest_channels()
+        assert seen == [{0}]
+        assert _moved(rig) == [(0, MOTION_STOP_ON_USE)]
+        assert rig.unit._resting == {0}
+
+
+class TestAfcBMCUWakeChannels:
+    def test_sets_every_resting_channel_idle_in_order(self, monkeypatch: pytest.MonkeyPatch
+                                                      ) -> None:
+        rig = make_unit(monkeypatch)
+        rig.wire.motion[:2] = [MOTION_STOP_ON_USE, MOTION_STOP_ON_USE]
+        rig.unit._resting.update({1, 0})
+        rig.unit._wake_channels(connection_of(rig))
+        assert [item[0] for item in rig.wire.received] == [
+            MSG_SET_MOTION, MSG_SET_MOTION, MSG_GET_STATUS]
+        assert _moved(rig) == [(0, MOTION_IDLE), (1, MOTION_IDLE)]
+        assert rig.wire.motion == [MOTION_IDLE] * 4
+        assert connection_of(rig).status["motion"] == [MOTION_IDLE] * 4
+        assert rig.unit._resting == set()
+        assert rig.logger.messages == []
+
+    def test_a_failed_status_read_is_swallowed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.wire.motion[0] = MOTION_STOP_ON_USE
+        rig.unit._resting.add(0)
+        rig.wire.refuse[MSG_GET_STATUS] = 3
+        rig.unit._wake_channels(connection_of(rig))
+        assert rig.wire.motion[0] == MOTION_IDLE
+        assert rig.unit._resting == set()
+        assert rig.logger.messages == []
+
+    def test_a_refusal_is_a_warning(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.wire.motion[2] = MOTION_STOP_ON_USE
+        rig.unit._resting.add(2)
+        rig.wire.refuse[MSG_SET_MOTION] = 3
+        rig.unit._wake_channels(connection_of(rig))
+        assert rig.unit._resting == set()
+        assert rig.logger.messages == [("warning", (
+            f"BMCU {UNIT}: could not wake {rig.unit._channel_label(2)} from its rest: "
+            f"BMCU {UNIT}: command rejected, error 3"))]
+
+
+class TestAfcBMCUHoldStatusSyncWake:
+    def test_resting_channels_are_woken_for_the_operation(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.wire.motion[0] = MOTION_STOP_ON_USE
+        rig.unit._resting.add(0)
+        rig.unit._hold_status_sync()
+        assert _moved(rig) == [(0, MOTION_IDLE)]
+        assert rig.unit._resting == set()
+        assert (rig.unit._operation_holds, rig.unit._operation_active) == (1, True)
+
+    def test_with_nothing_at_rest_nothing_is_sent(self, monkeypatch: pytest.MonkeyPatch
+                                                  ) -> None:
+        rig = make_unit(monkeypatch)
+        rig.unit._hold_status_sync()
+        assert rig.wire.received == []
+        assert (rig.unit._operation_holds, rig.unit._operation_active) == (1, True)
+
+    def test_without_a_link_the_channels_stay_recorded(self, monkeypatch: pytest.MonkeyPatch
+                                                       ) -> None:
+        rig = make_unit(monkeypatch)
+        rig.unit._resting.add(0)
+        rig.unit._conn = None
+        rig.unit._hold_status_sync()
+        assert rig.wire.received == []
+        assert rig.unit._resting == {0}
+        assert rig.unit._operation_active is True
+
+
+class TestAfcBMCUReleaseStatusSyncRest:
+    def test_the_last_release_schedules_a_rest(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        updates = _rest_schedules(rig, monkeypatch)
+        rig.unit._hold_status_sync()
+        rig.unit._release_status_sync()
+        assert rig.unit._operation_active is False
+        assert updates.calls == _rest_due(rig)
+
+    def test_a_release_with_a_hold_left_schedules_nothing(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        updates = _rest_schedules(rig, monkeypatch)
+        rig.unit._hold_status_sync()
+        rig.unit._hold_status_sync()
+        rig.unit._release_status_sync()
+        assert rig.unit._operation_active is True
+        assert updates.calls == []
+
+
+class TestAfcBMCUConnectRest:
+    def test_a_finished_connect_forgets_the_resting_channels_and_schedules_a_rest(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        updates = _rest_schedules(rig, monkeypatch)
+        rig.unit._resting.add(2)
+        rig.unit._finish_connect()
+        assert rig.unit._resting == set()
+        assert updates.calls == _rest_due(rig)
+
+    def test_a_reconnect_forgets_the_resting_channels_and_schedules_a_rest(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        updates = _rest_schedules(rig, monkeypatch)
+        rig.unit._resting.add(2)
+        rig.unit._on_reconnect()
+        assert rig.unit._resting == set()
+        assert updates.calls == _rest_due(rig)
+        assert rig.logger.messages == [("info", f"BMCU {UNIT}: reconnected")]
+
+
+class TestAfcBMCUSyncChannelStatesRest:
+    def test_a_change_at_a_channel_switch_schedules_a_rest(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        push_status(rig)
+        updates = _rest_schedules(rig, monkeypatch)
+        rig.wire.present[2] = 1
+        push_status(rig)
+        assert updates.calls == _rest_due(rig)
+
+    def test_an_unchanged_status_schedules_nothing(self, monkeypatch: pytest.MonkeyPatch
+                                                   ) -> None:
+        rig = make_unit(monkeypatch)
+        push_status(rig)
+        updates = _rest_schedules(rig, monkeypatch)
+        push_status(rig)
+        assert updates.calls == []
+
+
+class TestAfcBMCUHandleShutdownRest:
+    def test_forgets_the_resting_channels(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.unit._resting.add(1)
+        rig.unit._handle_shutdown()
+        assert rig.unit._resting == set()
+
+
+class TestAfcBMCULaneToolLoadedStopped:
+    def test_a_lane_stopped_with_the_toolhead_still_is_not_set_following(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        lane = _idle_stopped_lane(rig)
+        rig.unit.lane_tool_loaded(lane)
+        assert rig.wire.received == []
+        assert rig.wire.motion[0] == MOTION_IDLE
+        assert rig.unit._idle_stopped == {"lane1"}
+
+    def test_an_idle_lane_that_was_not_stopped_follows_again(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        lane = _idle_stopped_lane(rig)
+        rig.unit._idle_stopped.clear()
+        rig.unit.lane_tool_loaded(lane)
+        assert rig.wire.motion[0] == MOTION_ON_USE
+
+
+class TestAfcBMCULaneToolUnloadedStopped:
+    def test_a_stopped_lane_counts_as_following(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        lane = _idle_stopped_lane(rig)
+        rig.wire.motion[0] = MOTION_STOP_ON_USE
+        rig.unit._resting.add(0)
+        _fresh(rig)
+        lane.sensor = True
+        rig.unit.lane_tool_unloaded(lane)
+        assert rig.wire.motion[0] == MOTION_IDLE
+        assert rig.unit._idle_stopped == set()
+        assert rig.unit._strand_of(lane) == "at_head"
+
+    def test_a_lane_that_neither_follows_nor_was_stopped_is_not_touched(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        lane = rig.lane("lane1")
+        lane.sensor = True
+        _fresh(rig)
+        rig.unit.lane_tool_unloaded(lane)
+        assert rig.wire.received == []
+        assert rig.unit._strand_of(lane) is None
+
+
+class TestAfcBMCUUnloadInnerStopped:
+    def test_an_unload_forgets_that_its_lane_was_stopped(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.unit._idle_stopped.update({"lane1", "lane2"})
+        rig.unit._conn = None
+        assert rig.unit._unload_inner(rig.lane("lane1"), rig.extruder) is False
+        assert rig.unit._idle_stopped == {"lane2"}

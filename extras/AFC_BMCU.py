@@ -139,6 +139,10 @@ HOST_MOTION_SETTLE_S = 2.0
 HOST_MOTION_NEUTRAL_LO_PCT = 5
 HOST_MOTION_NEUTRAL_HI_PCT = 65
 GATE_POLL_S = 0.15
+# How long after the toolhead goes still or an operation ends the channels are put to rest,
+# and how long a resume of following waits for a running operation.
+REST_DELAY_S = 1.0
+RESUME_RETRY_S = 0.5
 # U1 toolhead unload assist (BMCU-Klipper v1.1.1 SnapmakerU1Endpoint.assist_unload).
 U1_UNLOAD_ASSIST_MM = 120.0
 U1_UNLOAD_ASSIST_CHUNK_MM = 5.0
@@ -2159,8 +2163,14 @@ class afcBMCU(afcUnit):
         # head up again right after, so by default it stays on the carriage.
         self.u1_park_on_unload = config.getboolean("u1_park_on_unload", False)
         # A lane left following the extruder runs its motor whenever the buffer leaves its
-        # band, with no stall cutoff, so following stops when Klipper's idle timeout fires.
+        # band, with no stall cutoff, so a lane only follows while the toolhead is active
+        # (Klipper's idle_timeout state Printing: a move or a running command).
         self.stop_follow_on_idle = config.getboolean("stop_follow_on_idle", True)
+        # The firmware's idle motion is not passive: with filament at the switch it drives
+        # the motor whenever the buffer is under 30% or over 70%, with no stall cutoff. A
+        # channel with filament therefore rests in STOP_ON_USE (motor off) whenever the
+        # toolhead is still and no operation runs, and is set idle again for an operation.
+        self.passive_when_idle = config.getboolean("passive_when_idle", True)
         # Channel readings written to AFC.log (never the console): a status is asked for
         # every readings_log_interval seconds (0: off) and logged while a motor runs or an
         # operation is active, on a state change, or every readings_log_idle_interval.
@@ -2248,8 +2258,13 @@ class afcBMCU(afcUnit):
         # Per channel: mm the last unload already left the tip behind the head (see
         # _note_unload_travel). The retract to the merger is shortened by it.
         self._unload_past_head_mm: Dict[int, float] = {}
-        # Lanes whose following the idle timeout stopped, resumed on the next activity.
+        # Lanes whose following stopped when the toolhead went still, resumed on the next
+        # activity, and whether the toolhead is active (idle_timeout state Printing).
         self._idle_stopped: set[str] = set()
+        self._toolhead_active = False
+        # Channels this unit put to rest in STOP_ON_USE, and the timer that does it.
+        self._resting: set[int] = set()
+        self._rest_timer: Any = None
         # Readings log: its timer, whether the next status frame is the one it asked for,
         # when a line was last written and the channel states it showed.
         self._readings_timer: Any = None
@@ -2265,6 +2280,8 @@ class afcBMCU(afcUnit):
 
         self.gcode: GCodeDispatch = self.printer.lookup_object("gcode")
         self.printer.register_event_handler("klippy:disconnect", self._handle_klippy_disconnect)
+        self.printer.register_event_handler("klippy:shutdown", self._handle_shutdown)
+        self.printer.register_event_handler("idle_timeout:ready", self._handle_idle)
         self.printer.register_event_handler("idle_timeout:idle", self._handle_idle)
         self.printer.register_event_handler("idle_timeout:printing", self._handle_active)
         self.gcode.register_mux_command("AFC_BMCU_STATUS", "UNIT", self.name,
@@ -2306,7 +2323,8 @@ class afcBMCU(afcUnit):
     def handle_ready(self) -> None:
         """
         `klippy:ready`: sort the lanes, seed the virtual hub, then defer the serial connect
-        onto a reactor callback so it runs once the reactor is fully up. Starts the
+        onto a reactor callback so it runs once the reactor is fully up. Registers the
+        timer that puts the channels to rest (unless both options are off) and starts the
         readings log's timer unless readings_log_interval is 0.
         """
         super().handle_ready()
@@ -2314,6 +2332,9 @@ class afcBMCU(afcUnit):
             self._set_hub_state(lane)
         self._first_connect_pending = True
         self.afc.reactor.register_callback(self._deferred_connect)
+        if (self.stop_follow_on_idle
+            or self.passive_when_idle):
+            self._rest_timer = self.afc.reactor.register_timer(self._rest_tick)
         if self.readings_log_interval > 0:
             waketime = self.afc.reactor.monotonic() + self.readings_log_interval
             self._readings_timer = self.afc.reactor.register_timer(self._readings_tick,
@@ -2440,6 +2461,8 @@ class afcBMCU(afcUnit):
         self._report_motion_gate(conn)
         self.afc.reactor.register_callback(self._push_all_slots)
         self.afc.reactor.register_callback(self._resume_follow)
+        self._resting.clear()
+        self._schedule_rest()
 
     def _on_reconnect(self) -> None:
         """
@@ -2454,6 +2477,9 @@ class afcBMCU(afcUnit):
             self._report_motion_gate(conn)
         self.afc.reactor.register_callback(self._push_all_slots)
         self.afc.reactor.register_callback(self._resume_follow)
+        # A new session starts with every channel idle.
+        self._resting.clear()
+        self._schedule_rest()
 
     def _report_motion_gate(self, conn: BMCUConnection) -> None:
         """
@@ -2545,83 +2571,176 @@ class afcBMCU(afcUnit):
             self.logger.info(f"BMCU {self.name}: {lane.name} follows the extruder again after "
                              "the reconnect")
 
+    def _handle_shutdown(self) -> None:
+        """
+        `klippy:shutdown`: stop every channel. The host keeps the link alive in a shutdown,
+        so the BMCU would otherwise carry on with whatever it was doing. Nothing waits for
+        the answer: a shutdown handler may not block.
+        """
+        self._idle_stopped.clear()
+        self._resting.clear()
+        conn = self._connected()
+        if conn is None:
+            return
+        with contextlib.suppress(BMCUError):
+            conn.send(MSG_STOP_ALL)
+
     def _handle_idle(self, print_time: float) -> None:
         """
-        `idle_timeout:idle`: stop the lanes following the extruder, from a reactor callback
-        since the event may not wait on the serial link.
+        `idle_timeout:ready` and `idle_timeout:idle` (no move and no command running): have
+        the channels put to rest.
 
         :param print_time: the event's print time (unused)
         """
-        if self.stop_follow_on_idle:
-            self.afc.reactor.register_callback(self._stop_follow_idle)
+        self._toolhead_active = False
+        self._schedule_rest()
 
-    def _stop_follow_idle(self, eventtime: float) -> None:
+    def _schedule_rest(self) -> None:
         """
-        Reactor callback of the idle timeout: set every channel that follows the extruder
-        idle and remember its lane, so `_resume_follow_active` follows again on the next
-        activity. The route stays LOADED. Best effort: a refusal is a warning.
+        Have `_rest_tick` look at the channels REST_DELAY_S from now. Nothing happens
+        without the timer (both options off, or before `klippy:ready`).
+        """
+        if self._rest_timer is None:
+            return
+        reactor = self.afc.reactor
+        reactor.update_timer(self._rest_timer, reactor.monotonic() + REST_DELAY_S)
+
+    def _rest_tick(self, eventtime: float) -> float:
+        """
+        Reactor timer: put the channels to rest, once per `_schedule_rest`.
 
         :param eventtime: reactor event time (unused)
+        :return float: reactor.NEVER
+        """
+        self._rest_channels()
+        return float(self.afc.reactor.NEVER)
+
+    def _rest_channels(self) -> None:
+        """
+        With the toolhead still and no operation running, take the motors out of the
+        firmware's hands: a channel following the extruder stops following and its lane is
+        remembered for `_resume_follow_active` (stop_follow_on_idle), and a channel with
+        filament rests in STOP_ON_USE, the one motion that keeps its motor off
+        (passive_when_idle). A resting channel whose filament left goes back to idle.
+        Routes are not touched. Best effort: a refusal is a warning.
         """
         conn = self._connected()
         if (conn is None
-            or self._operation_active):
+            or self._operation_active
+            or self._toolhead_active):
             return
         try:
             conn.refresh()
         except BMCUError as e:
-            self.logger.warning(f"BMCU {self.name}: could not read the channels at the idle "
-                                f"timeout, a lane may still follow the extruder: {e}")
+            self.logger.warning(f"BMCU {self.name}: could not read the channels with the "
+                                f"toolhead still, a motor may still run: {e}")
             return
         for lane in self.lanes.values():
+            if (self._operation_active
+                or self._toolhead_active):
+                # An operation or a move began while this waited on the link.
+                return
             channel = self._channel(lane)
-            if conn.channel_motion(channel) != MOTION_ON_USE:
+            motion = conn.channel_motion(channel)
+            rests = (self.passive_when_idle
+                     and conn.channel_present(channel))
+            if (motion == MOTION_ON_USE
+                and self.stop_follow_on_idle):
+                target = MOTION_STOP_ON_USE if rests else MOTION_IDLE
+            elif (motion == MOTION_IDLE
+                  and rests):
+                target = MOTION_STOP_ON_USE
+            elif (motion == MOTION_STOP_ON_USE
+                  and not conn.channel_present(channel)):
+                target = MOTION_IDLE
+            else:
                 continue
-            with self._operation():
-                try:
-                    conn.set_motion(channel, MOTION_IDLE)
-                except BMCUError as e:
-                    self.logger.warning(f"BMCU {self.name}: could not stop {lane.name} "
-                                        f"following the extruder at the idle timeout: {e}")
-                    continue
-            self._idle_stopped.add(lane.name)
-            self.logger.info(f"BMCU {self.name}: the printer is idle, {lane.name} no longer "
-                             "follows the extruder until the next activity")
+            # Recorded before the command: an operation that starts while this waits for
+            # the answer must wake the channel too.
+            if target == MOTION_STOP_ON_USE:
+                self._resting.add(channel)
+            try:
+                conn.set_motion(channel, target)
+            except BMCUError as e:
+                self._resting.discard(channel)
+                self.logger.warning(f"BMCU {self.name}: could not set {lane.name} "
+                                    f"{MOTION_NAMES[target]} with the toolhead still: {e}")
+                continue
+            if target == MOTION_IDLE:
+                self._resting.discard(channel)
+            if motion == MOTION_ON_USE:
+                self._idle_stopped.add(lane.name)
+            self.logger.debug(f"BMCU {self.name}: the toolhead is still, {lane.name} "
+                              f"{MOTION_NAMES[motion]} -> {MOTION_NAMES[target]}",
+                              only_debug=True)
+
+    def _wake_channels(self, conn: BMCUConnection) -> None:
+        """
+        Set the channels resting in STOP_ON_USE idle again, as every operation expects
+        them, and take a fresh status. Best effort: a refusal is a warning.
+
+        :param conn: the link
+        """
+        for channel in sorted(self._resting):
+            try:
+                conn.set_motion(channel, MOTION_IDLE)
+            except BMCUError as e:
+                self.logger.warning(f"BMCU {self.name}: could not wake "
+                                    f"{self._channel_label(channel)} from its rest: {e}")
+        self._resting.clear()
+        # The operation that follows reads the channels' motion from the last status.
+        with contextlib.suppress(BMCUError):
+            conn.refresh()
 
     def _handle_active(self, print_time: float) -> None:
         """
         `idle_timeout:printing` (the toolhead moves again): resume following for the lanes
-        the idle timeout stopped, from a reactor callback.
+        stopped while it was still, from a reactor callback.
 
         :param print_time: the event's print time (unused)
         """
+        self._toolhead_active = True
         if self._idle_stopped:
             self.afc.reactor.register_callback(self._resume_follow_active)
 
     def _resume_follow_active(self, eventtime: float) -> None:
         """
-        Reactor callback of the first activity after an idle timeout: a lane the timeout
-        stopped follows the extruder again when it is still the one loaded in its toolhead
-        and its channel is still LOADED and idle. An operation that already runs owns its
-        channel, so nothing is resumed then.
+        Reactor callback of the first activity after the toolhead was still: a lane stopped
+        then follows the extruder again when it is still the one loaded in its toolhead
+        and its channel is still LOADED and idle or resting. While an operation runs this
+        waits for it: the operation may be another lane's, and its own lane no longer
+        passes these checks once it is unloaded. The other resting channels stay at rest.
 
         :param eventtime: reactor event time (unused)
         """
+        conn = self._connected()
+        if conn is None:
+            self._idle_stopped.clear()
+            return
+        if self._operation_active:
+            reactor = self.afc.reactor
+            reactor.register_callback(self._resume_follow_active,
+                                      reactor.monotonic() + RESUME_RETRY_S)
+            return
         names = sorted(self._idle_stopped)
         self._idle_stopped.clear()
-        conn = self._connected()
-        if (conn is None
-            or self._operation_active):
-            return
         for name in names:
             lane = self.lanes[name]
             channel = self._channel(lane)
             if (not lane.tool_loaded
                 or lane.extruder_obj.lane_loaded != lane.name
                 or conn.channel_route(channel) != ROUTE_LOADED
-                or conn.channel_motion(channel) != MOTION_IDLE):
+                or conn.channel_motion(channel) not in (MOTION_IDLE, MOTION_STOP_ON_USE)):
                 continue
-            self._resume_following(conn, lane, channel)
+            try:
+                conn.set_motion(channel, MOTION_ON_USE)
+            except BMCUError as e:
+                self.logger.warning(f"BMCU {self.name}: could not resume following for "
+                                    f"{lane.name}: {e}")
+                continue
+            self._resting.discard(channel)
+            self.logger.debug(f"BMCU {self.name}: {lane.name} follows the extruder again",
+                              only_debug=True)
 
     def _readings_tick(self, eventtime: float) -> float:
         """
@@ -2824,20 +2943,27 @@ class afcBMCU(afcUnit):
         """
         Take one hold on the status-driven lane sync. Holds are counted, so a foreground
         operation that ends while a parked swap still holds the sync does not release it.
+        Channels at rest are set idle first: every operation starts from idle channels.
         """
         self._operation_holds += 1
         self._operation_active = True
+        if self._resting:
+            conn = self._connected()
+            if conn is not None:
+                self._wake_channels(conn)
 
     def _release_status_sync(self) -> None:
         """
         Give one hold back. The sync resumes with the last hold, and the next status frame
         re-baselines: a removal seen then is not acted on (the unit's own pull-back or eject
         may have released the switch), an insert is (only a user puts filament in a channel).
+        With the last hold the channels are put to rest again, unless the toolhead is active.
         """
         self._operation_holds = max(self._operation_holds - 1, 0)
         if self._operation_holds == 0:
             self._operation_active = False
             self._inserts_after_hold = True
+            self._schedule_rest()
         self._prev_states_stale = True
 
     def _on_status(self, status: Dict[str, Any]) -> None:
@@ -2886,6 +3012,8 @@ class afcBMCU(afcUnit):
                      or (inserts_only
                          and is_present))):
                 self._dispatch_load_runout(lane, self.afc.reactor.monotonic(), is_present)
+                # Filament arrived at or left a channel: it rests, or stops resting.
+                self._schedule_rest()
             self._prev_present[lane.name] = is_present
 
     def _dispatch_load_runout(self, lane: AFCLane, eventtime: float, load_state: bool) -> None:
@@ -3021,7 +3149,9 @@ class afcBMCU(afcUnit):
             # AFC passes the hook nothing to tell a manual mark from a re-activation
             # (handle_activate_extruder): the firmware and the records tell. A lane they
             # already hold as loaded only needs to follow again, with no purge.
-            if conn.channel_motion(channel) != MOTION_ON_USE:
+            # A lane stopped while the toolhead is still follows again on its own.
+            if (conn.channel_motion(channel) != MOTION_ON_USE
+                and lane.name not in self._idle_stopped):
                 self._resume_following(conn, lane, channel)
             self._set_hub_state(lane)
             return
@@ -3099,7 +3229,12 @@ class afcBMCU(afcUnit):
                                 "the extruder on the BMCU")
             return
         channel = self._channel(lane)
-        if conn.channel_motion(channel) != MOTION_ON_USE:
+        # A lane whose following only stopped because the toolhead is still counts as
+        # following: nothing unloaded it either.
+        stopped = lane.name in self._idle_stopped
+        self._idle_stopped.discard(lane.name)
+        if (conn.channel_motion(channel) != MOTION_ON_USE
+            and not stopped):
             return
         with self._operation():
             try:
@@ -3922,14 +4057,19 @@ class afcBMCU(afcUnit):
                     else:
                         self.lane_tool_loaded_idle(cur_lane)
                     cur_lane.enable_buffer()
-                    # The BMCU must follow the extruder again for a lane found in the tool.
+                    # The BMCU must follow the extruder again for a lane found in the tool:
+                    # now with the toolhead active, else on its next activity.
                     # succeeded is only still True with a link.
                     assert conn is not None
-                    try:
-                        conn.set_motion(self._channel(cur_lane), MOTION_ON_USE)
-                    except BMCUError as e:
-                        self.logger.warning(f"BMCU {self.name}: could not resume following for "
-                                            f"{cur_lane.name}: {e}")
+                    if (self.stop_follow_on_idle
+                        and not self._toolhead_active):
+                        self._idle_stopped.add(cur_lane.name)
+                    else:
+                        try:
+                            conn.set_motion(self._channel(cur_lane), MOTION_ON_USE)
+                        except BMCUError as e:
+                            self.logger.warning(f"BMCU {self.name}: could not resume following "
+                                                f"for {cur_lane.name}: {e}")
 
         if assignTcmd:
             self.afc.function.TcmdAssign(cur_lane)
@@ -5903,6 +6043,8 @@ class afcBMCU(afcUnit):
             behind the merger); False on failure (reported through handle_lane_failure)
         """
         afc = self.afc
+        # The unload takes over: nothing resumes following for this lane afterwards.
+        self._idle_stopped.discard(cur_lane.name)
         conn = self._connected()
         if conn is None:
             afc.error.handle_lane_failure(cur_lane, f"BMCU not connected ({self.serial_port})",
