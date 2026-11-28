@@ -7631,3 +7631,81 @@ class TestReleaseRefusedWhileAfcIsBusy:
         assert rig.logger.messages[0] == refused("AFC's prep of lane4 is under way")
         assert (rig.job().result, rig.job().error) == ("refused",
                                                        "AFC's prep of lane4 is under way")
+
+
+class TestOutgoingTemperatureRefusal:
+    @staticmethod
+    def _rig(temps: Any = None, current_map: Any = "", lane_temp: float = 235.0,
+             target: float = 220.0, printing: bool = True) -> SwapRig:
+        """
+        A swap whose outgoing lane has `current_map`, during a print with `temps`.
+        """
+        rig = make_swap()
+        rig.afc.function.is_printing = lambda: printing  # type: ignore[method-assign]
+        rig.afc.print_tool_temperatures = [230] if temps is None else temps
+        rig.afc.temp_wait_tolerance = 5.0
+        rig.afc._get_default_material_temps = (  # type: ignore[attr-defined]
+            lambda lane: (lane_temp, False))
+        rig.old.current_map = current_map
+        rig.extruder.heater.target_temp = target
+        return rig
+
+    @staticmethod
+    def refusal(rig: SwapRig) -> str:
+        return rig.swap._outgoing_temperature_refusal(rig.extruder,  # type: ignore[arg-type]
+                                                      rig.old)  # type: ignore[arg-type]
+
+    def test_a_lane_left_from_an_earlier_print_is_refused_at_the_prints_target(self) -> None:
+        rig = self._rig()
+        # The rig's own set-up wrote the target; the check itself must write nothing more.
+        writes = (list(rig.heater_writes()), list(rig.extruder.heater.writes),
+                  list(rig.heaters.calls))
+        assert self.refusal(rig) == (
+            "lane4 is not a lane of this print and extruder2 has a target of 220C, not the "
+            "235C of lane4. The parked swap sets no temperature.")
+        assert (list(rig.heater_writes()), list(rig.extruder.heater.writes),
+                list(rig.heaters.calls)) == writes
+        assert rig.extruder.heater.target_temp == 220.0
+
+    def test_a_target_within_tolerance_of_the_lanes_temperature_is_accepted(self) -> None:
+        assert self.refusal(self._rig(lane_temp=225.0)) == ""
+        assert self.refusal(self._rig(lane_temp=215.0)) == ""
+
+    def test_a_target_just_outside_the_tolerance_is_refused(self) -> None:
+        assert self.refusal(self._rig(lane_temp=225.5)) != ""
+        assert self.refusal(self._rig(lane_temp=214.5)) != ""
+
+    def test_a_lane_the_print_has_a_temperature_for_is_accepted(self) -> None:
+        assert self.refusal(self._rig(temps=[230, 260], current_map="T1")) == ""
+
+    def test_outside_a_print_nothing_is_refused(self) -> None:
+        assert self.refusal(self._rig(printing=False)) == ""
+
+    def test_a_print_without_temperatures_refuses_nothing(self) -> None:
+        rig = self._rig()
+        rig.afc.print_tool_temperatures = []
+        assert self.refusal(rig) == ""
+
+    @pytest.mark.parametrize("temps, current_map", [
+        ([230], "T3"),              # no entry for the tool
+        ([None, 230], "T0"),        # an entry without a temperature
+        ([230], "T-1"),             # a negative tool number
+        ([230], "custom"),          # no tool number at all
+        ({230}, "T0"),              # temperatures that cannot be indexed
+    ])
+    def test_every_way_the_print_can_lack_a_temperature_is_refused(
+            self, temps: Any, current_map: str) -> None:
+        assert self.refusal(self._rig(temps=temps, current_map=current_map)).startswith(
+            "lane4 is not a lane of this print")
+
+    def test_a_map_that_cannot_be_read_counts_as_no_temperature(self) -> None:
+        class _Raises:
+            def __str__(self) -> str:
+                raise AttributeError("boom")
+        assert self.refusal(self._rig(current_map=_Raises())) != ""
+
+    def test_the_release_is_refused_for_it(self) -> None:
+        rig = self._rig()
+        reason, key = rig.swap._release_refusal(rig.new)  # type: ignore[arg-type]
+        assert key == "extruder2"
+        assert reason.startswith("lane4 is not a lane of this print")

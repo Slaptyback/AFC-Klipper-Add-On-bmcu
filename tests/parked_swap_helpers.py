@@ -865,6 +865,12 @@ class FakeFunction:
         """
         return self.printing
 
+    def is_printing(self) -> bool:
+        """
+        :return bool: whether a print is running (afcFunction.is_printing)
+        """
+        return self.printing
+
     def check_macro_present(self, macro_name: str) -> bool:
         """
         As afcFunction.check_macro_present: whether Klipper has the command.
@@ -1113,6 +1119,8 @@ class FakeAFC:
         self.next_lane_load_seen: List[Optional[str]] = []
         self.z_hop = 0.5
         self.temp_wait_tolerance = 5.0
+        # Per-tool temperatures of the running print (AFC.py), none outside a print
+        self.print_tool_temperatures: List[Any] = []
         self.park = True
         self.park_cmd = "MOVE_TO_DISCARD_FILAMENT_POSITION"
         self.post_load_macro: Optional[str] = None

@@ -762,10 +762,12 @@ class TestCheckExtruderTemp:
         obj.print_tool_temperatures = [230]
         lane.current_map = "custom_lane"
         result = obj._check_extruder_temp(lane)
-        pheaters.set_temperature.assert_not_called()
-        obj._wait_for_temp_within_tolerance.assert_not_called()
-        obj._get_default_material_temps.assert_not_called()
-        assert result is None
+        # no temperature from the print for this lane: the lane's own
+        obj._get_default_material_temps.assert_called_once_with(lane)
+        pheaters.set_temperature.assert_called_once_with(heater, 210.0)
+        obj._wait_for_temp_within_tolerance.assert_called_once_with(
+            heater, 210.0, obj.temp_wait_tolerance * 2)
+        assert result is True
         infos = [m for lvl, m in obj.logger.messages if lvl == "info"]
         assert any("custom_lane" in m for m in infos)
 
@@ -809,10 +811,12 @@ class TestCheckExtruderTemp:
         obj.print_tool_temperatures = [230, 999]
         lane.current_map = "T-1"
         result = obj._check_extruder_temp(lane)
-        pheaters.set_temperature.assert_not_called()
-        obj._wait_for_temp_within_tolerance.assert_not_called()
-        obj._get_default_material_temps.assert_not_called()
-        assert result is None
+        # no temperature from the print for this lane: the lane's own
+        obj._get_default_material_temps.assert_called_once_with(lane)
+        pheaters.set_temperature.assert_called_once_with(heater, 210.0)
+        obj._wait_for_temp_within_tolerance.assert_called_once_with(
+            heater, 210.0, obj.temp_wait_tolerance * 2)
+        assert result is True
         infos = [m for lvl, m in obj.logger.messages if lvl == "info"]
         assert any(lane.name in m and "Negative tool index" in m for m in infos)
 
@@ -827,10 +831,12 @@ class TestCheckExtruderTemp:
         obj.print_tool_temperatures = {230}  # set: truthy but not subscriptable
         lane.current_map = "T0"
         result = obj._check_extruder_temp(lane)
-        pheaters.set_temperature.assert_not_called()
-        obj._wait_for_temp_within_tolerance.assert_not_called()
-        obj._get_default_material_temps.assert_not_called()
-        assert result is None
+        # no temperature from the print for this lane: the lane's own
+        obj._get_default_material_temps.assert_called_once_with(lane)
+        pheaters.set_temperature.assert_called_once_with(heater, 210.0)
+        obj._wait_for_temp_within_tolerance.assert_called_once_with(
+            heater, 210.0, obj.temp_wait_tolerance * 2)
+        assert result is True
         infos = [m for lvl, m in obj.logger.messages if lvl == "info"]
         assert any(lane.name in m and "not subscriptable" in m for m in infos)
 
@@ -853,10 +859,12 @@ class TestCheckExtruderTemp:
         obj.print_tool_temperatures = [230]
         lane.current_map = _RaisesAttributeError()
         result = obj._check_extruder_temp(lane)
-        pheaters.set_temperature.assert_not_called()
-        obj._wait_for_temp_within_tolerance.assert_not_called()
-        obj._get_default_material_temps.assert_not_called()
-        assert result is None
+        # no temperature from the print for this lane: the lane's own
+        obj._get_default_material_temps.assert_called_once_with(lane)
+        pheaters.set_temperature.assert_called_once_with(heater, 210.0)
+        obj._wait_for_temp_within_tolerance.assert_called_once_with(
+            heater, 210.0, obj.temp_wait_tolerance * 2)
+        assert result is True
         infos = [m for lvl, m in obj.logger.messages if lvl == "info"]
         assert any(lane.name in m and "boom" in m for m in infos)
 
@@ -872,12 +880,81 @@ class TestCheckExtruderTemp:
         obj.print_tool_temperatures = [None, 220]
         lane.current_map = "T0"
         result = obj._check_extruder_temp(lane)
-        obj._get_default_material_temps.assert_not_called()
+        obj._get_default_material_temps.assert_called_once_with(lane)
+        pheaters.set_temperature.assert_called_once_with(heater, 210.0)
+        obj._wait_for_temp_within_tolerance.assert_called_once_with(
+            heater, 210.0, obj.temp_wait_tolerance * 2)
+        assert result is True
+        assert obj.logger.messages == [
+            ("info", "No print_tool_temperatures entry for lane lane1"),
+            ("info", "Setting extruder temperature to 210.0 and waiting for extruder to reach "
+                     "temperature")]
+
+    def test_unresolved_lane_heats_to_its_own_temperature_and_waits(self):
+        """The print heats the hotend to 220 and is still 29 degrees under it; the
+        outgoing lane (no tool number in this print) forms its tip at its own 235."""
+        obj, heater, extruder, pheaters, lane = _make_afc_for_check_extruder_temp(
+            heater_target_temp=220, actual_temp=191, target_material_temp=235
+        )
+        obj.function.is_printing.return_value = True
+        obj.print_tool_temperatures = [230]
+        lane.current_map = ""
+        # As Klipper's heaters do: setting a temperature changes the heater's target.
+        pheaters.set_temperature.side_effect = (
+            lambda h, temp, *args, **kwargs: setattr(h, "target_temp", temp))
+        result = obj._check_extruder_temp(lane)
+        obj._get_default_material_temps.assert_called_once_with(lane)
+        assert pheaters.set_temperature.call_args_list == [
+            ((heater, 191), {}), ((heater, 235.0), {})]
+        assert heater.target_temp == 235.0
+        obj._wait_for_temp_within_tolerance.assert_called_once_with(
+            heater, 235.0, obj.temp_wait_tolerance * 2)
+        assert result is True
+
+    def test_unresolved_lane_with_the_prints_target_still_heating_waits_for_its_own(self):
+        """The hotend's target already equals the lane's temperature but the hotend is
+        not there yet: it is waited for instead of forming the tip under temperature."""
+        obj, heater, extruder, pheaters, lane = _make_afc_for_check_extruder_temp(
+            heater_target_temp=220, actual_temp=191, target_material_temp=220
+        )
+        obj.function.is_printing.return_value = True
+        obj.print_tool_temperatures = [230]
+        lane.current_map = ""
+        pheaters.set_temperature.side_effect = (
+            lambda h, temp, *args, **kwargs: setattr(h, "target_temp", temp))
+        result = obj._check_extruder_temp(lane)
+        assert heater.target_temp == 220.0
+        obj._wait_for_temp_within_tolerance.assert_called_once_with(
+            heater, 220.0, obj.temp_wait_tolerance * 2)
+        assert result is True
+
+    def test_unresolved_lane_at_its_own_temperature_changes_nothing(self):
+        obj, heater, extruder, pheaters, lane = _make_afc_for_check_extruder_temp(
+            heater_target_temp=220, actual_temp=219, target_material_temp=220
+        )
+        obj.function.is_printing.return_value = True
+        obj.print_tool_temperatures = [230]
+        lane.current_map = ""
+        result = obj._check_extruder_temp(lane)
         pheaters.set_temperature.assert_not_called()
         obj._wait_for_temp_within_tolerance.assert_not_called()
-        assert result is None
-        infos = [m for lvl, m in obj.logger.messages if lvl == "info"]
-        assert any(lane.name in m for m in infos)
+        assert result is False
+
+    def test_missing_print_temperature_uses_the_lanes_own(self):
+        obj, heater, extruder, pheaters, lane = _make_afc_for_check_extruder_temp(
+            heater_target_temp=220, actual_temp=191, target_material_temp=235
+        )
+        obj.function.is_printing.return_value = True
+        obj.print_tool_temperatures = [None, 220]
+        lane.current_map = "T0"
+        pheaters.set_temperature.side_effect = (
+            lambda h, temp, *args, **kwargs: setattr(h, "target_temp", temp))
+        result = obj._check_extruder_temp(lane)
+        obj._get_default_material_temps.assert_called_once_with(lane)
+        assert heater.target_temp == 235.0
+        obj._wait_for_temp_within_tolerance.assert_called_once_with(
+            heater, 235.0, obj.temp_wait_tolerance * 2)
+        assert result is True
 
 
 # ── _cooldown_last_extruder ───────────────────────────────────────────────────

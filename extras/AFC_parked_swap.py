@@ -1427,6 +1427,40 @@ class AFCParkedSwap:
                     "tip forming would set the nozzle temperature")
         return ""
 
+    def _outgoing_temperature_refusal(self, extruder: AFCExtruder, outgoing: AFCLane) -> str:
+        """
+        A lane the print has no temperature for is one left in the head from an earlier
+        print: the head's target is then the print's, set for another filament. Its tip must
+        form at the lane's own temperature (AFC.py, `_check_extruder_temp`), which this
+        module cannot set, so the swap is left to the stock tool change unless the head's
+        target already is that temperature within AFC's tolerance.
+
+        :param extruder: the head being released
+        :param outgoing: the lane loaded in it
+        :return str: why the swap may not run parked, empty when the print has a
+            temperature for the lane or the head's target is the lane's own
+        """
+        afc = self.afc
+        temps = afc.print_tool_temperatures
+        if (not afc.function.is_printing()
+            or not temps):
+            return ""
+        try:
+            index = int(str(outgoing.current_map).lstrip("T"))
+            known = (index >= 0
+                     and temps[index] is not None)
+        except (IndexError, ValueError, TypeError, AttributeError):
+            known = False
+        if known:
+            return ""
+        lane_temp, _using_min = afc._get_default_material_temps(outgoing)
+        _heater, _temp, target = self._heater_reading(extruder)
+        if abs(target - lane_temp) <= afc.temp_wait_tolerance:
+            return ""
+        return (f"{outgoing.name} is not a lane of this print and {extruder.name} has a target "
+                f"of {target:.0f}C, not the {lane_temp:.0f}C of {outgoing.name}. The parked "
+                "swap sets no temperature.")
+
     def _handle_disconnect(self) -> None:
         """
         Klipper is restarting or exiting: stop the motors of every running job. AFC's saved
@@ -2209,6 +2243,9 @@ class AFCParkedSwap:
         outgoing = afc.lanes.get(outgoing_name)
         if outgoing is None:
             return f"lane {outgoing_name} loaded in {extruder.name} is unknown", key
+        reason = self._outgoing_temperature_refusal(extruder, outgoing)
+        if reason:
+            return reason, key
         for unit in (outgoing.unit_obj, incoming.unit_obj):
             if not self._unit_able(unit):
                 return (f"unit {unit.name} ({getattr(unit, 'type', '')}) has no parked swap "

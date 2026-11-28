@@ -768,7 +768,15 @@ class afc:
         Helper function that check to see if extruder needs to be heated, and wait for hotend
         to get to temp if needed. During a print with per-tool temperatures available from the
         sliced file's metadata, target temp is looked up from `print_tool_temperatures` instead
-        of the lane's configured/default material temp.
+        of the lane's configured/default material temp. When that lookup has no temperature for
+        the lane, the lane's own temperature is used: that is a lane left from an earlier print
+        being unloaded for this one, which the print has no tool for, and a tip formed under
+        temperature jams in the extruder's gears.
+
+        :param cur_lane: lane that is about to be loaded or unloaded
+        :param no_wait: True to set the temperature without waiting for it
+        :return bool: True when the hotend was set to heat, False when it was not, None when
+                      the temperature check is skipped during a print
         """
 
         # Prepare extruder and heater.
@@ -811,15 +819,11 @@ class afc:
                 self.logger.info(
                     f"Could not resolve print_tool_temperatures index for lane {cur_lane.name}: {e}"
                 )
-                # Returning instead of trying to lookup from default material
-                return
-
-            if target_temp is None:
-                self.logger.info(f"No print_tool_temperatures entry for lane {cur_lane.name}")
-                # Returning instead of trying to lookup from default material,
-                # don't want to modify extruder temperature to temperatures that could be wrong
-                # during prints
-                return
+                target_temp, using_min_value = self._get_default_material_temps(cur_lane)
+            else:
+                if target_temp is None:
+                    self.logger.info(f"No print_tool_temperatures entry for lane {cur_lane.name}")
+                    target_temp, using_min_value = self._get_default_material_temps(cur_lane)
         else:
             target_temp, using_min_value = self._get_default_material_temps(cur_lane)
 

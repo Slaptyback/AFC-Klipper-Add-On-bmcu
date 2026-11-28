@@ -278,6 +278,12 @@ another head prints:
   dock it unretracted.
 - With the fork's U1 macros (`form_tip_cmd: SNAPMAKER_MOVE_THEN_UNLOAD`)
   every head forms its tip attached: set `form_tip_cmd: AFC` to use this.
+- That macro is the firmware's own unload (`CONTROL_RETRACT_ACTION`, then
+  five seconds of fan and the wipe), at whatever temperature the head has:
+  the parked swap sets none. A lane the print has no temperature for (one
+  left in the head from an earlier print) is therefore left to the stock
+  tool change, which heats to that lane's own temperature first, unless the
+  head's target already is that temperature within `temp_wait_tolerance`.
 
 ### Into the gears on the docked head (`gear_feed_distance`)
 
