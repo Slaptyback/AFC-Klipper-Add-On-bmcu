@@ -108,6 +108,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed a BMCU channel emptying under a lane still held by a head clearing that lane's `tool_loaded` but not its extruder's `lane_loaded`, which left Fluidd offering Load while AFC answered that the lane was already loaded.
 - Fixed a failed U1 coil check on a BMCU lane being recorded as filament in the nozzle, which let the next load skip the coil check and purge nothing. A coil check below its threshold now retries within the same load: the extruder takes back what it moved, the channel is stopped and fed to the head sensor if it reads clear, then the bite, push and coil check run again, up to the new `bite_retries` option (`1` to `3`, default `2`), before the load stops as a lane failure. A later load runs the push and coil check again. Each attempt logs its number, coil figures, the buffer at the bite and what the feed reported. The `AFC_BMCU_1.cfg` template now sets `load_pressure_pct: 95`.
 - Fixed `AFC_BMCU_CALIBRATE_BUFFER` answering `busy` when the BMCU firmware still held an earlier operation: it now stops the unit first, as BMCU-Klipper does, and refuses only while a calibration is running.
+- Fixed a BMCU error at every Klipper start while a BMCU lane is loaded in a head (`reads filament after the reconnect while AFC has no lane loaded in it`). The connect's lane check ran before PREP had restored the heads' lane records; it now waits for PREP, which checks every lane itself.
 
 ## [11-07-2026]
 ### Fixed

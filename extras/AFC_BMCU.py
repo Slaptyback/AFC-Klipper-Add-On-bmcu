@@ -2537,13 +2537,15 @@ class afcBMCU(afcUnit):
         shows now and not at the next load (an error, and a pause in a print). During a print,
         a lane that is loaded in its toolhead and passed the check is put back into following
         the extruder, with the U1 head's feeder taken over again first, as BMCU-Klipper does
-        after a reconnect.
+        after a reconnect. Nothing is checked before PREP has run: the heads' lane records
+        are only restored by PREP, which checks every lane itself.
 
         :param eventtime: reactor event time (unused)
         """
         conn = self._connected()
         if (conn is None
-            or self._operation_active):
+            or self._operation_active
+            or not self.afc.prep_done):
             return
         in_print = self.afc.function.in_print()
         checked_heads: Set[str] = set()

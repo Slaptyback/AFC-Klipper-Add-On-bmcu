@@ -4471,6 +4471,7 @@ class TestAfcBMCUResumeFollow:
     def _ready(self, monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> Any:
         rig = make_unit(monkeypatch, **kwargs)
         rig.afc.function.in_print.return_value = True
+        rig.afc.prep_done = True
         _set_routes(rig, [ROUTE_LOADED] * 4)
         _loaded_in_head(rig, "lane1").sensor = True
         _cleared(rig)
@@ -4546,6 +4547,16 @@ class TestAfcBMCUResumeFollow:
         rig.unit._operation_active = True
         rig.unit._resume_follow(0.0)
         assert rig.wire.sent(MSG_SET_MOTION) == []
+        assert rig.logger.messages == []
+        assert rig.afc.error.AFC_error.call_count == 0
+
+    def test_before_prep_a_loaded_lane_is_not_put_back_on_the_extruder(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._ready(monkeypatch)
+        rig.afc.prep_done = False
+        rig.unit._resume_follow(0.0)
+        assert rig.wire.sent(MSG_SET_MOTION) == []
+        assert rig.wire.motion[0] != MOTION_ON_USE
         assert rig.logger.messages == []
         assert rig.afc.error.AFC_error.call_count == 0
 
@@ -22958,6 +22969,7 @@ class TestAfcBMCUResumeFollowFullCheck:
     def _ready(self, monkeypatch: pytest.MonkeyPatch, in_print: bool = True) -> Any:
         rig = make_unit(monkeypatch)
         rig.afc.function.in_print.return_value = in_print
+        rig.afc.prep_done = True
         _set_routes(rig, [ROUTE_LOADED] * 4)
         connection_of(rig).status["present"] = [1, 1, 1, 1]
         _cleared(rig)
@@ -22995,6 +23007,28 @@ class TestAfcBMCUResumeFollowFullCheck:
                    "and run PREP.")
         assert rig.afc.error.AFC_error.call_args_list == [((message,), {"pause": in_print})]
         assert rig.wire.sent(MSG_SET_MOTION) == []
+
+    def test_before_prep_a_head_that_reads_filament_with_no_lane_in_it_is_not_reported(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Klipper's start: the BMCU connects before PREP restores the head's lane record
+        rig = self._ready(monkeypatch, in_print=False)
+        rig.afc.prep_done = False
+        rig.extruder.lane_loaded = None
+        rig.lane("lane1").sensor = True
+        rig.unit._resume_follow(0.0)
+        assert rig.afc.error.AFC_error.call_count == 0
+        assert rig.logger.messages == []
+
+    def test_after_prep_a_head_that_reads_filament_with_no_lane_in_it_is_reported(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._ready(monkeypatch, in_print=False)
+        rig.extruder.lane_loaded = None
+        rig.lane("lane1").sensor = True
+        rig.unit._resume_follow(0.0)
+        message = (f"BMCU {UNIT}: {rig.extruder.name} reads filament after the reconnect "
+                   "while AFC has no lane loaded in it (lane1's channel holds filament). "
+                   "Check the filament path and run PREP.")
+        assert rig.afc.error.AFC_error.call_args_list == [((message,), {"pause": False})]
 
     def test_a_head_that_reads_filament_with_no_lane_in_it_is_reported_once(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
