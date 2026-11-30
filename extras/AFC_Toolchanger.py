@@ -37,6 +37,9 @@ except: raise error(ERROR_STR.format(import_lib="AFC_lane", trace=traceback.form
 
 
 class AfcToolchanger(afcUnit):
+    SEAT_WAIT_TRIES = 10    # Reads of the head's detector after a pick
+    SEAT_WAIT_STEP = 0.2    # Seconds between reads
+
     def __init__(self, config: ConfigWrapper) -> None:
         super().__init__(config)
         self.type = config.get("type", "Toolchanger")
@@ -197,6 +200,24 @@ class AfcToolchanger(afcUnit):
             current_extruder.status = State.IDLE
 
 
+    def _wait_for_seat(self, lane: AFCLane) -> bool:
+        """
+        Wait briefly for the picked head's detector to read as seated, as it can settle a moment
+        after the pick. Gives up without an error, the caller decides what an unseated head means.
+
+        :param lane: lane whose extruder was just picked
+        :return bool: True if the head read as on the shuttle
+        """
+        for _ in range(self.SEAT_WAIT_TRIES):
+            if lane.extruder_obj.on_shuttle():
+                return True
+            self.afc.reactor.pause(self.afc.reactor.monotonic() + self.SEAT_WAIT_STEP)
+        seated = bool(lane.extruder_obj.on_shuttle())
+        if not seated:
+            self.logger.info(f"{lane.extruder_obj.th_extruder_name} is not detected on the "
+                             f"shuttle after the pick")
+        return seated
+
     def tool_swap(self, lane: AFCLane, set_start_time=True, gcmd: Optional[GCodeCommand]=None):
         """
         Perform a tool swap operation for the specified lane.
@@ -243,6 +264,7 @@ class AfcToolchanger(afcUnit):
 
         # Switching toolhead extruders, this is mainly for setups with multiple extruders
         lane.activate_toolhead_extruder()
+        self._wait_for_seat(lane)
         # Need to call again since KTC activate callback happens before switching to new extruder
         # TODO: Take double call out once transitioned away from KTC
         self.afc.function._handle_activate_extruder(0, gcmd)

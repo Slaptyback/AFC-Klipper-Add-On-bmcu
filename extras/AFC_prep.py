@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, List
 
 if TYPE_CHECKING:
     from extras.AFC import afc
-    from extras.AFC_lane import AFCLane
 
 if TYPE_CHECKING:
     from extras.AFC import afc
@@ -296,7 +295,9 @@ class afcPrep:
                     lanes_for_first_hub.append(lane.name)
                     hub_name = lane.hub_obj.fullname
 
-                if not cur_unit.system_Test(lane, self.delay, self.assignTcmd, self.enable):
+                lane.prep_failed = not cur_unit.system_Test(lane, self.delay, self.assignTcmd,
+                                                            self.enable)
+                if lane.prep_failed:
                     LaneCheck = False
             # Warn user if multiple hubs were found and hub was not assigned to unit/stepper
             if len(lanes_for_first_hub) != 0:
@@ -308,6 +309,14 @@ class afcPrep:
             else:
                 self.logger.raw(cur_unit.logo_error)
             overrall_status = overrall_status and LaneCheck
+
+        # A lane whose check failed can return before its T(n) commands are registered, and
+        # commands restored from the saved maps are only registered on the first PREP. Register
+        # every one still missing, whatever each lane's check returned.
+        for lane in self.afc.lanes.values():
+            if (self.assignTcmd
+                or lane.map):
+                self.afc.function.TcmdAssign(lane)
         try:
             if self.afc.get_bypass_state():
                 self.logger.info("Filament loaded in bypass, toolchanges deactivated")
@@ -353,12 +362,7 @@ class afcPrep:
                                     "switches are triggered on Buffer {}. "
                                     "Please check your buffer switches or configuration.</span>".format(buffer_name))
 
-        if self.afc.snapmaker_printer:
-            for extruder in self.afc.tools.values():
-                lane: AFCLane = extruder.lanes.get(extruder.lane_loaded, None)
-                if (lane
-                    and lane.tool_loaded):
-                    self.afc.spool.set_snapmaker_filament_params(lane)
+        self.afc.spool.sync_snapmaker_slots()
 
         # Verifying that user has macro positions set correctly for enabled park, cut, etc macros
         error_str = self.afc.verify_macro_positions()

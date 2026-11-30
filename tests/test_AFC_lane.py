@@ -235,6 +235,8 @@ def _make_afc_lane(fullname="AFC_stepper lane1"):
     lane.gcode = MagicMock()
     lane.need_purge = False
     lane._afc_prep_done = False
+    lane.prep_failed = False
+    lane.tool_loaded = False
     return lane
 
 
@@ -3561,6 +3563,63 @@ class TestPerformInfiniteRunout:
         assert afc.lanes.get.call_count == 2
         assert lane2.status is AFCLaneState.INFINITE_RUNOUT
         afc.gcode.run_script_from_command.assert_not_called()
+
+    def _runout_pair(self):
+        afc = MockAFC()
+        afc.lanes = MagicMock(spec=dict)
+        lane = _make_afc_lane()
+        lane2 = _make_afc_lane()
+        lane.name = "lane1"
+        lane2.name = "lane2"
+        lane.afc = afc
+        lane.runout_lane = "lane2"
+        afc.current = "lane1"
+        afc.lanes.get.side_effect = [lane, lane2]
+        return afc, lane, lane2
+
+    def test_resumes_when_the_runout_lane_is_the_one_loaded(self):
+        afc, lane, lane2 = self._runout_pair()
+
+        def change(*args, **kwargs):
+            afc.current = "lane2"
+
+        afc.CHANGE_TOOL.side_effect = change
+
+        lane._perform_infinite_runout()
+
+        afc.gcode.run_script_from_command.assert_called_with(
+            "AFC_SWAP_MAPPING FROM=lane1 TO=lane2")
+        afc.restore_pos.assert_called_once()
+        afc.error.pause_resume.send_resume_command.assert_called_once()
+        afc.error.AFC_error.assert_not_called()
+
+    def test_stays_paused_when_the_change_left_the_old_lane_loaded(self):
+        afc, lane, lane2 = self._runout_pair()
+        afc.error_state = False
+
+        lane._perform_infinite_runout()
+
+        afc.error.AFC_error.assert_called_once_with(
+            "Infinite runout to lane2 did not load it, the print stays paused", pause=True)
+        afc.gcode.run_script_from_command.assert_not_called()
+        afc.restore_pos.assert_not_called()
+        afc.error.pause_resume.send_resume_command.assert_not_called()
+        lane.unit_obj.lane_not_ready.assert_not_called()
+
+    def test_a_loaded_lane_with_an_error_state_stays_paused_without_a_second_error(self):
+        afc, lane, lane2 = self._runout_pair()
+
+        def change(*args, **kwargs):
+            afc.current = "lane2"
+            afc.error_state = True
+
+        afc.CHANGE_TOOL.side_effect = change
+
+        lane._perform_infinite_runout()
+
+        afc.error.AFC_error.assert_not_called()
+        afc.gcode.run_script_from_command.assert_not_called()
+        afc.error.pause_resume.send_resume_command.assert_not_called()
 
 
 class TestPostPrepUserMacro:

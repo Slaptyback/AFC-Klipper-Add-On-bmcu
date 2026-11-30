@@ -126,6 +126,8 @@ class afc:
         self.prep_done          = False         # Variable used to hold of save_vars function from saving too early and overriding save before prep can be ran
         self.last_prep_activity_time = 0.0  # eventtime of the last PREP edge on any lane
         self.in_print_timer     = None
+        self.pick_retry_timer   = None
+        self.pick_retry_start: Dict[str, int] = {}
         self.activate_cb_done = True
         self.db_backup          = False
 
@@ -278,6 +280,7 @@ class afc:
         # drags a string across the bed, so it stays there by default.
         self.restore_position_outside_print = config.getboolean(
             "restore_position_outside_print", not self.snapmaker_printer)
+        self.pick_retry_warning: int = config.getint("pick_retry_warning", 5, minval=0) # Warn at the end of a print when a toolhead needed more than this many re-picks to make contact with the carriage
         self.error_timeout: float   = config.getfloat("error_timeout", 36000)      # Timeout in seconds to pause before erroring out when AFC is in error state
         self.resume_z_speed         = config.getfloat("resume_z_speed", self.speed) # Speed mm/s of resume move in Z. Set to 0 to use gcode speed
 
@@ -723,6 +726,78 @@ class afc:
         if current_lane:
             if current_lane.buffer_obj is not None:
                 current_lane.buffer_obj.update_filament_error_pos()
+
+        # A reprint resets the U1's filament slots, so they are written again from the lanes
+        self.spool.sync_snapmaker_slots()
+        self._check_print_lanes()
+        self._start_pick_retry_watch()
+
+    def _start_pick_retry_watch(self) -> None:
+        """
+        Record each extruder's pick retry count at print start and start the timer that
+        watches for the print to end. Counts of an earlier print are dropped.
+        """
+        if self.pick_retry_timer is not None:
+            self.reactor.unregister_timer(self.pick_retry_timer)
+        self.pick_retry_start = {name: tool.pick_retry_count()
+                                 for name, tool in self.tools.items()}
+        self.pick_retry_timer = self.reactor.register_timer(self._pick_retry_timer,
+                                                            self.reactor.monotonic() + 5)
+
+    def _pick_retry_timer(self, eventtime: float) -> float:
+        """
+        Reactor timer that waits for the print to end (complete, cancelled or errored) and then
+        warns about heads that needed many re-picks.
+
+        :param eventtime: reactor time of the call
+        :return float: next wake time, NEVER once the print has ended
+        """
+        if self.function.in_print():
+            return eventtime + 5
+        self._warn_pick_retries()
+        return self.reactor.NEVER
+
+    def _warn_pick_retries(self) -> None:
+        """
+        Send one warning naming each extruder whose re-picks during the print are more than
+        `pick_retry_warning`. The start counts are cleared.
+        """
+        over = []
+        for name, tool in sorted(self.tools.items()):
+            retries = tool.pick_retry_count() - self.pick_retry_start.get(name, 0)
+            if retries > self.pick_retry_warning:
+                over.append(f"{name} needed {retries} re-picks to make contact with the carriage")
+        self.pick_retry_start = {}
+        if over:
+            self.logger.warning(f"{'; '.join(over)}. Check the pogo pins and how the "
+                                f"toolheads seat")
+
+    def _check_print_lanes(self) -> None:
+        """
+        Pause the print when a T(n) it uses has no AFC handler, or its lane did not pass PREP
+        or is in error. A resume started from the printer's screen cannot be blocked from
+        outside, so AFC's issues pause it here. A lane's PREP failure is not cleared.
+        """
+        tool_numbers = []
+        if (self.moonraker is not None
+            and self.print_data_metadata):
+            tool_numbers = self.print_data_metadata.referenced_tools
+        used = [f"T{number}" for number in tool_numbers] or sorted(self.tool_cmds)
+        problems = []
+        for tool_cmd in used:
+            lane = self.lanes.get(self.tool_cmds.get(tool_cmd, ""), None)
+            if lane is None:
+                problems.append(f"{tool_cmd} is not mapped to a lane")
+            elif tool_cmd not in self.function.registered_tool_cmds:
+                problems.append(f"{tool_cmd} ({lane.name}) has no AFC handler")
+            elif (lane.prep_failed
+                  or not lane._afc_prep_done):
+                problems.append(f"{lane.name} ({tool_cmd}) did not pass PREP")
+            elif lane.status == AFCLaneState.ERROR:
+                problems.append(f"{lane.name} ({tool_cmd}) is in error")
+        if problems:
+            message = f"Print needs lanes AFC cannot change to: {'; '.join(problems)}"
+            self.error.AFC_error(message, pause=True)
 
     def _get_default_material_temps(self, cur_lane):
         """
@@ -2211,7 +2286,14 @@ class afc:
                 # Lookup the current extruder and lane objects based on the next lane to load.
                 # This is necessary to ensure the correct extruder and lane are used for unloading.
                 cur_extruder = self.function.get_current_extruder_obj()
-                if cur_extruder and cur_extruder.lane_loaded is not None:
+                if cur_extruder is None:
+                    # The head did not read as seated after the pick. AFC keeps its record of
+                    # what is in the head and pauses so the change runs again on resume.
+                    error_str = (f"{next_extruder} is not detected on the shuttle after the "
+                                 f"pick, check that it is seated and resume the print")
+                    self.error.AFC_error(error_str, pause=self.function.in_print())
+                    return False
+                if cur_extruder.lane_loaded is not None:
                     cur_lane = self.function.get_current_lane_obj()
                 else:
                     cur_lane = None
@@ -2679,21 +2761,33 @@ class afc:
             return
 
         if Tcmd == '':
-            self.error.AFC_error("I did not understand the change -- " + cmd, pause=self.function.in_print())
+            in_print = self.function.in_print()
+            self._replay_file_line_on_resume(False)
+            self.error.AFC_error("I did not understand the change -- " + cmd, pause=in_print)
             return
 
         change_to_lane_name: str = self.tool_cmds.get(Tcmd, "")
         change_to_lane = self.lanes.get(change_to_lane_name, None)
+        if (change_to_lane
+            and change_to_lane.prep_failed
+            and self.function.in_print()):
+            self._replay_file_line_on_resume(False)
+            message = (f"{change_to_lane.name} failed its PREP check, so {Tcmd} cannot change "
+                       "to it. Fix the lane and run PREP, then resume the print")
+            self.error.AFC_error(message, pause=True)
+            return
         if change_to_lane:
             change_to_lane.current_map = Tcmd
             self.CHANGE_TOOL(change_to_lane, purge_length, new_extruder_temp=new_extruder_temp,
                              gcmd=gcmd)
         else:
+            self._replay_file_line_on_resume(False)
             self.error.AFC_error(f"Error trying to lookup lane for {Tcmd}")
 
     def _replay_file_line_on_resume(self, infinite_runout: bool) -> None:
         """
-        Rewind the print file to the line that requested a failed tool change.
+        Rewind the print file to the line that requested a failed tool change, when the
+        failure happens in a print and so pauses it.
 
         The exception is handled in `CHANGE_TOOL`, so `virtual_sdcard` would otherwise treat
         the T(n) line as done and carry on after resume with the old toolhead active. Snapmaker
@@ -2702,7 +2796,8 @@ class afc:
         :param infinite_runout: True if AFC started the change for a runout, not the print file
         """
         if (not self.snapmaker_printer
-            or infinite_runout):
+            or infinite_runout
+            or not self.function.in_print()):
             return
         sdcard = self.printer.lookup_object("virtual_sdcard", None)
         if (sdcard is None
@@ -2710,6 +2805,22 @@ class afc:
             return
         sdcard.set_file_position(sdcard.file_position)
         self.logger.info("Tool change did not finish, it will run again when the print resumes")
+
+    def _head_recorded_but_unseated(self, cur_lane: AFCLane) -> bool:
+        """
+        Check if the lane is recorded in the active toolhead while that toolhead does not read
+        as seated. The reading alone must not make AFC treat the loaded head as empty, so the
+        caller pauses instead of loading the lane again.
+
+        :param cur_lane: lane a tool change is going to
+        :return bool: True if the record says the lane is in the active head and the head does
+                      not read as on the shuttle
+        """
+        extruder = cur_lane.extruder_obj
+        return bool(cur_lane.tool_loaded
+                    and extruder.lane_loaded == cur_lane.name
+                    and self.toolhead.get_extruder().name == extruder.th_extruder_name
+                    and not extruder.on_shuttle())
 
     def CHANGE_TOOL(self, cur_lane: AFCLane, purge_length: Optional[float]=None,
                     restore_pos: bool=True, new_extruder_temp: Optional[float]=None,
@@ -2744,6 +2855,7 @@ class afc:
                 next_temp = None if infinite_runout else new_extruder_temp
                 result = self._heat_next_extruder(wait=False, next_temp=next_temp)
                 if not result:
+                    self._replay_file_line_on_resume(infinite_runout)
                     self.error.fix("Failed to select or heat next extruder", self.next_lane_load)
                     return
                 if infinite_runout:
@@ -2763,6 +2875,13 @@ class afc:
 
             # If the requested lane is not the current lane, proceed with the tool change.
             if cur_lane.name != self.current:
+                if self._head_recorded_but_unseated(cur_lane):
+                    self._replay_file_line_on_resume(infinite_runout)
+                    extruder_name = cur_lane.extruder_obj.th_extruder_name
+                    error_str = (f"{extruder_name} holds {cur_lane.name} but is not detected on "
+                                 f"the shuttle, check that it is seated and resume the print")
+                    self.error.AFC_error(error_str, pause=self.function.in_print())
+                    return
                 # Save the current toolhead position to allow restoration after the tool change.
                 self.save_pos()
                 # Set the in_toolchange flag to prevent overwriting the saved position during potential failures.
@@ -2784,6 +2903,7 @@ class afc:
                     if current_lane_name is not None:
                         unload_lane = self.lanes.get(current_lane_name, None)
                         if unload_lane is None:
+                            self._replay_file_line_on_resume(infinite_runout)
                             self.error.AFC_error('{} Unknown'.format(current_lane_name))
                             return
                         force_unload = (infinite_runout and not unload_lane.extruder_obj.is_standalone())
@@ -2791,6 +2911,7 @@ class afc:
                                                 force_unload=force_unload, gcmd=gcmd):
                             # Abort if the unloading process fails.
                             msg = (' UNLOAD ERROR NOT CLEARED')
+                            self._replay_file_line_on_resume(infinite_runout)
                             self.error.fix(msg, unload_lane)  #send to error handling
                             # Error happened, reset toolchanges without error count
                             # and increase unload error count
@@ -2849,6 +2970,7 @@ class afc:
                 else:
                     # Error happened, reset toolchanges without error count
                     # and increase load error count
+                    self._replay_file_line_on_resume(infinite_runout)
                     self.afc_stats.increase_load_error_count(self)
             else:
                 # Calling handle activate extruder just to make sure lanes are synced as tool
@@ -2865,8 +2987,7 @@ class afc:
             trace = traceback.format_exc()
             self.logger.error("Unexpected error during CHANGE_TOOL:\n", traceback=trace)
             pause = self.function.in_print()
-            if pause:
-                self._replay_file_line_on_resume(infinite_runout)
+            self._replay_file_line_on_resume(infinite_runout)
             self.error.AFC_error(
                 "An unexpected error occurred during CHANGE_TOOL. Please check the logs and report this issue to developers.",
                 pause=pause
@@ -3082,10 +3203,10 @@ class afc:
                                 return
                 self.logger.debug("Setting temperature for {} to {}".format(lane.extruder_obj, temp))
                 if extruder is None:
-                    self.logger.error("extruder not configured for T{}".format(toolnum))
+                    self._unmapped_temperature_command(toolnum)
                     return
             else:
-                self.logger.error("extruder not configured for T{}".format(toolnum))
+                self._unmapped_temperature_command(toolnum)
                 return
         else:
             extruder = self.toolhead.get_extruder()
@@ -3104,6 +3225,16 @@ class afc:
         should_wait = wait and abs(current_temp - temp) > self.temp_wait_tolerance
         pheaters.set_temperature(heater, temp, should_wait)
         self.logger.debug("Done setting temp")
+
+    def _unmapped_temperature_command(self, toolnum: int) -> None:
+        """
+        Report an M104/M109 for a T(n) that has no lane or extruder. In a print the temperature
+        the file asks for is not set, so the print pauses.
+
+        :param toolnum: tool number the command named
+        """
+        self.error.AFC_error(f"extruder not configured for T{toolnum}",
+                             pause=self.function.in_print())
 
     def _heat_next_extruder(self, wait=True, next_temp: Optional[float]=None) -> Union[Tuple[AFCExtruder, float], bool]:
         """

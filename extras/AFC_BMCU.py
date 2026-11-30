@@ -26,7 +26,7 @@ import threading
 import traceback
 from configparser import Error as error
 from typing import (
-    Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, TYPE_CHECKING, Union,
+    Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING, Union,
 )
 
 if TYPE_CHECKING:
@@ -2533,29 +2533,30 @@ class afcBMCU(afcUnit):
 
     def _resume_follow(self, eventtime: float) -> None:
         """
-        Reactor callback after a connect: during a print, put a lane that is loaded in its
-        toolhead back into following the extruder, with the U1 head's feeder taken over again
-        first, as BMCU-Klipper does after a reconnect.
+        Reactor callback after a connect: check every lane and head of the unit so an issue
+        shows now and not at the next load (an error, and a pause in a print). During a print,
+        a lane that is loaded in its toolhead and passed the check is put back into following
+        the extruder, with the U1 head's feeder taken over again first, as BMCU-Klipper does
+        after a reconnect.
 
         :param eventtime: reactor event time (unused)
         """
         conn = self._connected()
         if (conn is None
-            or self._operation_active
-            or not self.afc.function.in_print()):
+            or self._operation_active):
             return
+        in_print = self.afc.function.in_print()
+        checked_heads: Set[str] = set()
         for lane in self.lanes.values():
-            if (not lane.tool_loaded
+            problem = self._reconnect_problem(lane, conn, checked_heads)
+            if problem is not None:
+                self.afc.error.AFC_error(problem, pause=in_print)
+                continue
+            if (not in_print
+                or not lane.tool_loaded
                 or lane.extruder_obj.lane_loaded != lane.name):
                 continue
             channel = self._channel(lane)
-            if conn.channel_route(channel) != ROUTE_LOADED:
-                message = (f"BMCU {self.name}: {lane.name} is loaded in its toolhead but channel "
-                           f"{channel + 1} reads {ROUTE_NAMES[conn.channel_route(channel)]} after "
-                           "the reconnect, so the BMCU does not follow the extruder. Check the "
-                           "filament path before resuming.")
-                self.afc.error.AFC_error(message, pause=True)
-                continue
             if self._is_u1_head(lane.extruder_obj):
                 refusal = self._take_over_feeder(lane, lane.extruder_obj)
                 if refusal is not None:
@@ -2790,6 +2791,42 @@ class afcBMCU(afcUnit):
                          f"pwm {status['motor_pwm'][channel]} "
                          f"odo {status['meters'][channel]:.3f}m")
         self.logger.debug(f"BMCU {self.name}: readings: {' | '.join(parts)}", only_debug=True)
+
+    def _reconnect_problem(self, lane: AFCLane, conn: BMCUConnection,
+                           checked_heads: Set[str]) -> Optional[str]:
+        """
+        What the reconnect check finds wrong with a lane or its head: a lane recorded in its
+        toolhead whose channel is not LOADED or whose head reads no filament, or a head that
+        reads filament while AFC has no lane in it. A head is reported once.
+
+        :param lane: the lane
+        :param conn: the link
+        :param checked_heads: names of the heads already reported, added to here
+        :return Optional[str]: the message, None when nothing is wrong
+        """
+        extruder = lane.extruder_obj
+        if (lane.tool_loaded
+            and extruder.lane_loaded == lane.name):
+            channel = self._channel(lane)
+            if conn.channel_route(channel) != ROUTE_LOADED:
+                return (f"BMCU {self.name}: {lane.name} is loaded in its toolhead but channel "
+                        f"{channel + 1} reads {ROUTE_NAMES[conn.channel_route(channel)]} after "
+                        "the reconnect, so the BMCU does not follow the extruder. Check the "
+                        "filament path before resuming.")
+            if self._head_reads_clear(lane):
+                return (f"BMCU {self.name}: {lane.name} is recorded in {extruder.name} but the "
+                        "head's sensors read no filament after the reconnect. Check the "
+                        "filament path and run PREP.")
+        elif (extruder.name not in checked_heads
+              and extruder.lane_loaded is None
+              and self._has_toolhead_sensor(lane)
+              and conn.channel_present(self._channel(lane))
+              and lane.get_toolhead_pre_sensor_state()):
+            checked_heads.add(extruder.name)
+            return (f"BMCU {self.name}: {extruder.name} reads filament after the reconnect "
+                    f"while AFC has no lane loaded in it ({lane.name}'s channel holds "
+                    "filament). Check the filament path and run PREP.")
+        return None
 
     def _wait_first_connect(self) -> None:
         """

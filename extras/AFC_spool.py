@@ -100,6 +100,19 @@ class AFCSpool:
         self.gcode.register_mux_command('SET_MAP',              "LANE", lane_obj.name, self.cmd_SET_MAP,                desc=self.cmd_SET_MAP_help)
         self.gcode.register_mux_command('AFC_SET_SPOOL_TEMP',   "LANE", lane_obj.name, self.cmd_AFC_SET_SPOOL_TEMP,     desc=self.cmd_AFC_SET_SPOOL_TEMP_help)
 
+    def sync_snapmaker_slots(self) -> None:
+        """
+        Write every lane loaded in a toolhead into the U1's filament slots again. Run by PREP
+        and at print start, since a reprint from power loss can leave the slots wiped.
+        """
+        if not self.afc.snapmaker_printer:
+            return
+        for extruder in self.afc.tools.values():
+            lane = extruder.lanes.get(extruder.lane_loaded, None)
+            if (lane
+                and lane.tool_loaded):
+                self.set_snapmaker_filament_params(lane)
+
     def set_snapmaker_filament_params(self, lane: AFCLane) -> None:
         """
         This method is only for snapmaker printers, this method updates filament color, material,

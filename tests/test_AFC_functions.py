@@ -44,6 +44,7 @@ def _make_func():
     func.errorLog = {}
     func.pause = False
     func.mcu = MagicMock()
+    func.registered_tool_cmds = set()
     return func
 
 
@@ -2395,11 +2396,69 @@ class TestRegisterToolMacro:
                       "are no macros already setup for T0")
         ]
 
+    def test_direct_registration_is_recorded(self):
+        func = _make_func()
+        _wire_change_tool(func)
+        func.afc.gcode.register_command = MagicMock()
+
+        func.register_tool_macro("lane1", "T0", "")
+
+        assert func.registered_tool_cmds == {"T0"}
+
+    def test_renamed_registration_is_recorded(self):
+        func = _make_func()
+        _wire_change_tool(func)
+        func._rename = MagicMock()
+
+        func.register_tool_macro("lane1", "T1", "_T1")
+
+        assert func.registered_tool_cmds == {"T1"}
+
+    def test_failed_registration_is_not_recorded(self):
+        func = _make_func()
+        _wire_change_tool(func)
+        func._rename = MagicMock(side_effect=Exception("boom"))
+
+        func.register_tool_macro("lane1", "T1", "_T1")
+
+        assert func.registered_tool_cmds == set()
+
 # ── end register_tool_macro ───────────────────────────────────────────────────
 
 # ── TcmdAssign ───────────────────────────────────────────────────────────────
 
 class TestTcmdAssign:
+    def test_command_already_registered_is_not_registered_again(self):
+        func = _make_func()
+        cur_lane = _make_afc_lane("AFC_stepper lane1")
+        cur_lane.map = ["T0", "T3"]
+        cur_lane._map = ["T0", "T3"]
+        func.afc.lanes = {"lane1": cur_lane}
+        func.afc.force_assign_map = True
+        func.registered_tool_cmds = {"T0"}
+        func.register_tool_macro = MagicMock()
+
+        func.TcmdAssign(cur_lane)
+
+        func.register_tool_macro.assert_called_once_with("lane1", "T3", "_T3")
+        assert func.afc.tool_cmds == {"T0": "lane1", "T3": "lane1"}
+
+    def test_a_second_run_renames_nothing_twice(self):
+        func = _make_func()
+        _wire_change_tool(func)
+        cur_lane = _make_afc_lane("AFC_stepper lane1")
+        cur_lane.map = ["T1"]
+        cur_lane._map = ["T1"]
+        func.afc.lanes = {"lane1": cur_lane}
+        func.afc.force_assign_map = True
+        func._rename = MagicMock()
+
+        func.TcmdAssign(cur_lane)
+        func.TcmdAssign(cur_lane)
+
+        func._rename.assert_called_once_with(
+            "T1", "_T1", func.afc.cmd_CHANGE_TOOL, func.afc.cmd_CHANGE_TOOL_help)
+
     def test_use_rename_true_when_own_map_manually_assigned(self):
         func = _make_func()
         cur_lane = _make_afc_lane("AFC_stepper lane1")
@@ -3769,6 +3828,46 @@ class TestHandleActivateExtruder:
         active_lane.do_enable.assert_called_once_with(True)
         active_lane.unit_obj.lane_not_ready.assert_not_called()
         active_lane.unit_obj.lane_loaded.assert_not_called()
+
+class TestHandleActivateExtruderUnseatedHead:
+    """A head that does not read as seated keeps its recorded lane synced."""
+
+    def _make(self, active_lane_name):
+        func = _make_func()
+        func.get_current_lane_obj = MagicMock(return_value=None)
+        func.afc.spool = MagicMock()
+        func.afc.toolhead.get_extruder.return_value.name = "extruder3"
+        tool = MagicMock()
+        tool.lane_loaded = active_lane_name
+        func.afc.tools = {"extruder3": tool}
+        held = TestHandleActivateExtruder()._make_other_lane(
+            "V4", prep_state=True, load_state=True, tool_loaded=True)
+        other = TestHandleActivateExtruder()._make_other_lane("B4")
+        func.afc.lanes = {"V4": held, "B4": other}
+        return func, held, other
+
+    def test_the_lane_recorded_in_the_active_head_is_not_unsynced(self):
+        func, held, other = self._make("V4")
+        func._handle_activate_extruder(0)
+        held.unsync_to_extruder.assert_not_called()
+        held.do_enable.assert_not_called()
+        held.disable_buffer.assert_not_called()
+        other.unsync_to_extruder.assert_called_once_with(gcmd=None)
+        other.do_enable.assert_called_once_with(False)
+
+    def test_an_active_head_with_no_lane_unsyncs_every_lane(self):
+        func, held, other = self._make(None)
+        func._handle_activate_extruder(0)
+        held.unsync_to_extruder.assert_called_once_with(gcmd=None)
+        other.unsync_to_extruder.assert_called_once_with(gcmd=None)
+
+    def test_an_active_extruder_without_a_tool_unsyncs_every_lane(self):
+        func, held, other = self._make("V4")
+        func.afc.tools = {}
+        func._handle_activate_extruder(0)
+        held.unsync_to_extruder.assert_called_once_with(gcmd=None)
+        other.unsync_to_extruder.assert_called_once_with(gcmd=None)
+
 
 
 # ── check_for_td1_error / _check_td1_error_in_data ────────────────────────────

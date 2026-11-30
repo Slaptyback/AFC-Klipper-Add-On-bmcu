@@ -548,3 +548,94 @@ class TestPrepSelectCurrentLane(TestPrepRestoreFilamentInfo):
         lane, _ = self._run_prep({}, tmp_path=tmp_path, current_lane_obj=None)
 
         lane.unit_obj.select_lane.assert_not_called()
+
+
+class TestPrepRegistersTcmds:
+    """PREP registers every mapped T(n), whatever a lane's check returned."""
+
+    def _run_prep(self, tmp_path, check_ok=True, assign_tcmd=True, lane_map=None):
+        from tests.conftest import MockConfig, MockPrinter, MockAFC
+
+        afc = MockAFC()
+        printer = MockPrinter(afc=afc)
+        printer.state_message = "Printer is ready"
+        prep = afcPrep(MockConfig(name="AFC_prep", printer=printer))
+        prep.afc = afc
+        prep.logger = afc.logger
+        prep._rename_macros = MagicMock()
+        prep._td1_prep = MagicMock()
+        prep._wait_for_spool_data = MagicMock()
+        prep.assignTcmd = assign_tcmd
+        order = []
+
+        (tmp_path / "vars.unit").write_text(json.dumps({"unit1": {"lane1": {}}}))
+        afc.VarFile = str(tmp_path / "vars")
+        afc.spoolman = None
+        afc.tools = {}
+        afc.buffers = {}
+        afc.current = "lane1"
+        afc.bypass = MagicMock()
+        afc.bypass.filament_present = False
+        for attr in ("handle_moonraker_connect", "print_version", "save_vars",
+                     "get_bypass_state", "spool"):
+            setattr(afc, attr, MagicMock())
+        afc.verify_macro_positions = MagicMock(return_value="")
+        afc.function.get_current_lane_obj.return_value = None
+        afc.function.TcmdAssign.side_effect = lambda lane: order.append("assign")
+        afc.spool.sync_snapmaker_slots.side_effect = lambda: order.append("sync")
+
+        lane = MagicMock()
+        lane.name = "lane1"
+        lane.unit = "unit1"
+        lane.spool_id = None
+        lane.runout_lane = None
+        lane.map = lane_map
+        lane.prep_failed = None
+        lane.multi_hubs_found = False
+
+        class _Lanes(dict):
+            def append(self, name):
+                self[name] = lane
+
+        unit = MagicMock()
+        unit.lanes = _Lanes()
+        unit.full_name = ["unit1"]
+
+        def _system_test(*args, **kwargs):
+            order.append("system_Test")
+            return check_ok
+
+        unit.system_Test.side_effect = _system_test
+        lane.unit_obj = unit
+        afc.units = {"unit1": unit}
+        afc.lanes = {"lane1": lane}
+
+        prep.PREP(MagicMock())
+        return afc, lane, order
+
+    def test_a_lane_that_failed_its_check_still_gets_its_commands(self, tmp_path):
+        afc, lane, order = self._run_prep(tmp_path, check_ok=False, lane_map=["T2", "T9"])
+        afc.function.TcmdAssign.assert_called_once_with(lane)
+        assert lane.prep_failed is True
+        assert order == ["system_Test", "assign", "sync"]
+
+    def test_a_lane_that_passed_is_not_marked_failed(self, tmp_path):
+        afc, lane, order = self._run_prep(tmp_path, check_ok=True, lane_map=["T2"])
+        assert lane.prep_failed is False
+
+    def test_first_prep_assigns_a_lane_without_a_map(self, tmp_path):
+        afc, lane, order = self._run_prep(tmp_path, assign_tcmd=True, lane_map=[])
+        afc.function.TcmdAssign.assert_called_once_with(lane)
+
+    def test_a_later_prep_registers_a_mapped_lane_again(self, tmp_path):
+        afc, lane, order = self._run_prep(tmp_path, assign_tcmd=False, lane_map=["T2"])
+        afc.function.TcmdAssign.assert_called_once_with(lane)
+
+    def test_a_later_prep_leaves_a_lane_without_a_map_alone(self, tmp_path):
+        afc, lane, order = self._run_prep(tmp_path, assign_tcmd=False, lane_map=[])
+        afc.function.TcmdAssign.assert_not_called()
+
+    def test_the_slots_are_written_after_every_prep(self, tmp_path):
+        afc, lane, order = self._run_prep(tmp_path, assign_tcmd=False, lane_map=[])
+        afc.spool.sync_snapmaker_slots.assert_called_once_with()
+        assert order == ["system_Test", "sync"]

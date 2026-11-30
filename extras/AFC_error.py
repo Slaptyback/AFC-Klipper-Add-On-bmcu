@@ -112,14 +112,17 @@ class afcError:
         retracting or reloading filament to the lane's load sensor.
 
         :param cur_lane: lane object to attempt to fix
-        :return type: True if the lane was successfully reset, False otherwise
+        :return type: True if the lane was successfully reset or has no error, False otherwise
         """
         if cur_lane.get_toolhead_pre_sensor_state():   #toolhead has filament
             if cur_lane.extruder_obj.lane_loaded == cur_lane.name:   #var has right lane loaded
                 if not cur_lane.raw_load_state: #Lane has filament
                     self.PauseUserIntervention('Filament not loaded in Lane')
                 else:
-                    self.PauseUserIntervention('no error detected')
+                    # Nothing is wrong, so there is nothing to pause for and no fault to show
+                    self.logger.info(f"{cur_lane.name}: no error detected in the toolhead")
+                    self.pause = False
+                    return True
             else:
                 self.PauseUserIntervention('laneloaded does not match extruder')
 
@@ -170,6 +173,12 @@ class afcError:
                 self.pause = False
                 self.logger.info(f"Done resetting {cur_lane.name}")
                 return True
+            if cur_lane.extruder_obj.tool_start == "buffer":
+                # The buffer cannot show the head empty, so the lane is not pulled back here
+                self.PauseUserIntervention(
+                    f"{cur_lane.name} is recorded in the toolhead but its buffer shows no "
+                    "filament. Check the PTFE and the lane, then run PREP"
+                )
         return False
 
     def PauseUserIntervention(self, message: str) -> None:
@@ -185,6 +194,10 @@ class afcError:
             self.afc.save_pos()
             if self.pause:
                 self.pause_print()
+        elif self.pause:
+            # Already paused (or not homed): no PAUSE to send, but the error stands so that
+            # nothing resumes on from it, like an infinite runout.
+            self.set_error_state(True)
 
     def pause_print(self) -> None:
         """

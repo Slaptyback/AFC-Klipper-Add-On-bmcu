@@ -2214,3 +2214,79 @@ class TestRestoreVirtualToolStart:
         ext.restore_virtual_tool_start(1)
         assert ext.tc_lane._load_state is True
         ext._apply_virtual_tool_start_state.assert_called_once_with(True)
+
+# ── A gripped head whose contact pin has not read ────────────────────────────
+
+def _park_status(state="UNKNOWN", park=False, active=False, grab=True):
+    return {"state": state, "park_pin": park, "active_pin": active, "grab_valid_pin": grab}
+
+
+def _extruder_with_park_detector(status, active_extruder="extruder3"):
+    ext = _make_afc_extruder("extruder3")
+    ext.tc_unit_name = None
+    ext.park_detector_obj = MagicMock()
+    ext.park_detector_obj.get_park_detector_status.return_value = status
+    ext.printer = MagicMock()
+    ext.printer.lookup_object.return_value.get_extruder.return_value.name = active_extruder
+    return ext
+
+
+class TestGrippedContactUnread:
+    def test_gripped_with_both_pins_clear_on_the_active_head_is_accepted(self):
+        ext = _extruder_with_park_detector(_park_status())
+        assert ext.on_shuttle() is True
+        ext.printer.lookup_object.assert_called_once_with("toolhead")
+
+    def test_not_gripped_is_not_on_the_shuttle(self):
+        ext = _extruder_with_park_detector(_park_status(grab=False))
+        assert ext.on_shuttle() is False
+
+    def test_reading_parked_is_not_on_the_shuttle(self):
+        ext = _extruder_with_park_detector(_park_status(state="PARKED", park=True))
+        assert ext.on_shuttle() is False
+
+    def test_a_park_pin_alone_blocks_the_accept(self):
+        ext = _extruder_with_park_detector(_park_status(park=True, active=False))
+        assert ext._gripped_contact_unread(_park_status(park=True, active=False)) is False
+
+    def test_an_active_pin_alone_blocks_the_accept(self):
+        status = _park_status(park=False, active=True)
+        ext = _extruder_with_park_detector(status)
+        assert ext._gripped_contact_unread(status) is False
+
+    def test_another_head_being_the_toolheads_extruder_is_not_accepted(self):
+        ext = _extruder_with_park_detector(_park_status(), active_extruder="extruder1")
+        assert ext.on_shuttle() is False
+
+    def test_a_status_without_the_pins_is_not_accepted(self):
+        ext = _extruder_with_park_detector({"state": "UNKNOWN"})
+        assert ext.on_shuttle() is False
+
+    def test_activate_does_not_look_at_the_toolhead(self):
+        ext = _extruder_with_park_detector(_park_status(state="ACTIVATE", active=True))
+        assert ext.on_shuttle() is True
+        ext.printer.lookup_object.assert_not_called()
+
+
+class TestPickRetryCount:
+    def _make(self, status):
+        ext = _make_afc_extruder("extruder3")
+        ext.printer = MagicMock()
+        ext.reactor = MagicMock()
+        ext.reactor.monotonic.return_value = 42.0
+        ext.printer.lookup_object.return_value.get_status.return_value = status
+        return ext
+
+    def test_reads_the_printers_retry_count(self):
+        ext = self._make({"retry_count": 46})
+        assert ext.pick_retry_count() == 46
+        ext.printer.lookup_object.assert_called_once_with("extruder3", None)
+        ext.printer.lookup_object.return_value.get_status.assert_called_once_with(42.0)
+
+    def test_a_status_without_a_count_is_zero(self):
+        assert self._make({}).pick_retry_count() == 0
+
+    def test_a_printer_without_that_extruder_is_zero(self):
+        ext = self._make({"retry_count": 46})
+        ext.printer.lookup_object.return_value = None
+        assert ext.pick_retry_count() == 0

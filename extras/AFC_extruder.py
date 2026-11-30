@@ -1087,9 +1087,38 @@ class AFCExtruder:
         elif(self.park_detector_obj
              and hasattr(self.park_detector_obj, "get_park_detector_status")):
             status = self.park_detector_obj.get_park_detector_status()
-            return status.get('state') == 'ACTIVATE'
+            return (status.get('state') == 'ACTIVATE'
+                    or self._gripped_contact_unread(status))
         else:
             return False
+
+    def _gripped_contact_unread(self, status: dict) -> bool:
+        """
+        Check for a head the U1's firmware accepts after its pick retries: gripped by the
+        carriage (grab valid) while its park and active pins both read clear, with the toolhead's
+        extruder being this head. A head that is not gripped, or reads parked, is not accepted.
+
+        :param status: the park detector's status
+        :return bool: True if the head is gripped but its contact pin has not read
+        """
+        return (status.get('park_pin') is False
+                and status.get('active_pin') is False
+                and status.get('grab_valid_pin') is True
+                and self.printer.lookup_object('toolhead').get_extruder().name
+                    == self.th_extruder_name)
+
+    def pick_retry_count(self) -> int:
+        """
+        Read the printer's own lifetime count of forced re-picks for this head, kept by the U1's
+        extruder switch recorder and shown in the extruder's status.
+
+        :return int: retry count, 0 when the printer does not report one
+        """
+        printer_extruder = self.printer.lookup_object(self.th_extruder_name, None)
+        if printer_extruder is None:
+            return 0
+        status = printer_extruder.get_status(self.reactor.monotonic())
+        return int(status.get('retry_count', 0))
 
     def prep_on_shuttle_check(self, lane: AFCLane) -> str:
         """

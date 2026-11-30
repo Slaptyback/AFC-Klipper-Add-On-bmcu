@@ -1206,6 +1206,13 @@ class AFC_PrintFileMetaData:
                 temperature_list = self._metadata.get("nozzle_temp", [])
         return temperature_list
 
+    @property
+    def referenced_tools(self) -> List[int]:
+        """
+        :return List[int]: Tool numbers the file uses, from cached metadata, empty if not found
+        """
+        return list(self._metadata.get("referenced_tools") or [])
+
     def reset(self) -> None:
         """
         Clears cached filename and metadata, used when a print ends/is reset so

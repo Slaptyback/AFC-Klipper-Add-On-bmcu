@@ -884,3 +884,54 @@ class TestModuleImportGuard:
         assert str(exc_info.value).startswith(
             "Error trying to import AFC_lane, please rerun install-afc.sh"
         )
+
+
+# ── _wait_for_seat / the pick that does not read as seated ───────────────────
+
+class TestWaitForSeat:
+    def _make(self, readings):
+        tool = _make_toolchanger_for_tool_swap()
+        lane = _make_lane_for_tool_swap(extruder_name="extruder3")
+        lane.extruder_obj.on_shuttle = MagicMock(side_effect=list(readings))
+        tool.afc.reactor = MagicMock()
+        tool.afc.reactor.monotonic.return_value = 50.0
+        return tool, lane
+
+    def test_seated_on_the_first_read_does_not_wait(self):
+        tool, lane = self._make([True])
+        assert tool._wait_for_seat(lane) is True
+        tool.afc.reactor.pause.assert_not_called()
+        assert tool.logger.messages == []
+
+    def test_waits_until_the_detector_settles(self):
+        tool, lane = self._make([False, False, True])
+        assert tool._wait_for_seat(lane) is True
+        assert tool.afc.reactor.pause.call_args_list == [((50.2,),), ((50.2,),)]
+        assert tool.logger.messages == []
+
+    def test_never_seated_gives_up_and_logs(self):
+        tool, lane = self._make([False] * 11)
+        assert tool._wait_for_seat(lane) is False
+        assert tool.afc.reactor.pause.call_count == 10
+        assert tool.logger.messages == [
+            ("info", "extruder3 is not detected on the shuttle after the pick")]
+
+    def test_seat_after_the_last_wait_counts(self):
+        tool, lane = self._make([False] * 10 + [True])
+        assert tool._wait_for_seat(lane) is True
+        assert tool.logger.messages == []
+
+
+class TestToolSwapWaitsForSeat:
+    def test_swap_waits_before_activating_the_extruder(self):
+        tool = _make_toolchanger_for_tool_swap()
+        tool.function.get_current_extruder_obj.return_value = None
+        lane = _make_lane_for_tool_swap()
+        order = []
+        tool._wait_for_seat = MagicMock(side_effect=lambda l: order.append("wait"))
+        lane.activate_toolhead_extruder.side_effect = lambda: order.append("activate")
+        tool.afc.function._handle_activate_extruder.side_effect = (
+            lambda *a: order.append("handle"))
+        tool.tool_swap(lane)
+        tool._wait_for_seat.assert_called_once_with(lane)
+        assert order == ["activate", "wait", "handle"]

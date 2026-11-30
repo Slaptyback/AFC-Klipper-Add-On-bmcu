@@ -1401,6 +1401,33 @@ class TestAFCPrintFileMetaDataToolTemperatures:
         meta.query_filename("test.gcode")
         assert meta.tool_temperatures == []
 
+class TestAFCPrintFileMetaDataReferencedTools:
+    def test_referenced_tools_from_metadata(self):
+        meta, moonraker = _make_print_file_metadata()
+        _stub_get_file_metadata(moonraker, {"referenced_tools": [0, 2]})
+        meta.query_filename("test.gcode")
+        assert meta.referenced_tools == [0, 2]
+
+    def test_referenced_tools_empty_when_key_missing(self):
+        meta, moonraker = _make_print_file_metadata()
+        _stub_get_file_metadata(moonraker, {"filament_temps": [200]})
+        meta.query_filename("test.gcode")
+        assert meta.referenced_tools == []
+
+    def test_referenced_tools_empty_when_metadata_none(self):
+        meta, moonraker = _make_print_file_metadata()
+        _stub_get_file_metadata(moonraker, None)
+        meta.query_filename("test.gcode")
+        assert meta.referenced_tools == []
+
+    def test_referenced_tools_is_a_copy(self):
+        meta, moonraker = _make_print_file_metadata()
+        _stub_get_file_metadata(moonraker, {"referenced_tools": [1]})
+        meta.query_filename("test.gcode")
+        meta.referenced_tools.append(5)
+        assert meta.referenced_tools == [1]
+
+
 class TestAFCPrintFileMetaDataReset:
     def test_reset_clears_filename_and_metadata(self):
         meta, moonraker = _make_print_file_metadata()

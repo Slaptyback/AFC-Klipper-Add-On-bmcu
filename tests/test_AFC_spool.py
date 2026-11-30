@@ -2429,3 +2429,53 @@ class TestLoadConfig:
         load_config(config)
         assert printer._event_handlers.get("klippy:connect")
     
+
+class TestSyncSnapmakerSlots:
+    def _make(self, snapmaker=True):
+        spool = _make_spool()
+        spool.afc.snapmaker_printer = snapmaker
+        spool.set_snapmaker_filament_params = MagicMock()
+        return spool
+
+    @staticmethod
+    def _head(lane_loaded, lanes):
+        head = MagicMock()
+        head.lane_loaded = lane_loaded
+        head.lanes = lanes
+        return head
+
+    def test_not_a_snapmaker_writes_nothing(self):
+        spool = self._make(snapmaker=False)
+        lane = _make_lane("lane1")
+        lane.tool_loaded = True
+        spool.afc.tools = {"extruder": self._head("lane1", {"lane1": lane})}
+        spool.sync_snapmaker_slots()
+        spool.set_snapmaker_filament_params.assert_not_called()
+
+    def test_every_loaded_head_is_written(self):
+        spool = self._make()
+        lane1 = _make_lane("lane1")
+        lane1.tool_loaded = True
+        lane2 = _make_lane("lane2", "extruder1", 1)
+        lane2.tool_loaded = True
+        spool.afc.tools = {"extruder": self._head("lane1", {"lane1": lane1}),
+                           "extruder1": self._head("lane2", {"lane2": lane2})}
+        spool.sync_snapmaker_slots()
+        assert spool.set_snapmaker_filament_params.call_args_list == [
+            ((lane1,), {}), ((lane2,), {})]
+
+    def test_head_without_a_loaded_lane_is_skipped(self):
+        spool = self._make()
+        lane = _make_lane("lane1")
+        lane.tool_loaded = True
+        spool.afc.tools = {"extruder": self._head(None, {"lane1": lane})}
+        spool.sync_snapmaker_slots()
+        spool.set_snapmaker_filament_params.assert_not_called()
+
+    def test_lane_not_recorded_in_the_tool_is_skipped(self):
+        spool = self._make()
+        lane = _make_lane("lane1")
+        lane.tool_loaded = False
+        spool.afc.tools = {"extruder": self._head("lane1", {"lane1": lane})}
+        spool.sync_snapmaker_slots()
+        spool.set_snapmaker_filament_params.assert_not_called()

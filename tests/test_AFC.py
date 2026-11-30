@@ -130,6 +130,7 @@ def _make_afc():
     obj._var_write_thread_wait = True
     obj._var_write_thread = MagicMock()
     obj.function = MagicMock()
+    obj.spool = MagicMock()
     obj.gcode = MagicMock()
     obj.message_queue = []
     obj.current_loading = None
@@ -167,6 +168,9 @@ def _make_afc():
     obj.post_load_macro = None
     obj.afcDeltaTime = MagicMock()
     obj.toolhead = MagicMock()
+    obj.pick_retry_timer = None
+    obj.pick_retry_start = {}
+    obj.pick_retry_warning = 5
     obj.error = MagicMock()
     obj.print_tool_temperatures = []
     obj.print_data_metadata = None
@@ -1617,12 +1621,14 @@ class TestReplayFileLineOnResume:
     """Tests for afc._replay_file_line_on_resume."""
 
     @staticmethod
-    def _build(snapmaker=True, sdcard_present=True, from_file=True):
+    def _build(snapmaker=True, sdcard_present=True, from_file=True, in_print=True):
         from tests.conftest import MockConfig, MockLogger, MockPrinter
 
         printer = MockPrinter()
         obj = afc(MockConfig(name="AFC", printer=printer, values={}))
         obj.logger = MockLogger()
+        obj.function = MagicMock()
+        obj.function.in_print.return_value = in_print
         obj.snapmaker_printer = snapmaker
         sdcard = MagicMock()
         sdcard.file_position = 7693080
@@ -1653,6 +1659,12 @@ class TestReplayFileLineOnResume:
     def test_no_virtual_sdcard_does_not_log(self):
         obj, _ = self._build(sdcard_present=False)
         obj._replay_file_line_on_resume(False)
+        assert obj.logger.messages == []
+
+    def test_not_in_a_print_does_not_rewind(self):
+        obj, sdcard = self._build(in_print=False)
+        obj._replay_file_line_on_resume(False)
+        sdcard.set_file_position.assert_not_called()
         assert obj.logger.messages == []
 
     def test_command_not_from_file_does_not_rewind(self):
@@ -2042,10 +2054,10 @@ class TestChangeTool_ExceptionHandling:
         obj._replay_file_line_on_resume.assert_called_once_with(False)
         obj.error.AFC_error.assert_called_once_with(self.ERROR_MSG, pause=True)
 
-    def test_not_in_print_does_not_replay_line(self):
+    def test_not_in_print_does_not_pause(self):
         obj, cur_lane = self._make_replay_fixture(in_print=False)
         obj.CHANGE_TOOL(cur_lane)
-        obj._replay_file_line_on_resume.assert_not_called()
+        obj._replay_file_line_on_resume.assert_called_once_with(False)
         obj.error.AFC_error.assert_called_once_with(self.ERROR_MSG, pause=False)
 
     def test_infinite_runout_state_is_captured_before_status_changes(self):
@@ -2084,6 +2096,7 @@ class TestCmdChangeTool_NewExtruderTempParsing:
         obj.function.check_homed.return_value = True
         obj._check_bypass = MagicMock(return_value=False)
         lane = MagicMock()
+        lane.prep_failed = False
         obj.lanes["lane1"] = lane
         obj.tool_cmds["T0"] = "lane1"
         return obj
@@ -4754,6 +4767,30 @@ class TestUnloadSequenceUnitUnloadLane:
         assert len(sensor_moves) == 1
         afc.error.handle_lane_failure.assert_not_called()
 
+    def test_max_unload_attempts_above_one_sets_the_retract_count(self):
+        afc, lane, hub, extruder = self._make()
+        lane.unit_obj = MagicMock(spec=["lane_unloading"])
+        afc.tool_cut = False
+        afc.form_tip = False
+        afc.move_e_pos = MagicMock()
+        lane.disable_buffer = MagicMock()
+        lane.sync_to_extruder = MagicMock()
+        lane.select_lane = MagicMock()
+        lane.assisted_unload = False
+        lane.assist_move = MagicMock()
+        lane.extruder_obj.is_standalone.return_value = False
+        lane.tool_max_unload_attempts = 3
+        lane.get_toolhead_pre_sensor_state.return_value = True
+        extruder.tool_start = ""
+        extruder.tool_stn_unload = 5
+        extruder.tool_end_state = False
+
+        result = afc.unload_sequence(lane, hub, extruder)
+
+        assert result is False
+        sensor_moves = [c for c in afc.move_e_pos.call_args_list if c.args[2] == "Sensor move"]
+        assert len(sensor_moves) == 3
+
     def test_default_path_success_calls_lane_loaded_not_lane_tool_unloaded(self):
         """Covers the default toolhead-retract path all the way through to
         finalization, distinct from the early-failure variant above. Also
@@ -5693,3 +5730,467 @@ class TestAFCLedColorValidation:
     def test_valid_color_stored_on_attribute(self, option):
         obj = self._build({option: "0.2,0.4,0.6,0.8"})
         assert getattr(obj, self.OPTIONS[option]) == "0.2,0.4,0.6,0.8"
+
+
+# ── cmd_CHANGE_TOOL: refusals that rerun the T(n) line on resume ─────────────
+
+class TestCmdChangeTool_FailedChangeReplay:
+    """cmd_CHANGE_TOOL failures in a print rewind the file line, a refused lane pauses."""
+
+    def _make_afc_for_cmd(self, in_print=True, prep_failed=False):
+        obj = _make_afc()
+        obj.CHANGE_TOOL = MagicMock()
+        obj.error = MagicMock()
+        obj._replay_file_line_on_resume = MagicMock()
+        obj.function.check_homed.return_value = True
+        obj.function.in_print.return_value = in_print
+        obj._check_bypass = MagicMock(return_value=False)
+        lane = MagicMock()
+        lane.name = "V4"
+        lane.prep_failed = prep_failed
+        obj.lanes["V4"] = lane
+        obj.tool_cmds["T2"] = "V4"
+        return obj, lane
+
+    def test_lane_that_failed_prep_is_refused_in_a_print(self):
+        obj, lane = self._make_afc_for_cmd(prep_failed=True)
+        obj.cmd_CHANGE_TOOL(_build_gcmd({}, commandline="T2"))
+        obj.CHANGE_TOOL.assert_not_called()
+        obj._replay_file_line_on_resume.assert_called_once_with(False)
+        obj.error.AFC_error.assert_called_once_with(
+            "V4 failed its PREP check, so T2 cannot change to it. "
+            "Fix the lane and run PREP, then resume the print", pause=True)
+        assert obj.logger.messages == [("debug", "CHANGE_TOOL: cmd-T2")]
+
+    def test_lane_that_failed_prep_is_still_loaded_outside_a_print(self):
+        obj, lane = self._make_afc_for_cmd(in_print=False, prep_failed=True)
+        obj.cmd_CHANGE_TOOL(_build_gcmd({}, commandline="T2"))
+        obj.CHANGE_TOOL.assert_called_once_with(lane, None, new_extruder_temp=None,
+                                                gcmd=obj.CHANGE_TOOL.call_args.kwargs["gcmd"])
+        obj._replay_file_line_on_resume.assert_not_called()
+        obj.error.AFC_error.assert_not_called()
+
+    def test_lane_that_passed_prep_is_loaded_in_a_print(self):
+        obj, lane = self._make_afc_for_cmd()
+        obj.cmd_CHANGE_TOOL(_build_gcmd({}, commandline="T2"))
+        obj.CHANGE_TOOL.assert_called_once()
+        assert lane.current_map == "T2"
+        obj._replay_file_line_on_resume.assert_not_called()
+        obj.error.AFC_error.assert_not_called()
+
+    def test_unknown_command_rewinds_the_line(self):
+        obj, _ = self._make_afc_for_cmd()
+        obj.cmd_CHANGE_TOOL(_build_gcmd({"LANE": "ghost"}, commandline="CHANGE_TOOL LANE=ghost"))
+        obj._replay_file_line_on_resume.assert_called_once_with(False)
+        obj.error.AFC_error.assert_called_once_with(
+            "I did not understand the change -- CHANGE_TOOL LANE=GHOST", pause=True)
+
+    def test_command_without_a_lane_rewinds_the_line(self):
+        obj, _ = self._make_afc_for_cmd()
+        obj.tool_cmds["T5"] = "ghost"
+        obj.cmd_CHANGE_TOOL(_build_gcmd({}, commandline="T5"))
+        obj.CHANGE_TOOL.assert_not_called()
+        obj._replay_file_line_on_resume.assert_called_once_with(False)
+        obj.error.AFC_error.assert_called_once_with("Error trying to lookup lane for T5")
+
+
+# ── CHANGE_TOOL: every failure return in a print rewinds the line ────────────
+
+class TestChangeTool_FailureReplay:
+    def _make(self):
+        obj, cur_lane, old_lane = _make_afc_for_change_tool()
+        obj._replay_file_line_on_resume = MagicMock()
+        return obj, cur_lane, old_lane
+
+    def test_heat_failure_rewinds_then_hands_over_to_the_error_fix(self):
+        obj, cur_lane, _ = self._make()
+        obj._heat_next_extruder.return_value = None
+        calls = []
+        obj._replay_file_line_on_resume.side_effect = lambda runout: calls.append("replay")
+        obj.error.fix.side_effect = lambda *a: calls.append("fix")
+        obj.CHANGE_TOOL(cur_lane, new_extruder_temp=210.0)
+        assert calls == ["replay", "fix"]
+        obj._replay_file_line_on_resume.assert_called_once_with(False)
+        obj.error.fix.assert_called_once_with("Failed to select or heat next extruder", "lane2")
+
+    def test_unknown_current_lane_rewinds_the_line(self):
+        obj, cur_lane, _ = self._make()
+        obj.function.get_current_lane.return_value = "ghost"
+        obj.CHANGE_TOOL(cur_lane)
+        obj._replay_file_line_on_resume.assert_called_once_with(False)
+        obj.error.AFC_error.assert_called_once_with("ghost Unknown")
+        obj.TOOL_LOAD.assert_not_called()
+
+    def test_failed_unload_rewinds_the_line(self):
+        obj, cur_lane, old_lane = self._make()
+        obj.TOOL_UNLOAD.return_value = False
+        obj.CHANGE_TOOL(cur_lane)
+        obj._replay_file_line_on_resume.assert_called_once_with(False)
+        obj.error.fix.assert_called_once_with(" UNLOAD ERROR NOT CLEARED", old_lane)
+        obj.TOOL_LOAD.assert_not_called()
+
+    def test_failed_load_rewinds_the_line(self):
+        obj, cur_lane, _ = self._make()
+        obj.TOOL_LOAD.return_value = False
+        obj.CHANGE_TOOL(cur_lane)
+        obj._replay_file_line_on_resume.assert_called_once_with(False)
+        obj.afc_stats.increase_load_error_count.assert_called_once_with(obj)
+
+    def test_load_with_an_error_state_rewinds_the_line(self):
+        obj, cur_lane, _ = self._make()
+        obj.error_state = True
+        obj.CHANGE_TOOL(cur_lane)
+        obj._replay_file_line_on_resume.assert_called_once_with(False)
+
+    def test_successful_change_does_not_rewind(self):
+        obj, cur_lane, _ = self._make()
+        obj.CHANGE_TOOL(cur_lane)
+        obj._replay_file_line_on_resume.assert_not_called()
+        obj.afc_stats.increase_load_error_count.assert_not_called()
+
+    def test_runout_state_is_passed_to_the_rewind(self):
+        obj, cur_lane, _ = self._make()
+        cur_lane.status = AFCLaneState.INFINITE_RUNOUT
+        obj.TOOL_LOAD.return_value = False
+        obj.CHANGE_TOOL(cur_lane)
+        obj._replay_file_line_on_resume.assert_called_once_with(True)
+
+
+# ── _check_print_lanes / _finish_print_start ─────────────────────────────────
+
+class TestCheckPrintLanes:
+    def _make(self, referenced=None, prep_failed=False, prep_done=True,
+              status=AFCLaneState.LOADED, registered=("T2",)):
+        obj = _make_afc()
+        obj.error = MagicMock()
+        obj.moonraker = MagicMock()
+        obj.print_data_metadata = MagicMock()
+        obj.print_data_metadata.referenced_tools = [2] if referenced is None else referenced
+        obj.function.registered_tool_cmds = set(registered)
+        lane = MagicMock()
+        lane.name = "V4"
+        lane.prep_failed = prep_failed
+        lane._afc_prep_done = prep_done
+        lane.status = status
+        obj.lanes["V4"] = lane
+        obj.tool_cmds["T2"] = "V4"
+        return obj, lane
+
+    def test_lane_that_is_ready_does_not_pause(self):
+        obj, _ = self._make()
+        obj._check_print_lanes()
+        obj.error.AFC_error.assert_not_called()
+
+    def test_tool_without_a_handler_pauses(self):
+        obj, _ = self._make(registered=())
+        obj._check_print_lanes()
+        obj.error.AFC_error.assert_called_once_with(
+            "Print needs lanes AFC cannot change to: T2 (V4) has no AFC handler", pause=True)
+
+    def test_tool_without_a_lane_pauses(self):
+        obj, _ = self._make(referenced=[2, 7])
+        obj._check_print_lanes()
+        obj.error.AFC_error.assert_called_once_with(
+            "Print needs lanes AFC cannot change to: T7 is not mapped to a lane", pause=True)
+
+    def test_lane_that_failed_prep_pauses_and_keeps_the_failure(self):
+        obj, lane = self._make(prep_failed=True)
+        obj._check_print_lanes()
+        obj.error.AFC_error.assert_called_once_with(
+            "Print needs lanes AFC cannot change to: V4 (T2) did not pass PREP", pause=True)
+        assert lane.prep_failed is True
+
+    def test_lane_without_a_finished_prep_pauses(self):
+        obj, _ = self._make(prep_done=False)
+        obj._check_print_lanes()
+        obj.error.AFC_error.assert_called_once_with(
+            "Print needs lanes AFC cannot change to: V4 (T2) did not pass PREP", pause=True)
+
+    def test_lane_in_error_pauses(self):
+        obj, _ = self._make(status=AFCLaneState.ERROR)
+        obj._check_print_lanes()
+        obj.error.AFC_error.assert_called_once_with(
+            "Print needs lanes AFC cannot change to: V4 (T2) is in error", pause=True)
+
+    def test_every_problem_is_named_in_one_message(self):
+        obj, _ = self._make(referenced=[2, 7], registered=())
+        obj._check_print_lanes()
+        obj.error.AFC_error.assert_called_once_with(
+            "Print needs lanes AFC cannot change to: T2 (V4) has no AFC handler; "
+            "T7 is not mapped to a lane", pause=True)
+
+    def test_without_the_files_tools_every_mapped_command_is_checked(self):
+        obj, _ = self._make(referenced=[], registered=())
+        obj._check_print_lanes()
+        obj.error.AFC_error.assert_called_once_with(
+            "Print needs lanes AFC cannot change to: T2 (V4) has no AFC handler", pause=True)
+
+    def test_without_moonraker_every_mapped_command_is_checked(self):
+        obj, _ = self._make(registered=())
+        obj.moonraker = None
+        obj._check_print_lanes()
+        obj.error.AFC_error.assert_called_once_with(
+            "Print needs lanes AFC cannot change to: T2 (V4) has no AFC handler", pause=True)
+
+    def test_without_metadata_every_mapped_command_is_checked(self):
+        obj, _ = self._make(registered=())
+        obj.print_data_metadata = None
+        obj._check_print_lanes()
+        obj.error.AFC_error.assert_called_once_with(
+            "Print needs lanes AFC cannot change to: T2 (V4) has no AFC handler", pause=True)
+
+
+class TestFinishPrintStartChecks:
+    def test_slots_are_written_again_and_the_lanes_checked(self):
+        obj = _make_afc()
+        obj.function.get_current_lane_obj.return_value = None
+        obj._check_print_lanes = MagicMock()
+        obj._start_pick_retry_watch = MagicMock()
+        calls = []
+        obj.spool.sync_snapmaker_slots.side_effect = lambda: calls.append("sync")
+        obj._check_print_lanes.side_effect = lambda: calls.append("check")
+        obj._start_pick_retry_watch.side_effect = lambda: calls.append("watch")
+        obj._finish_print_start()
+        assert calls == ["sync", "check", "watch"]
+
+
+# ── M104/M109 with a T(n) that has no lane ───────────────────────────────────
+
+class TestUnmappedTemperatureCommand:
+    def _make(self, in_print):
+        obj = _make_afc()
+        obj.error = MagicMock()
+        obj.function.in_print.return_value = in_print
+        obj.function.get_lane_by_map.return_value = None
+        obj.function.get_current_extruder_obj.return_value = None
+        return obj
+
+    def test_unmapped_tool_in_a_print_pauses(self):
+        obj = self._make(True)
+        obj.cmd_AFC_M109(_build_gcmd({"T": "5", "S": "220"}, commandline="M104 T5 S220"),
+                         wait=False)
+        obj.error.AFC_error.assert_called_once_with("extruder not configured for T5", pause=True)
+
+    def test_unmapped_tool_outside_a_print_only_reports(self):
+        obj = self._make(False)
+        obj.cmd_AFC_M109(_build_gcmd({"T": "5", "S": "220"}, commandline="M104 T5 S220"),
+                         wait=False)
+        obj.error.AFC_error.assert_called_once_with("extruder not configured for T5", pause=False)
+
+    def test_lane_without_an_extruder_in_a_print_pauses(self):
+        obj = self._make(True)
+        lane = MagicMock()
+        lane.extruder_obj = None
+        obj.function.get_lane_by_map.return_value = lane
+        obj.disable_ooze_check = True
+        obj.cmd_AFC_M109(_build_gcmd({"T": "2", "S": "220"}, commandline="M104 T2 S220"),
+                         wait=False)
+        obj.error.AFC_error.assert_called_once_with("extruder not configured for T2", pause=True)
+
+
+# ── A head that does not read as seated after a pick ─────────────────────────
+
+class TestToolUnloadHeadNotSeated:
+    def _make(self, in_print=True):
+        afc, lane, _ = TestToolUnloadDisplayStatusLifecycle()._make()
+        lane.extruder_obj.th_extruder_name = "extruder3"
+        lane.tool_swap = MagicMock()
+        afc.function.get_current_extruder.return_value = "extruder0"
+        afc.function.get_current_extruder_obj.return_value = None
+        afc.function.in_print.return_value = in_print
+        afc.error = MagicMock()
+        afc.unload_sequence = MagicMock(return_value=True)
+        return afc, lane
+
+    def test_pauses_with_an_error_naming_the_extruder(self):
+        afc, lane = self._make()
+        assert afc.TOOL_UNLOAD(lane, force_unload=False) is False
+        afc.error.AFC_error.assert_called_once_with(
+            "extruder3 is not detected on the shuttle after the pick, check that it is "
+            "seated and resume the print", pause=True)
+        afc.unload_sequence.assert_not_called()
+
+    def test_outside_a_print_does_not_pause(self):
+        afc, lane = self._make(in_print=False)
+        assert afc.TOOL_UNLOAD(lane, force_unload=False) is False
+        afc.error.AFC_error.assert_called_once_with(
+            "extruder3 is not detected on the shuttle after the pick, check that it is "
+            "seated and resume the print", pause=False)
+
+    def test_the_lane_record_is_untouched(self):
+        afc, lane = self._make()
+        lane.tool_loaded = True
+        afc.TOOL_UNLOAD(lane, force_unload=False)
+        assert lane.tool_loaded is True
+
+
+class TestHeadRecordedButUnseated:
+    def _make(self, tool_loaded=True, recorded="lane2", active="extruder1", seated=False):
+        obj, cur_lane, _ = _make_afc_for_change_tool()
+        cur_lane.tool_loaded = tool_loaded
+        cur_lane.extruder_obj.lane_loaded = recorded
+        cur_lane.extruder_obj.th_extruder_name = "extruder1"
+        cur_lane.extruder_obj.on_shuttle = MagicMock(return_value=seated)
+        obj.toolhead = MagicMock()
+        obj.toolhead.get_extruder.return_value.name = active
+        return obj, cur_lane
+
+    def test_recorded_active_and_unseated_is_true(self):
+        obj, lane = self._make()
+        assert obj._head_recorded_but_unseated(lane) is True
+
+    def test_a_lane_not_marked_tool_loaded_is_false(self):
+        obj, lane = self._make(tool_loaded=False)
+        assert obj._head_recorded_but_unseated(lane) is False
+
+    def test_a_head_recording_another_lane_is_false(self):
+        obj, lane = self._make(recorded="lane9")
+        assert obj._head_recorded_but_unseated(lane) is False
+
+    def test_a_head_that_is_not_the_active_one_is_false(self):
+        obj, lane = self._make(active="extruder0")
+        assert obj._head_recorded_but_unseated(lane) is False
+
+    def test_a_seated_head_is_false(self):
+        obj, lane = self._make(seated=True)
+        assert obj._head_recorded_but_unseated(lane) is False
+
+
+class TestChangeToolHeadRecordedButUnseated:
+    def _make(self, unseated=True, in_print=True):
+        obj, cur_lane, _ = _make_afc_for_change_tool()
+        obj._replay_file_line_on_resume = MagicMock()
+        obj._head_recorded_but_unseated = MagicMock(return_value=unseated)
+        obj.function.in_print.return_value = in_print
+        return obj, cur_lane
+
+    def test_resume_with_an_unseated_head_pauses_and_loads_nothing(self):
+        obj, cur_lane = self._make()
+        obj.function.get_current_lane.return_value = None
+        obj.CHANGE_TOOL(cur_lane)
+        obj._replay_file_line_on_resume.assert_called_once_with(False)
+        obj.error.AFC_error.assert_called_once_with(
+            "extruder1 holds lane2 but is not detected on the shuttle, check that it is "
+            "seated and resume the print", pause=True)
+        obj.TOOL_LOAD.assert_not_called()
+        obj.TOOL_UNLOAD.assert_not_called()
+        obj.save_pos.assert_not_called()
+        assert obj.in_toolchange is False
+
+    def test_outside_a_print_the_error_does_not_pause(self):
+        obj, cur_lane = self._make(in_print=False)
+        obj.function.get_current_lane.return_value = None
+        obj.CHANGE_TOOL(cur_lane)
+        assert obj.error.AFC_error.call_args.kwargs == {"pause": False}
+        obj.TOOL_LOAD.assert_not_called()
+
+    def test_a_seated_head_carries_on_with_the_change(self):
+        obj, cur_lane = self._make(unseated=False)
+        obj.CHANGE_TOOL(cur_lane)
+        obj.error.AFC_error.assert_not_called()
+        obj.TOOL_LOAD.assert_called_once()
+
+
+# ── Pick retries: counted over a print, warned at its end ────────────────────
+
+def _tool_with_retries(count):
+    tool = MagicMock()
+    tool.pick_retry_count.return_value = count
+    return tool
+
+
+class TestStartPickRetryWatch:
+    def test_records_each_count_and_starts_the_timer(self):
+        obj = _make_afc()
+        obj.tools = {"extruder": _tool_with_retries(17), "extruder3": _tool_with_retries(46)}
+        obj.reactor = MagicMock()
+        obj.reactor.monotonic.return_value = 100.0
+        obj._start_pick_retry_watch()
+        assert obj.pick_retry_start == {"extruder": 17, "extruder3": 46}
+        obj.reactor.register_timer.assert_called_once_with(obj._pick_retry_timer, 105.0)
+        assert obj.pick_retry_timer is obj.reactor.register_timer.return_value
+        obj.reactor.unregister_timer.assert_not_called()
+
+    def test_a_timer_of_the_last_print_is_removed_and_its_counts_dropped(self):
+        obj = _make_afc()
+        obj.reactor = MagicMock()
+        old_timer = object()
+        obj.pick_retry_timer = old_timer
+        obj.pick_retry_start = {"extruder3": 3}
+        obj.tools = {"extruder": _tool_with_retries(20)}
+        obj._start_pick_retry_watch()
+        obj.reactor.unregister_timer.assert_called_once_with(old_timer)
+        assert obj.pick_retry_start == {"extruder": 20}
+
+
+class TestPickRetryTimer:
+    def test_keeps_waiting_while_the_print_runs(self):
+        obj = _make_afc()
+        obj.function.in_print.return_value = True
+        obj._warn_pick_retries = MagicMock()
+        assert obj._pick_retry_timer(10.0) == 15.0
+        obj._warn_pick_retries.assert_not_called()
+
+    def test_warns_once_the_print_has_ended(self):
+        obj = _make_afc()
+        obj.function.in_print.return_value = False
+        obj._warn_pick_retries = MagicMock()
+        assert obj._pick_retry_timer(10.0) == obj.reactor.NEVER
+        obj._warn_pick_retries.assert_called_once_with()
+
+
+class TestWarnPickRetries:
+    def _make(self, start, now, limit=5):
+        obj = _make_afc()
+        obj.pick_retry_warning = limit
+        obj.pick_retry_start = dict(start)
+        obj.tools = {name: _tool_with_retries(count) for name, count in now.items()}
+        return obj
+
+    def test_exactly_the_limit_does_not_warn(self):
+        obj = self._make({"extruder3": 46}, {"extruder3": 51})
+        obj._warn_pick_retries()
+        assert obj.logger.messages == []
+        assert obj.pick_retry_start == {}
+
+    def test_one_over_the_limit_warns_naming_the_extruder_and_count(self):
+        obj = self._make({"extruder3": 46}, {"extruder3": 52})
+        obj._warn_pick_retries()
+        assert obj.logger.messages == [("warning",
+            "extruder3 needed 6 re-picks to make contact with the carriage. Check the pogo "
+            "pins and how the toolheads seat")]
+
+    def test_one_warning_names_every_extruder_over_the_limit(self):
+        obj = self._make({"extruder": 17, "extruder1": 0, "extruder3": 46},
+                         {"extruder": 25, "extruder1": 5, "extruder3": 52})
+        obj._warn_pick_retries()
+        assert obj.logger.messages == [("warning",
+            "extruder needed 8 re-picks to make contact with the carriage; extruder3 needed 6 "
+            "re-picks to make contact with the carriage. Check the pogo pins and how the "
+            "toolheads seat")]
+
+    def test_the_lifetime_count_alone_does_not_warn(self):
+        obj = self._make({"extruder3": 46}, {"extruder3": 46})
+        obj._warn_pick_retries()
+        assert obj.logger.messages == []
+
+    def test_the_limit_is_the_configured_one(self):
+        obj = self._make({"extruder3": 0}, {"extruder3": 3}, limit=2)
+        obj._warn_pick_retries()
+        assert len(obj.logger.messages) == 1
+        obj = self._make({"extruder3": 0}, {"extruder3": 2}, limit=2)
+        obj._warn_pick_retries()
+        assert obj.logger.messages == []
+
+    def test_an_extruder_without_a_start_count_counts_from_zero(self):
+        obj = self._make({}, {"extruder3": 6})
+        obj._warn_pick_retries()
+        assert len(obj.logger.messages) == 1
+
+    def test_counts_are_cleared_so_the_next_print_starts_over(self):
+        obj = self._make({"extruder3": 0}, {"extruder3": 9})
+        obj._warn_pick_retries()
+        assert obj.pick_retry_start == {}
+        obj.logger.messages.clear()
+        obj._warn_pick_retries()
+        assert len(obj.logger.messages) == 1  # a new start count is the way to reset

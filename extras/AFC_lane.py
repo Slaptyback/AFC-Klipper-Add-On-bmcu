@@ -265,6 +265,8 @@ class AFCLane:
         ppins          = self.printer.lookup_object('pins')
         # Defaulting to false so that extruder motors to not move until PREP has been called
         self._afc_prep_done = False
+        # True when the lane's PREP check failed, cleared by the next PREP that passes
+        self.prep_failed: bool = False
 
         if self.prep is not None:
             show_sensor = True
@@ -1155,8 +1157,13 @@ class AFCLane:
         # on print while lane is unloading
         self.afc.CHANGE_TOOL(change_lane, restore_pos=False)
 
-        # Only continue if a error did not happen
-        if not self.afc.error_state:
+        # Only continue if an error did not happen and the runout lane is the one loaded
+        if (not self.afc.error_state
+            and self.afc.current != change_lane.name):
+            message = (f"Infinite runout to {change_lane.name} did not load it, "
+                       "the print stays paused")
+            self.afc.error.AFC_error(message, pause=True)
+        elif not self.afc.error_state:
             try:
                 # Swap mapping with runout lane
                 self.afc.run_script(

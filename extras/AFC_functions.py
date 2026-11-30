@@ -126,6 +126,8 @@ class afcFunction:
         self.logger: AFC_logger
         self.mcu      = None
         self.next_cmd_time = 0.
+        # T(n) commands AFC has registered, so a later PREP registers only the missing ones
+        self.registered_tool_cmds: set[str] = set()
 
         self.show_macros = True
         self.cutter_calibration_active: bool = False
@@ -321,6 +323,7 @@ class afcFunction:
             else:
                 self.afc.gcode.register_command(tool_command, self.afc.cmd_CHANGE_TOOL,
                                                 desc=self.afc.cmd_CHANGE_TOOL_help)
+            self.registered_tool_cmds.add(tool_command)
         except Exception:
             self.logger.error((f"Error trying to map lane {lane_name} to {tool_command}, "
                                f"please make sure there are no macros already setup for {tool_command}"))
@@ -333,6 +336,9 @@ class afcFunction:
 
         Auto generated macro and manually assigned macro is then added to a dictionary to easily look up which lane
         to switch to when T(n) command is called.
+
+        A T(n) command AFC has already registered is not registered again, so this can run on
+        every PREP without renaming a command twice.
 
         :param cur_lane: Lane to assign auto generated T(n) macro
         """
@@ -369,6 +375,8 @@ class afcFunction:
             # Set first T(n) macro to current map if its not already set
             if not cur_lane.current_map:
                 cur_lane.current_map = map_str
+            if map_str in self.registered_tool_cmds:
+                continue
             rename_map = f"_{map_str}" if use_rename else ""
             self.register_tool_macro(cur_lane.name, map_str, rename_map)
 
@@ -674,8 +682,16 @@ class afcFunction:
         self.logger.debug("Activating extruder lane: {}".format(cur_lane_loaded.name if cur_lane_loaded else "None"))
 
         self.afc.spool.set_active_spool('')
+        # A head that does not read as seated yet still holds its recorded lane, leave that
+        # lane synced so the change can finish when the head reads as seated.
+        keep_lane = None
+        if cur_lane_loaded is None:
+            active_tool = self.afc.tools.get(self.afc.toolhead.get_extruder().name)
+            keep_lane = active_tool.lane_loaded if active_tool else None
         # Disable extruder steppers for non active lanes
         for key, obj in self.afc.lanes.items():
+            if key == keep_lane:
+                continue
             if cur_lane_loaded is None or key != cur_lane_loaded.name:
                 obj.do_enable(False)
                 obj.disable_buffer()

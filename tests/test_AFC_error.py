@@ -19,6 +19,7 @@ import configparser
 from unittest.mock import MagicMock, patch, call, PropertyMock
 import pytest
 
+from extras.AFC import State
 from extras.AFC_error import afcError, load_config
 
 
@@ -257,6 +258,7 @@ class TestPauseUserIntervention:
         afc.function.is_homed.return_value = False
         err.PauseUserIntervention("Some message")
         err.pause_print.assert_not_called()
+        assert afc.error_state is True
 
     def test_no_pause_when_already_paused(self):
         err, afc = _make_afc_error()
@@ -266,6 +268,20 @@ class TestPauseUserIntervention:
         afc.function.is_paused.return_value = True
         err.PauseUserIntervention("Some message")
         err.pause_print.assert_not_called()
+        # No second PAUSE, but the error stands so an infinite runout does not resume on
+        assert afc.error_state is True
+        assert afc.current_state == State.ERROR
+
+    def test_already_paused_without_a_pause_request_sets_no_error(self):
+        err, afc = _make_afc_error()
+        err.pause = False
+        err.pause_print = MagicMock()
+        afc.function.is_homed.return_value = True
+        afc.function.is_paused.return_value = True
+        err.PauseUserIntervention("Some message")
+        err.pause_print.assert_not_called()
+        assert afc.error_state is False
+        assert afc.current_state == State.IDLE
 
     def test_error_is_logged(self):
         err, afc = _make_afc_error()
@@ -279,6 +295,36 @@ class TestPauseUserIntervention:
 # ── pause_print ───────────────────────────────────────────────────────────────
 
 class TestPausePrint:
+    def test_snapmaker_outside_a_print_sets_the_error_but_sends_no_pause(self):
+        err, afc = _make_afc_error()
+        afc.snapmaker_printer = True
+        afc.function.in_print.return_value = False
+        afc.function.log_toolhead_pos = MagicMock()
+        afc.gcode.run_script_from_command = MagicMock()
+        err.pause_print()
+        afc.gcode.run_script_from_command.assert_not_called()
+        assert afc.error_state is True
+        assert err.logger.messages == [("debug", "Not printing, PAUSE not sent")]
+
+    def test_snapmaker_in_a_print_sends_the_pause(self):
+        err, afc = _make_afc_error()
+        afc.snapmaker_printer = True
+        afc.function.in_print.return_value = True
+        afc.function.log_toolhead_pos = MagicMock()
+        afc.gcode.run_script_from_command = MagicMock()
+        err.pause_print()
+        assert "PAUSE" in afc.gcode.run_script_from_command.call_args[0][0]
+        assert err.logger.messages == [("info", "PAUSING"), ("debug", "After User Pause")]
+
+    def test_other_printer_outside_a_print_still_sends_the_pause(self):
+        err, afc = _make_afc_error()
+        afc.snapmaker_printer = False
+        afc.function.in_print.return_value = False
+        afc.function.log_toolhead_pos = MagicMock()
+        afc.gcode.run_script_from_command = MagicMock()
+        err.pause_print()
+        assert "PAUSE" in afc.gcode.run_script_from_command.call_args[0][0]
+
     def test_pause_print_calls_gcode_pause(self):
         err, afc = _make_afc_error()
         err.set_error_state = MagicMock()
@@ -639,8 +685,32 @@ class TestToolHeadFix:
         lane.get_toolhead_pre_sensor_state.return_value = True
         lane.extruder_obj.lane_loaded = "lane1"
         lane.raw_load_state = True
-        err.ToolHeadFix(lane)
-        err.PauseUserIntervention.assert_called_with("no error detected")
+        err.pause = True
+        assert err.ToolHeadFix(lane) is True
+        err.PauseUserIntervention.assert_not_called()
+        assert err.pause is False
+        assert err.logger.messages == [("info", "lane1: no error detected in the toolhead")]
+
+    def test_no_error_leaves_the_lane_without_a_fault(self):
+        err, afc = _make_afc_error()
+        err.PauseUserIntervention = MagicMock()
+        lane = MagicMock()
+        lane.name = "lane1"
+        lane.get_toolhead_pre_sensor_state.return_value = True
+        lane.extruder_obj.lane_loaded = "lane1"
+        lane.raw_load_state = True
+        assert err.fix("toolhead", lane) is True
+        lane.unit_obj.lane_fault.assert_not_called()
+
+    def test_a_real_error_still_faults_the_lane(self):
+        err, afc = _make_afc_error()
+        err.PauseUserIntervention = MagicMock()
+        lane = MagicMock()
+        lane.name = "lane1"
+        lane.get_toolhead_pre_sensor_state.return_value = True
+        lane.extruder_obj.lane_loaded = "lane2"
+        assert err.fix("toolhead", lane) is False
+        lane.unit_obj.lane_fault.assert_called_once_with(lane)
 
     def test_toolhead_has_filament_wrong_lane_pauses(self):
         err, afc = _make_afc_error()
@@ -899,9 +969,37 @@ class TestToolHeadFix:
             mock_prop.return_value = True
             result = err.ToolHeadFix(lane)
         assert result is False
-        err.PauseUserIntervention.assert_not_called()
+        err.PauseUserIntervention.assert_called_once_with(
+            f"{lane.name} is recorded in the toolhead but its buffer shows no filament. "
+            "Check the PTFE and the lane, then run PREP")
         lane.move.assert_not_called()
         assert err.logger.messages == []
+
+    def test_toolhead_empty_buffer_without_lane_filament_also_reports(self):
+        from unittest.mock import PropertyMock
+        from tests.test_AFC_lane import _make_afc_lane
+        err, afc = _make_afc_error()
+        err.PauseUserIntervention = MagicMock()
+        lane = _make_afc_lane()
+        lane.extruder_obj.tool_start = "buffer"
+        lane.get_toolhead_pre_sensor_state.return_value = False
+        with patch.object(type(lane), "raw_load_state", new_callable=PropertyMock) as mock_prop:
+            mock_prop.return_value = False
+            assert err.ToolHeadFix(lane) is False
+        err.PauseUserIntervention.assert_called_once()
+
+    def test_toolhead_empty_other_head_without_lane_filament_stays_quiet(self):
+        from unittest.mock import PropertyMock
+        from tests.test_AFC_lane import _make_afc_lane
+        err, afc = _make_afc_error()
+        err.PauseUserIntervention = MagicMock()
+        lane = _make_afc_lane()
+        lane.extruder_obj.tool_start = "tool_start"
+        lane.get_toolhead_pre_sensor_state.return_value = False
+        with patch.object(type(lane), "raw_load_state", new_callable=PropertyMock) as mock_prop:
+            mock_prop.return_value = False
+            assert err.ToolHeadFix(lane) is False
+        err.PauseUserIntervention.assert_not_called()
 
 
 # ── cmd_AFC_RESUME ────────────────────────────────────────────────────────────

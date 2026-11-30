@@ -4472,7 +4472,7 @@ class TestAfcBMCUResumeFollow:
         rig = make_unit(monkeypatch, **kwargs)
         rig.afc.function.in_print.return_value = True
         _set_routes(rig, [ROUTE_LOADED] * 4)
-        _loaded_in_head(rig, "lane1")
+        _loaded_in_head(rig, "lane1").sensor = True
         _cleared(rig)
         return rig
 
@@ -4525,7 +4525,7 @@ class TestAfcBMCUResumeFollow:
     def test_uses_the_lanes_own_channel(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = self._ready(monkeypatch)
         rig.lane("lane1").tool_loaded = False
-        _loaded_in_head(rig, "lane3")
+        _loaded_in_head(rig, "lane3").sensor = True
         rig.unit._resume_follow(0.0)
         assert [item[3] for item in rig.wire.sent(MSG_SET_MOTION)] == [
             bytes([2, MOTION_ON_USE])]
@@ -4604,6 +4604,7 @@ class TestAfcBMCUResumeFollow:
         rig = self._ready(monkeypatch)
         rig.lane("lane2").extruder_obj = FakeExtruder(name="extruder1", lane_loaded="lane2")
         rig.lane("lane2").tool_loaded = True
+        rig.lane("lane2").sensor = True
         _set_routes(rig, [ROUTE_EMPTY, ROUTE_LOADED, ROUTE_LOADED, ROUTE_LOADED])
         rig.unit._resume_follow(0.0)
         assert rig.afc.error.AFC_error.call_count == 1
@@ -4617,6 +4618,7 @@ class TestAfcBMCUResumeFollow:
         rig = self._ready(monkeypatch)
         rig.lane("lane2").extruder_obj = FakeExtruder(name="extruder1", lane_loaded="lane2")
         rig.lane("lane2").tool_loaded = True
+        rig.lane("lane2").sensor = True
         conn = connection_of(rig)
         real = conn.set_motion
 
@@ -22948,3 +22950,108 @@ class TestAfcBMCUUnloadInnerStopped:
         rig.unit._conn = None
         assert rig.unit._unload_inner(rig.lane("lane1"), rig.extruder) is False
         assert rig.unit._idle_stopped == {"lane2"}
+
+
+class TestAfcBMCUResumeFollowFullCheck:
+    """The reconnect checks every lane and head, in a print or not."""
+
+    def _ready(self, monkeypatch: pytest.MonkeyPatch, in_print: bool = True) -> Any:
+        rig = make_unit(monkeypatch)
+        rig.afc.function.in_print.return_value = in_print
+        _set_routes(rig, [ROUTE_LOADED] * 4)
+        connection_of(rig).status["present"] = [1, 1, 1, 1]
+        _cleared(rig)
+        return rig
+
+    def test_outside_a_print_a_route_that_is_not_loaded_is_an_error_without_a_pause(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._ready(monkeypatch, in_print=False)
+        _loaded_in_head(rig, "lane1").sensor = True
+        _set_routes(rig, [ROUTE_EMPTY, ROUTE_LOADED, ROUTE_LOADED, ROUTE_LOADED])
+        rig.unit._resume_follow(0.0)
+        message = (f"BMCU {UNIT}: lane1 is loaded in its toolhead but channel 1 reads EMPTY "
+                   "after the reconnect, so the BMCU does not follow the extruder. Check the "
+                   "filament path before resuming.")
+        assert rig.afc.error.AFC_error.call_args_list == [((message,), {"pause": False})]
+        assert rig.wire.sent(MSG_SET_MOTION) == []
+
+    def test_outside_a_print_a_lane_in_the_head_is_left_as_it_is(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._ready(monkeypatch, in_print=False)
+        _loaded_in_head(rig, "lane1").sensor = True
+        rig.unit._resume_follow(0.0)
+        assert rig.afc.error.AFC_error.call_count == 0
+        assert rig.wire.sent(MSG_SET_MOTION) == []
+        assert rig.logger.messages == []
+
+    @pytest.mark.parametrize("in_print", [True, False])
+    def test_a_lane_in_the_head_that_the_sensor_reads_clear_is_reported(
+            self, monkeypatch: pytest.MonkeyPatch, in_print: bool) -> None:
+        rig = self._ready(monkeypatch, in_print=in_print)
+        _loaded_in_head(rig, "lane1").sensor = False
+        rig.unit._resume_follow(0.0)
+        message = (f"BMCU {UNIT}: lane1 is recorded in {rig.extruder.name} but the head's "
+                   "sensors read no filament after the reconnect. Check the filament path "
+                   "and run PREP.")
+        assert rig.afc.error.AFC_error.call_args_list == [((message,), {"pause": in_print})]
+        assert rig.wire.sent(MSG_SET_MOTION) == []
+
+    def test_a_head_that_reads_filament_with_no_lane_in_it_is_reported_once(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._ready(monkeypatch)
+        rig.extruder.lane_loaded = None
+        rig.lane("lane1").sensor = True
+        rig.lane("lane2").sensor = True
+        rig.unit._resume_follow(0.0)
+        message = (f"BMCU {UNIT}: {rig.extruder.name} reads filament after the reconnect "
+                   "while AFC has no lane loaded in it (lane1's channel holds filament). "
+                   "Check the filament path and run PREP.")
+        assert rig.afc.error.AFC_error.call_args_list == [((message,), {"pause": True})]
+
+    def test_a_head_that_reads_clear_with_no_lane_in_it_is_fine(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._ready(monkeypatch)
+        rig.extruder.lane_loaded = None
+        rig.unit._resume_follow(0.0)
+        assert rig.afc.error.AFC_error.call_count == 0
+
+    def test_a_head_that_reads_filament_but_has_a_lane_in_it_is_fine(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._ready(monkeypatch)
+        rig.extruder.lane_loaded = "lane2"
+        rig.lane("lane1").sensor = True
+        rig.unit._resume_follow(0.0)
+        assert rig.afc.error.AFC_error.call_count == 0
+
+    def test_a_head_that_reads_filament_without_a_channel_holding_it_is_fine(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._ready(monkeypatch)
+        connection_of(rig).status["present"] = [0, 0, 0, 0]
+        rig.extruder.lane_loaded = None
+        rig.lane("lane1").sensor = True
+        rig.unit._resume_follow(0.0)
+        assert rig.afc.error.AFC_error.call_count == 0
+
+    def test_a_head_without_a_presence_sensor_is_not_judged(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch, tool_start=None)
+        rig.afc.function.in_print.return_value = True
+        _set_routes(rig, [ROUTE_LOADED] * 4)
+        connection_of(rig).status["present"] = [1, 1, 1, 1]
+        _cleared(rig)
+        rig.extruder.lane_loaded = None
+        rig.lane("lane1").sensor = True
+        rig.unit._resume_follow(0.0)
+        assert rig.afc.error.AFC_error.call_count == 0
+
+    def test_a_problem_lane_does_not_stop_the_next_lane_following(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._ready(monkeypatch)
+        _loaded_in_head(rig, "lane1").sensor = False
+        rig.lane("lane2").extruder_obj = FakeExtruder(name="extruder1", lane_loaded="lane2")
+        rig.lane("lane2").tool_loaded = True
+        rig.lane("lane2").sensor = True
+        rig.unit._resume_follow(0.0)
+        assert rig.afc.error.AFC_error.call_count == 1
+        assert [item[3] for item in rig.wire.sent(MSG_SET_MOTION)] == [
+            bytes([1, MOTION_ON_USE])]
