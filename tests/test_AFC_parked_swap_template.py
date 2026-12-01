@@ -162,44 +162,32 @@ class TestTheModulePurgeHonoursTheLength:
         assert fileconfig.get("AFC_parked_swap", "purge_cmd").strip() == MODULE_PURGE
 
 
-# The unload macro: the stock U1 tip forming at AFC's temperature
+# The unload macro: upstream AFC's sequence, at AFC's temperature
 U1_UNLOAD = "SNAPMAKER_MOVE_THEN_UNLOAD"
 
 
-def _render_unload(with_stock_macro: bool) -> List[str]:
+def _render_unload() -> List[str]:
     """
-    Render the U1 unload macro on a printer that has, or lacks, the firmware's
-    CONTROL_RETRACT_ACTION.
+    Render the U1 unload macro.
 
-    :param with_stock_macro: whether the printer has that macro
-    :return list: the rendered lines, stripped, without the empty ones
+    :return list: the rendered lines, stripped, without the empty ones and the comments
     """
     env = jinja2.Environment("{%", "%}", "{", "}")
-    printer: Dict[str, Any] = {"toolhead": {"extruder": "extruder2"}}
-    if with_stock_macro:
-        printer["gcode_macro CONTROL_RETRACT_ACTION"] = {}
     text = str(env.from_string(_macro(U1_MACROS, U1_UNLOAD)).render(
-        {"printer": printer, "params": {}, "rawparams": ""}))
-    return [line.strip() for line in text.split("\n") if line.strip()]
+        {"printer": {}, "params": {}, "rawparams": ""}))
+    lines = [line.strip() for line in text.split("\n")]
+    return [line for line in lines if line and not line.startswith("#")]
 
 
 class TestSnapmakerMoveThenUnload:
-    def test_uses_the_firmwares_tip_forming_when_it_has_it(self) -> None:
-        assert _render_unload(True) == [
-            "MOVE_TO_DISCARD_FILAMENT_POSITION", "M83", "CONTROL_RETRACT_ACTION", "M400",
-            "M106 S255", "G4 P5000", "INNER_CUTOFF_BASE_DISCARD",
+    def test_forms_the_tip_once_with_upstreams_sequence(self) -> None:
+        assert _render_unload() == [
+            "MOVE_TO_DISCARD_FILAMENT_POSITION", "M83", "G1 E15 F400", "G1 E3 F1500",
+            "G1 E5 F600", "G1 E-27 F2700", "G1 E-5.5 F40", "G4 P3500", "G1 E-37.5 F1500",
+            "M400", "M106 S255", "G4 P1000", "INNER_CUTOFF_BASE_DISCARD",
             "INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=2",
             "INNER_DISCARD_FILAMENT_BASE_DISCARD", "M107"]
 
-    def test_falls_back_to_the_stock_sequence_without_it(self) -> None:
-        assert _render_unload(False) == [
-            "MOVE_TO_DISCARD_FILAMENT_POSITION", "M83", "G1 E57 F400", "G1 E3 F1500",
-            "G1 E-27 F2700", "G1 E-5.5 F40", "G1 E-37.5 F1500", "M400", "M106 S255",
-            "G4 P5000", "INNER_CUTOFF_BASE_DISCARD",
-            "INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=2",
-            "INNER_DISCARD_FILAMENT_BASE_DISCARD", "M107"]
-
-    @pytest.mark.parametrize("with_stock_macro", [True, False])
-    def test_sets_no_temperature_of_its_own(self, with_stock_macro: bool) -> None:
-        lines = _render_unload(with_stock_macro)
+    def test_sets_no_temperature_of_its_own(self) -> None:
+        lines = _render_unload()
         assert [line for line in lines if line.startswith(("M104", "M109"))] == []
