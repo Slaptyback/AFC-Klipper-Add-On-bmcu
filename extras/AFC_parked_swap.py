@@ -156,6 +156,7 @@ PULL_BACK_METHOD = "parked_swap_pull_back"
 FEED_METHOD = "parked_swap_feed"
 PRE_TIP_METHOD = "parked_swap_pre_tip"
 PRE_TIP_DOCKED_METHOD = "parked_swap_pre_tip_docked"
+CLEAR_HEAD_METHOD = "parked_swap_clear_head"
 ABORT_METHOD = "parked_swap_abort"
 ENGAGE_METHOD = "parked_swap_engage"
 TIME_BUDGET_METHOD = "parked_swap_time_budget"
@@ -2492,13 +2493,25 @@ class AFCParkedSwap:
                     afc.move_e_pos(extruder.tool_stn_unload * -1, extruder.tool_unload_speed,
                                    "Buffer Move")
             afc.function.log_toolhead_pos("Buffer move after ")
-        elif extruder.tool_stn_unload > 0:
-            # Step 5, AFC.py:2367-2372: tool_stn_unload with the lane synced
-            outgoing.sync_to_extruder()
-            with outgoing.assist_move(extruder.tool_unload_speed, True, outgoing.assisted_unload):
-                afc.move_e_pos(extruder.tool_stn_unload * -1, extruder.tool_unload_speed,
-                               "Parked swap STN unload", wait_tool=True)
-            afc.function.log_toolhead_pos("Parked swap STN unload after ")
+        else:
+            # Step 5. A unit whose own unload takes the filament out of this head another
+            # way than AFC's tool_stn_unload does it here as well (the BMCU on a U1 head).
+            cleared: Optional[Tuple[bool, str]] = None
+            clear_head = self._unit_method(outgoing.unit_obj, CLEAR_HEAD_METHOD)
+            if clear_head is not None:
+                cleared = clear_head(outgoing, extruder)
+            if cleared is not None:
+                ok, reason = cleared
+                if not ok:
+                    return reason
+            elif extruder.tool_stn_unload > 0:
+                # AFC.py:2367-2372: tool_stn_unload with the lane synced
+                outgoing.sync_to_extruder()
+                with outgoing.assist_move(extruder.tool_unload_speed, True,
+                                          outgoing.assisted_unload):
+                    afc.move_e_pos(extruder.tool_stn_unload * -1, extruder.tool_unload_speed,
+                                   "Parked swap STN unload", wait_tool=True)
+                afc.function.log_toolhead_pos("Parked swap STN unload after ")
         reason = self._clear_toolhead_sensor(outgoing, extruder)
         if reason:
             return reason
@@ -3988,7 +4001,10 @@ class AFCParkedSwap:
                 job.result = RESULT_OK
             if (not reason
                 and not afc.error_state):
-                afc.restore_pos()
+                # As AFC's own change: outside a print the toolhead stays where the load
+                # ended unless restore_position_outside_print asks for the move back
+                afc.restore_pos(move=bool(afc.restore_position_outside_print
+                                          or afc.function.in_print()))
                 total_time = afc.afcDeltaTime.log_total_time("Total change time:")
                 afc.afc_stats.average_toolchange_time.average_time(total_time)
                 afc.in_toolchange = False

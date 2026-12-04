@@ -20,7 +20,7 @@ stock `T<n>`.
 | Phase | When | What happens |
 |---|---|---|
 | Release | `CHANGE_TOOL_PARKED`, head still picked up | the tip is formed at the temperature the head already has, the filament is pulled out of the gears, the head sensor must read clear, the head is docked and the old lane is written out of it (see "AFC's state during a swap" below) |
-| Background | head docked, another head prints | the old lane is pulled back to its unit, then the new lane is fed to the docked head's sensor and left waiting there |
+| Background | head docked, another head prints | the old lane is pulled back (a BMCU lane to behind the merger, a ViViD lane behind its load switch), then the new lane is fed to the docked head's sensor and left waiting there |
 | Finish | `CHANGE_TOOL_PARKED_FINISH`, before the swap's own `T<n>` | waits for the background work, picks the head, has the unit take hold of the waiting lane, feeds the rest of the way to the nozzle, purges |
 
 The file keeps its ordinary `T<n>` after the finish command. After a finished
@@ -173,10 +173,28 @@ AFC's ordinary lane states.
 
 A unit can swap parked when it has the methods `parked_swap_pull_back` and
 `parked_swap_feed`. `parked_swap_pre_tip`, `parked_swap_pre_tip_docked`,
-`parked_swap_engage`, `parked_swap_abort`, `parked_swap_time_budget`,
+`parked_swap_clear_head`, `parked_swap_engage`, `parked_swap_abort`, `parked_swap_time_budget`,
 `parked_swap_gripped`, `parked_swap_refusal`, `parked_swap_feed_foreground`,
 `parked_swap_gear_follower`, `parked_swap_clear_advice` and `parked_swap_holds`
 are optional.
+`parked_swap_clear_head(lane, extruder)` runs in the release after the tip is
+formed, in place of the `tool_stn_unload` retract: the unit takes the filament
+out of the head as its own unload does and returns `(ok, reason)`, or `None`
+to leave the head to `tool_stn_unload`. The BMCU has it for a U1 head: the
+extruder pulls in 5 mm steps until the head's sensor reads clear, up to
+120 mm, the BMCU stops following, and when the sensor still reads then, the
+BMCU pulls the strand out of the head, also up to 120 mm. Only a sensor still
+reading after both fails the release. The head's sensor must read clear after
+either way.
+
+The BMCU pulls a lane back as its own unload rewinds it: to behind the
+merger, not to the unit. The length is the hub's `afc_bowden_length` plus its
+`hub_clear_move_dis`, less what the channel already moved past the head
+during the release, and the lane is recorded staged there. A pull that ends
+short came back to the channel's switch and the lane is recorded at the unit.
+The hub's `afc_unload_bowden_length` is not used. A lane a job fed to the
+head and that is pulled back again (no finish, another lane loads) is
+retracted the same way.
 `parked_swap_clear_advice(lane)` returns how to clear a lane a failed job left
 in the path, as a clause starting in lower case with no final period; the
 finish's message uses it instead of AFC's own advice.
@@ -651,8 +669,11 @@ the waiting lane holds the hub occupied, and the module pulls it back with
 the BMCU's pull-back before the stock change, as for a ViViD.
 
 - Before the tip is formed the BMCU gets the pull-back length of this unload
-  (the hub's `afc_unload_bowden_length`) and starts easing its buffer.
-- Docked, it waits for the buffer to sit away from its stops, pulls back,
+  (the retract to the merger: the hub's `afc_bowden_length` plus its
+  `hub_clear_move_dis`), its encoder is read, and it starts easing its buffer.
+- Docked, the channel is brought to rest and what it moved past the head
+  since the tip form comes off the length; it waits for the buffer to sit
+  away from its stops, pulls back to behind the merger,
   and checks that the filament is back at the channel switch and that the
   head's sensor reads clear before it marks the channel empty. The buffer
   resting on a stop is not read as a jam during this pull-back, because the

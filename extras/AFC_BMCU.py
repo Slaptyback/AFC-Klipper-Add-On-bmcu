@@ -2247,6 +2247,8 @@ class afcBMCU(afcUnit):
         # The pull-back length each prepared channel was given, kept in every RUNTIME_SYNC
         # this unit sends until the swap ends.
         self._parked_swap_lengths: Dict[int, float] = {}
+        # Channel -> its encoder reading, in metres, when a parked swap began its unload.
+        self._parked_swap_start_m: Dict[int, float] = {}
         self._parked_swap_aborted: set[int] = set()
         # What told a channel's parked swap method to stop, when it was not the swap itself.
         self._parked_swap_stop_cause: Dict[int, str] = {}
@@ -3756,7 +3758,8 @@ class afcBMCU(afcUnit):
         :param channel: 0-based channel
         :param millimeters: distance (clamped to the firmware's 10..2000)
         :param from_rest: True to bring a channel in BEFORE_PULL_BACK to rest first
-        :param pull_options: _pull_back's stop_when and limit_pct
+        :param pull_options: _pull_back's stop_when and limit_pct, and for a parked swap its
+            interrupt and allow_transient_buffer_extremes
         :return dict: _pull_back's result
         """
         distance = min(max(millimeters, PULL_MIN_MM), PULL_MAX_MM)
@@ -5495,7 +5498,8 @@ class afcBMCU(afcUnit):
         clear = float(getattr(hub, "hub_clear_move_dis", 0.0))
         return min(bowden + max(clear, 0.0), PULL_MAX_MM)
 
-    def _pull_to_merger(self, conn: BMCUConnection, lane: AFCLane) -> Tuple[Dict[str, Any], bool]:
+    def _pull_to_merger(self, conn: BMCUConnection, lane: AFCLane,
+                        **pull_options: Any) -> Tuple[Dict[str, Any], bool]:
         """
         Wait for the buffer, then pull a lane's tip back from the head to behind the merger
         (_merger_retract_mm). The caller commits the route. Nothing is fed afterwards: the tip
@@ -5505,6 +5509,8 @@ class afcBMCU(afcUnit):
 
         :param conn: the link
         :param lane: lane to pull back
+        :param pull_options: _pull_back's interrupt and allow_transient_buffer_extremes, for
+            a parked swap's pull-back; the interrupt also ends the wait for the buffer
         :return tuple: (_pull_back's result, True when the pull ran its whole length, so the
             tip rests behind the merger; False when it ended short, at the switch)
         :raises BMCUError: on a buffer at a stop, a jam, a timeout or a refusal
@@ -5521,8 +5527,8 @@ class afcBMCU(afcUnit):
             # Already behind the merger: nothing to pull.
             self._unload_past_head_mm.pop(channel, None)
             return {"buffer_pct": conn.channel_buffer_pct(channel), "encoder_mm": 0.0}, True
-        self._wait_unload_buffer_ready(conn, channel)
-        pulled = self._retract_distance(conn, channel, distance, from_rest=True)
+        self._wait_unload_buffer_ready(conn, channel, pull_options.get("interrupt"))
+        pulled = self._retract_distance(conn, channel, distance, from_rest=True, **pull_options)
         self._unload_past_head_mm.pop(channel, None)
         return pulled, pulled["encoder_mm"] >= distance - PULL_CONFIRM_MARGIN_MM
 
@@ -6324,6 +6330,7 @@ class afcBMCU(afcUnit):
         prepared = channel in self._parked_swap_tail
         self._parked_swap_tail.pop(channel, None)
         self._parked_swap_lengths.pop(channel, None)
+        self._parked_swap_start_m.pop(channel, None)
         # Also with the link down: the connection sends this payload when it reconnects.
         if self._conn is not None:
             self._conn.runtime_payload = self._runtime_payload()
@@ -6410,8 +6417,10 @@ class afcBMCU(afcUnit):
                              pause: bool = True) -> Tuple[bool, str]:
         """
         Put a channel in its state before the tip is formed: the sync held, the pull-back
-        length of this unload set on the BMCU, the buffer easing toward its pre-unload
-        target, and 0.2 s for that to start.
+        length of this unload set on the BMCU (the retract to the merger, _merger_retract_mm,
+        which is the most the BMCU pulls while it eases the buffer), the channel's encoder
+        read so the pull-back can take the unload's travel off its length, the buffer easing
+        toward its pre-unload target, and 0.2 s for that to start.
 
         :param conn: the link
         :param cur_lane: lane about to be unloaded
@@ -6436,9 +6445,14 @@ class afcBMCU(afcUnit):
                                 f"its switch, the tail of {cur_lane.name} has passed the BMCU "
                                 "(runout). The pull-back cannot be verified; check the "
                                 "filament path by hand afterwards.")
-        retract_mm = self._unload_length(cur_lane)
+        retract_mm = self._merger_retract_mm(cur_lane)
         self._parked_swap_tail[channel] = tail_present
         self._parked_swap_lengths[channel] = retract_mm
+        # As _unload_inner: nothing of an earlier unload's travel, and where this one starts.
+        self._unload_past_head_mm.pop(channel, None)
+        with contextlib.suppress(BMCUError):
+            conn.refresh()
+        self._parked_swap_start_m[channel] = conn.channel_meters(channel)
         # Every later restore (runtime_sync() with no payload) keeps this length too.
         conn.runtime_payload = self._runtime_payload()
         try:
@@ -6482,6 +6496,39 @@ class afcBMCU(afcUnit):
         """
         return self._parked_swap_pre_tip_steps(cur_lane, False)
 
+    def parked_swap_clear_head(self, cur_lane: AFCLane,
+                               cur_extruder: AFCExtruder) -> Optional[Tuple[bool, str]]:
+        """
+        Parked swap, foreground, after the tip is formed: take the filament out of a U1
+        head as this unit's own unload does (_unload_inner). The extruder pulls in short
+        steps until the head's sensor reads clear (_u1_assist_unload), not a fixed
+        tool_stn_unload after the tip form's own pull out. A sensor still reading then is
+        not a failed release yet: the strand is past the gears and the BMCU pulls it out
+        (_u1_pull_clear_head). The channel is brought to rest once the gears have let go, so
+        the BMCU does not go on pulling while the head docks.
+
+        :param cur_lane: lane being released
+        :param cur_extruder: the head it is loaded in
+        :return Optional[tuple]: None when the head is not a U1 head, so the parked swap
+            makes AFC's own tool_stn_unload; (True, "") once the sensor reads clear;
+            (False, reason) when the filament did not leave the head
+        """
+        if not self._is_u1_head(cur_extruder):
+            return None
+        conn = self._connected()
+        if conn is None:
+            return False, f"BMCU not connected ({self.serial_port})"
+        channel = self._channel(cur_lane)
+        cur_lane.unsync_to_extruder()
+        head_cleared = self._u1_assist_unload(cur_lane)
+        with contextlib.suppress(BMCUError):
+            self._end_unload_follow(conn, channel)
+        if not head_cleared:
+            message = self._u1_pull_clear_head(conn, cur_lane, channel)
+            if message is not None:
+                return False, message
+        return True, ""
+
     def _parked_swap_pre_tip_steps(self, cur_lane: AFCLane, pause: bool) -> Tuple[bool, str]:
         """
         The pre-tip of both parked_swap_pre_tip methods, undone again when it fails.
@@ -6505,8 +6552,9 @@ class afcBMCU(afcUnit):
     def parked_swap_pull_back(self, cur_lane: AFCLane, cur_extruder: AFCExtruder,
                               should_stop: Callable[[], bool]) -> Tuple[bool, str]:
         """
-        Parked swap, background: pull a lane back to its park point with its head docked.
-        The tip is formed and the filament is out of the gears when this starts. The
+        Parked swap, background: pull a lane back to behind the merger with its head
+        docked, as this unit's own unload rewinds it. The tip is formed and the filament is
+        out of the gears when this starts. The
         pull-back length is restored and the sync hold released on every way out.
 
         :param cur_lane: lane to pull back
@@ -6535,8 +6583,10 @@ class afcBMCU(afcUnit):
                                      cur_extruder: AFCExtruder, channel: int,
                                      stop: Callable[[], bool]) -> Tuple[bool, str]:
         """
-        The docked pull-back's steps: _unload_steps from its buffer check on, in the order
-        of BMCU-Klipper's background worker.
+        The docked pull-back's steps, in the order of BMCU-Klipper's background worker:
+        the retract to the merger of this unit's own unload (_unload_inner: the channel
+        brought to rest, the unload's travel taken off the length, _pull_to_merger), the
+        checks, the EMPTY commit and the record of where the tip rests (_record_park's).
 
         :param conn: the link
         :param cur_lane: lane to pull back
@@ -6559,15 +6609,15 @@ class afcBMCU(afcUnit):
             if stop():
                 return self._parked_swap_stopped(conn, channel)
         tail_present = self._parked_swap_tail.get(channel, True)
-        # _unload_steps' buffer check and pull-back (AFC_BMCU.py, _unload_steps), with the
-        # refresh and the cancel checks of manager.py:12983-13003 and the U1 pull-back
-        # wait of manager.py:13240-13248.
+        # _unload_inner's travel note and retract to the merger, with the cancel checks of
+        # manager.py:12983-13003 and the U1 pull-back wait of manager.py:13240-13248.
         try:
-            conn.refresh()
-            self._wait_unload_buffer_ready(conn, channel, stop)
+            self._note_unload_travel(conn, cur_extruder, channel,
+                                     self._parked_swap_start_m[channel])
             if stop():
                 return self._parked_swap_stopped(conn, channel)
-            pulled = self._pull_back(conn, channel, self.unload_timeout, stop, True)
+            pulled, staged = self._pull_to_merger(conn, cur_lane, interrupt=stop,
+                                                  allow_transient_buffer_extremes=True)
         except BMCUStoppedError:
             return False, self._parked_swap_stop_reason(channel)
         except BMCUError as e:
@@ -6603,9 +6653,12 @@ class afcBMCU(afcUnit):
         if conn.channel_route(channel) != ROUTE_EMPTY:
             return False, (f"BMCU did not mark channel {channel + 1} empty after the pull-back "
                            f"of {name}")
-        self._set_ready(cur_lane, False)
+        cur_lane.loaded_to_hub = True
+        self._set_strand(cur_lane, "staged" if staged else None)
         self._set_hub_state(cur_lane, False)
-        self.logger.info(f"BMCU parked swap: pulled {name} back {pulled['encoder_mm']:.0f}mm")
+        where = "behind the merger" if staged else "to its switch"
+        self.logger.info(f"BMCU parked swap: pulled {name} back {pulled['encoder_mm']:.0f}mm, "
+                         f"{where}")
         return True, ""
 
     def parked_swap_feed(self, cur_lane: AFCLane, cur_extruder: AFCExtruder,
@@ -7121,7 +7174,8 @@ class afcBMCU(afcUnit):
         Pull a prestaged lane back out of the head's tube so another lane can load, as
         BMCU-Klipper's _clear_prestage_locked does (manager.py:13534-13552): pull back,
         the head's sensor must read clear, mark the channel unloaded, the route must read
-        EMPTY. The pull-back runs over the lane's unload length.
+        EMPTY. The pull-back is the retract to the merger (_pull_to_merger), and the lane
+        is recorded staged there, or at the unit when the pull ended short at its switch.
 
         :param conn: the link
         :param channel: the prestaged channel
@@ -7143,14 +7197,11 @@ class afcBMCU(afcUnit):
             return (f"the BMCU took it up at {extruder.name}, so it may be in the gears, and "
                     "that head is not picked up")
         try:
-            conn.runtime_sync(self._runtime_payload((channel, self._unload_length(lane))))
-            try:
-                if back_out > 0:
-                    self._parked_swap_back_out(conn, lane, channel, record, back_out)
-                self._pull_back(conn, channel, self.unload_timeout, None, True)
-            finally:
-                with contextlib.suppress(BMCUError):
-                    conn.runtime_sync()
+            if back_out > 0:
+                self._parked_swap_back_out(conn, lane, channel, record, back_out)
+            self._unload_past_head_mm.pop(channel, None)
+            _pulled, staged = self._pull_to_merger(conn, lane,
+                                                   allow_transient_buffer_extremes=True)
             if (lane.extruder_obj.has_toolhead_sensor
                 and lane.get_toolhead_pre_sensor_state()):
                 return "the toolhead sensor still detects filament after the pull-back"
@@ -7162,7 +7213,8 @@ class afcBMCU(afcUnit):
         if conn.channel_route(channel) != ROUTE_EMPTY:
             return f"BMCU did not mark channel {channel + 1} empty"
         del self._parked_swap_prestaged[channel]
-        self._set_ready(lane, False)
+        lane.loaded_to_hub = True
+        self._set_strand(lane, "staged" if staged else None)
         self._set_hub_state(lane, False)
         self.logger.info(f"BMCU {self.name}: pulled back {lane.name}, which a parked swap had "
                          "fed to the toolhead")

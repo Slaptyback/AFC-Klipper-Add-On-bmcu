@@ -1109,6 +1109,8 @@ class FakeAFC:
         self.tools: Dict[str, Any] = {}
         self.tool_cmds: Dict[str, str] = {}
         self.snapmaker_printer = True
+        # AFC's default on a Snapmaker: outside a print the toolhead stays where a load ended
+        self.restore_position_outside_print = False
         self.in_toolchange = False
         self.position_saved = False
         self.can_save_pos = True
@@ -1187,11 +1189,15 @@ class FakeAFC:
             self.last_toolhead_position = list(self.gcode_move.last_position)
             self.last_toolhead_position[2] += self.toolhead_z_offset
 
-    def restore_pos(self) -> None:
+    def restore_pos(self, move_z_first: bool = True, move: bool = True) -> None:
         """
-        As afc.restore_pos.
+        As afc.restore_pos. A restore that leaves the toolhead where it is is recorded
+        with False.
+
+        :param move_z_first: as afc.restore_pos
+        :param move: False to restore the gcode state only
         """
-        self.events.append(("afc.restore_pos",))
+        self.events.append(("afc.restore_pos",) if move else ("afc.restore_pos", False))
         self.position_saved = False
 
     def save_vars(self) -> None:

@@ -93,6 +93,18 @@ def sync_with_pull_back(channel: int, millimeters: float) -> bytes:
                              (255, 255, 255))
 
 
+# The outgoing lane's retract to the merger on the wire, as the unit's own unload makes it:
+# the follower brought to rest, the retract's own length, the pull-back, the swap's length
+# back. MERGER_MM is the world's hub: 900 mm of bowden and the 30 mm clear move.
+MERGER_MM = 930.0
+PULL_TO_MERGER: List[Tuple[Any, ...]] = [
+    ("wire", "SET_MOTION", 0, MOTION_IDLE),
+    ("wire", "RUNTIME_SYNC"),
+    ("wire", "SET_MOTION", 0, MOTION_PULL_BACK),
+    ("wire", "RUNTIME_SYNC"),
+]
+
+
 class WorldWire(BmcuWire):
     """
     The fake firmware plus the one piece of the physical world both halves read: which
@@ -996,8 +1008,8 @@ class TestDockedHappyPath:
             ("gcode", "PARK_EXTRUDER2"),
             ("gcode", "M400"),
         ]
-        # The pull-back length of this unload: the hub's afc_unload_bowden_length
-        assert world.wire.runtime_payloads == [sync_with_pull_back(0, 1000.0)]
+        # The pull-back length of this unload: the retract to the merger
+        assert world.wire.runtime_payloads == [sync_with_pull_back(0, MERGER_MM)]
         # Out of the head in AFC's state from the dock on, half way until the pull-back
         assert lane_state(world.old) == (AFCLaneState.TOOL_UNLOADING, False, True, True, True)
         assert lane_state(world.new) == (AFCLaneState.LOADED, False, True, False, True)
@@ -1036,7 +1048,7 @@ class TestDockedHappyPath:
                                   "gear_fed": 0.0,
                                   "tip_form": "attached", "tip_form_time": 0.0}
         assert world.trace() == [
-            ("wire", "SET_MOTION", 0, MOTION_PULL_BACK),
+            *PULL_TO_MERGER,
             ("wire", "MARK_UNLOADED", 0),
             ("wire", "RUNTIME_SYNC"),
             # 900 mm from the hub plus bowden_overshoot 100, at the parked 63 %
@@ -1044,7 +1056,9 @@ class TestDockedHappyPath:
             ("wire", "ABORT_OP"),
             ("wire", "SET_MOTION", 1, MOTION_IDLE),
         ]
-        assert world.wire.runtime_payloads == [DEFAULT_SYNC]
+        # the retract's own length, the swap's again, then the standing lengths
+        assert world.wire.runtime_payloads == [sync_with_pull_back(0, MERGER_MM)] * 2 + [
+            DEFAULT_SYNC]
         # Design 5.2: nothing of the foreground was reached
         assert [event for event in world.events if event[0] in FOREGROUND_ONLY] == []
         assert world.gcode.scripts == []
@@ -1491,7 +1505,7 @@ class TestForwardHappyPath:
         world.run_background()
         assert world.status()["phase"] == "ready"
         assert world.trace() == [
-            ("wire", "SET_MOTION", 0, MOTION_PULL_BACK),
+            *PULL_TO_MERGER,
             ("wire", "MARK_UNLOADED", 0),
             ("wire", "RUNTIME_SYNC"),
         ]
@@ -1564,11 +1578,9 @@ class TestBackgroundPullBackFailure:
         assert [event for event in world.events if event[0] in FOREGROUND_ONLY] == []
         assert world.afc.error.lane_failures == []
         assert world.afc_globals() == (State.IDLE, None, False, True, False)
-        assert world.trace() == [
-            ("wire", "SET_MOTION", 0, MOTION_PULL_BACK),
-            ("wire", "RUNTIME_SYNC"),
-        ]
-        assert world.wire.runtime_payloads == [DEFAULT_SYNC]
+        assert world.trace() == [*PULL_TO_MERGER, ("wire", "RUNTIME_SYNC")]
+        assert world.wire.runtime_payloads == [sync_with_pull_back(0, MERGER_MM)] * 2 + [
+            DEFAULT_SYNC]
         assert world.wire.sent(MSG_MARK_UNLOADED) == []
         assert world.wire.sent(MSG_FEED_TO_CONTACT) == []
         # AFC has lane4 out of the head since the dock, half way: "Tool Unloading"
@@ -1627,7 +1639,7 @@ class TestBackgroundFeedFailure:
         assert world.afc.error.lane_failures == []
         assert world.afc_globals() == (State.IDLE, None, False, True, False)
         assert world.trace() == [
-            ("wire", "SET_MOTION", 0, MOTION_PULL_BACK),
+            *PULL_TO_MERGER,
             ("wire", "MARK_UNLOADED", 0),
             ("wire", "RUNTIME_SYNC"),
             ("wire", "FEED_TO_CONTACT", 1, 1000.0, 63),
@@ -1761,7 +1773,7 @@ class TestFallbackToTheStockLoad:
             ("afc.move_e_pos", 50.0, 25.0, "tool stn", False),
             ("lane.set_tool_loaded", "lane6", True),
         ]
-        assert world.wire.runtime_payloads == [sync_with_pull_back(1, 1000.0), DEFAULT_SYNC]
+        assert world.wire.runtime_payloads == [sync_with_pull_back(1, MERGER_MM), DEFAULT_SYNC]
         assert ("info", "BMCU BMCU_1: pulled back lane5, which a parked swap had fed to the "
                         "toolhead") in world.logger.messages
         assert world.unit._parked_swap_prestaged == {}
@@ -1794,11 +1806,12 @@ class TestStopsDuringThePullBack:
         # The channel was stopped where it was, its pull-back length put back, the hold
         # given back, and nothing was fed
         assert world.trace() == [
-            ("wire", "SET_MOTION", 0, MOTION_PULL_BACK),
+            *PULL_TO_MERGER[:3],
             ("wire", "SET_MOTION", 0, MOTION_IDLE),
             ("wire", "RUNTIME_SYNC"),
+            ("wire", "RUNTIME_SYNC"),
         ]
-        assert world.wire.runtime_payloads == [DEFAULT_SYNC]
+        assert world.wire.runtime_payloads == [sync_with_pull_back(0, MERGER_MM)] * 2 + [DEFAULT_SYNC]
         assert world.channel(0) == (ROUTE_LOADED, MOTION_IDLE)
         assert world.wire.sent(MSG_MARK_UNLOADED) == []
         assert world.wire.sent(MSG_FEED_TO_CONTACT) == []
@@ -1838,13 +1851,14 @@ class TestStopsDuringThePullBack:
             "tip_form": "attached", "tip_form_time": 0.0,
             "error": "pull-back of lane4: stopped by AFC_BMCU_STOP"}
         assert world.trace() == [
-            ("wire", "SET_MOTION", 0, MOTION_PULL_BACK),
+            *PULL_TO_MERGER[:3],
             ("wire", "STOP_ALL"),
             ("wire", "RESET_ERROR"),
             ("wire", "SET_MOTION", 0, MOTION_IDLE),
             ("wire", "RUNTIME_SYNC"),
+            ("wire", "RUNTIME_SYNC"),
         ]
-        assert world.wire.runtime_payloads == [DEFAULT_SYNC]
+        assert world.wire.runtime_payloads == [sync_with_pull_back(0, MERGER_MM)] * 2 + [DEFAULT_SYNC]
         assert world.channel(0) == (ROUTE_LOADED, MOTION_IDLE)
         assert world.wire.sent(MSG_MARK_UNLOADED) == []
         assert world.wire.sent(MSG_FEED_TO_CONTACT) == []

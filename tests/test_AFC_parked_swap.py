@@ -2237,6 +2237,44 @@ class TestReleaseSteps:
         assert rig.swap._release_steps(self.job(rig)) == ""
         assert rig.events == RELEASE_EVENTS[4:14] + RELEASE_EVENTS[19:27]
 
+    @staticmethod
+    def clear_head(rig: SwapRig, result: Any) -> None:
+        """
+        Give the rig's unit a `parked_swap_clear_head` that records its call.
+
+        :param rig: the rig
+        :param result: what the method returns
+        """
+        def method(lane: Any, extruder: Any) -> Any:
+            rig.events.append(("unit.clear_head", lane.name, extruder.name))
+            return result
+        rig.unit.parked_swap_clear_head = method  # type: ignore[attr-defined]
+
+    def test_a_unit_that_clears_the_head_itself_replaces_tool_stn_unload(self) -> None:
+        rig = make_swap()
+        self.clear_head(rig, (True, ""))
+        assert rig.swap._release_steps(self.job(rig)) == ""
+        assert rig.events == (RELEASE_EVENTS[4:14]
+                              + [("unit.clear_head", "lane4", "extruder2")]
+                              + RELEASE_EVENTS[19:27])
+
+    def test_a_unit_that_leaves_the_head_to_afc_gets_tool_stn_unload(self) -> None:
+        rig = make_swap()
+        self.clear_head(rig, None)
+        assert rig.swap._release_steps(self.job(rig)) == ""
+        assert rig.events == (RELEASE_EVENTS[4:14]
+                              + [("unit.clear_head", "lane4", "extruder2")]
+                              + RELEASE_EVENTS[14:27])
+
+    def test_a_unit_that_cannot_clear_the_head_stops_before_the_dock(self) -> None:
+        rig = make_swap()
+        self.clear_head(rig, (False, "the head sensor still reads filament"))
+        assert rig.swap._release_steps(self.job(rig)) == "the head sensor still reads filament"
+        assert rig.events == (RELEASE_EVENTS[4:14]
+                              + [("unit.clear_head", "lane4", "extruder2")])
+        assert rig.scripts() == []
+        assert (rig.extruder.lane_loaded, rig.old.tool_loaded) == ("lane4", True)
+
     def test_a_sensor_that_does_not_clear_stops_before_the_dock(self) -> None:
         rig = make_swap()
         rig.old.sensor = True
@@ -3447,6 +3485,32 @@ class TestFinishReady:
         assert rig.new.need_purge is False
         assert rig.afc.function.get_current_extruder() == "extruder2"
         assert_no_heater_write(rig)
+
+    def test_outside_a_print_the_toolhead_stays_where_the_load_ended(self) -> None:
+        rig = ready()
+        rig.afc.function.printing = False
+        rig.swap._finish_ready(finishing(rig), 20.0)
+        # AFC's default on a Snapmaker: the gcode state is restored, nothing moves back
+        assert ("afc.restore_pos", False) in rig.events
+        assert ("afc.restore_pos",) not in rig.events
+        assert rig.afc.position_saved is False
+        assert (rig.job().phase, rig.job().result) == ("done", "ok")
+
+    def test_outside_a_print_it_moves_back_when_asked_to(self) -> None:
+        rig = ready()
+        rig.afc.function.printing = False
+        rig.afc.restore_position_outside_print = True
+        rig.swap._finish_ready(finishing(rig), 20.0)
+        assert ("afc.restore_pos",) in rig.events
+        assert ("afc.restore_pos", False) not in rig.events
+
+    def test_in_a_print_it_always_moves_back(self) -> None:
+        rig = ready()
+        assert rig.afc.function.in_print() is True
+        assert rig.afc.restore_position_outside_print is False
+        rig.swap._finish_ready(finishing(rig), 20.0)
+        assert ("afc.restore_pos",) in rig.events
+        assert ("afc.restore_pos", False) not in rig.events
 
     def test_counts_the_change_when_the_print_has_a_change_count(self) -> None:
         rig = ready()

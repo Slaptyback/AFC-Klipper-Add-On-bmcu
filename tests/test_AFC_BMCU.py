@@ -11723,13 +11723,13 @@ class TestAfcBMCUHandCommandsDuringAParkedSwap:
         rig.wire.received.clear()
         rig.wire.runtime_payloads.clear()
         rig.unit.lane_move(lane, -10.0, None)
-        held = [1000.0, 200.0, 200.0, 200.0]
+        held = [930.0, 200.0, 200.0, 200.0]
         assert rig.wire.runtime_payloads == [
             rig.unit._runtime_payload((0, 10.0)),
             pack_runtime_sync(82, 80.0, 80.0, 12.0, 20000.0, 40, held, [120.0] * 4,
                               (255, 255, 255))]
         assert _motions(rig) == [bytes([0, MOTION_PULL_BACK])]
-        assert rig.unit._parked_swap_lengths == {0: 1000.0}
+        assert rig.unit._parked_swap_lengths == {0: 930.0}
         assert rig.logger.messages == []
 
     def test_a_move_of_a_waiting_prestage_is_refused(
@@ -11826,8 +11826,8 @@ class TestAfcBMCUHandCommandsDuringAParkedSwap:
         assert rig.unit.parked_swap_pre_tip_docked(lane, rig.extruder) == (True, "")
         rig.wire.runtime_payloads.clear()
         rig.unit.lane_move(rig.lane("lane2"), -40.0, None)
-        held = [1000.0, 200.0, 200.0, 200.0]
-        moving = [1000.0, 40.0, 200.0, 200.0]
+        held = [930.0, 200.0, 200.0, 200.0]
+        moving = [930.0, 40.0, 200.0, 200.0]
         assert rig.wire.runtime_payloads == [
             pack_runtime_sync(82, 80.0, 80.0, 12.0, 20000.0, 40, moving, [120.0] * 4,
                               (255, 255, 255)),
@@ -11853,8 +11853,8 @@ class TestAfcBMCUHandCommandsDuringAParkedSwap:
         rig.wire.pullback = {"polls": 2, "meters": 0.3, "present": 1}
         rig.wire.runtime_payloads.clear()
         assert rig.unit._unload_inner(other, rig.extruder) is True
-        held = [1000.0, 200.0, 200.0, 200.0]
-        both = [1000.0, 930.0, 200.0, 200.0]
+        held = [930.0, 200.0, 200.0, 200.0]
+        both = [930.0, 930.0, 200.0, 200.0]
         assert rig.wire.runtime_payloads == [
             pack_runtime_sync(82, 80.0, 80.0, 12.0, 20000.0, 40, both, [120.0] * 4,
                               (255, 255, 255)),
@@ -11867,8 +11867,10 @@ class TestAfcBMCUParkedSwapCleanup:
     def test_restores_the_length_and_releases(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         _pre_tipped(rig)
+        assert rig.unit._parked_swap_start_m == {0: 0.0}
         rig.unit._parked_swap_cleanup(connection_of(rig), 0)
         assert rig.wire.runtime_payloads == [default_runtime_payload()]
+        assert rig.unit._parked_swap_start_m == {}
         assert _hold_state(rig) == RELEASED
 
     def test_an_unprepared_channel_sends_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -11979,9 +11981,11 @@ class TestAfcBMCUParkedSwapPrepare:
         lane = _loaded_lane(rig, "lane2")
         start = rig.reactor.monotonic()
         assert rig.unit._parked_swap_prepare(connection_of(rig), lane, 1) == (True, "")
-        assert _types(rig) == [MSG_RUNTIME_SYNC, MSG_SET_MOTION]
-        # FakeHub: afc_unload_bowden_length is its 900 mm bowden plus 100
-        assert rig.wire.runtime_payloads == default_runtime_payload_for(1000.0, 1)
+        # the status first: the channel's encoder as the unload begins
+        assert _types(rig) == [MSG_GET_STATUS, MSG_RUNTIME_SYNC, MSG_SET_MOTION]
+        assert rig.unit._parked_swap_start_m == {1: 0.0}
+        # FakeHub: the retract to the merger is its 900 mm bowden plus the 30 mm clear move
+        assert rig.wire.runtime_payloads == default_runtime_payload_for(930.0, 1)
         assert _motions(rig) == [bytes([1, MOTION_BEFORE_PULL_BACK])]
         assert rig.reactor.pauses == [pytest.approx(start + 0.2)]
         assert _hold_state(rig) == (True, 1, {1}, {1: True}, set(), set())
@@ -11991,10 +11995,36 @@ class TestAfcBMCUParkedSwapPrepare:
         rig = make_unit(monkeypatch)
         lane = _loaded_lane(rig, "lane2")
         assert rig.unit._parked_swap_prepare(connection_of(rig), lane, 1, False) == (True, "")
-        assert _types(rig) == [MSG_RUNTIME_SYNC, MSG_SET_MOTION]
+        assert _types(rig) == [MSG_GET_STATUS, MSG_RUNTIME_SYNC, MSG_SET_MOTION]
         assert _motions(rig) == [bytes([1, MOTION_BEFORE_PULL_BACK])]
         assert rig.reactor.pauses == []
         assert _hold_state(rig) == (True, 1, {1}, {1: True}, set(), set())
+
+    def test_reads_the_encoder_and_drops_an_earlier_unloads_travel(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        lane = _loaded_lane(rig, "lane2")
+        rig.wire.meters[1] = 12.5
+        rig.unit._unload_past_head_mm[1] = 40.0
+        rig.unit._unload_past_head_mm[2] = 15.0
+        assert rig.unit._parked_swap_prepare(connection_of(rig), lane, 1) == (True, "")
+        assert rig.unit._parked_swap_start_m == {1: 12.5}
+        # only this channel's
+        assert rig.unit._unload_past_head_mm == {2: 15.0}
+
+    def test_a_status_that_does_not_come_leaves_the_last_encoder_reading(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        lane = _loaded_lane(rig, "lane2")
+        conn = connection_of(rig)
+        rig.wire.meters[1] = 3.0
+        conn.refresh()
+        rig.wire.meters[1] = 4.0
+        rig.wire.received.clear()
+        conn.refresh = Recorder(raises=BMCUTimeoutError("no status"))  # type: ignore[method-assign]
+        assert rig.unit._parked_swap_prepare(conn, lane, 1) == (True, "")
+        assert rig.unit._parked_swap_start_m == {1: 3.0}
+        assert _types(rig) == [MSG_RUNTIME_SYNC, MSG_SET_MOTION]
 
     def test_a_runout_tail_is_remembered_and_warned_about(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -12008,8 +12038,8 @@ class TestAfcBMCUParkedSwapPrepare:
                         "verified; check the filament path by hand afterwards.")]
 
     @pytest.mark.parametrize("refused, sent", [
-        (MSG_RUNTIME_SYNC, [MSG_RUNTIME_SYNC]),
-        (MSG_SET_MOTION, [MSG_RUNTIME_SYNC, MSG_SET_MOTION])])
+        (MSG_RUNTIME_SYNC, [MSG_GET_STATUS, MSG_RUNTIME_SYNC]),
+        (MSG_SET_MOTION, [MSG_GET_STATUS, MSG_RUNTIME_SYNC, MSG_SET_MOTION])])
     def test_refused(self, monkeypatch: pytest.MonkeyPatch, refused: int,
                      sent: List[int]) -> None:
         rig = make_unit(monkeypatch)
@@ -12031,7 +12061,7 @@ class TestAfcBMCUParkedSwapPreTip:
         lane = _loaded_lane(rig)
         rig.unit._parked_swap_aborted.add(0)
         assert rig.unit.parked_swap_pre_tip(lane, rig.extruder) == (True, "")
-        assert _types(rig) == [MSG_RUNTIME_SYNC, MSG_SET_MOTION]
+        assert _types(rig) == [MSG_GET_STATUS, MSG_RUNTIME_SYNC, MSG_SET_MOTION]
         assert _motions(rig) == [bytes([0, MOTION_BEFORE_PULL_BACK])]
         assert _hold_state(rig) == (True, 1, {0}, {0: True}, set(), set())
         # The foreground's work stays the foreground's.
@@ -12064,12 +12094,113 @@ class TestAfcBMCUParkedSwapPreTip:
         assert rig.unit.parked_swap_pre_tip(lane, rig.extruder) == (
             False, "BMCU could not prepare the unload for lane1: BMCU BMCU_1: command "
                    "rejected, error 7")
-        assert rig.wire.runtime_payloads == [rig.unit._runtime_payload((0, 1000.0)),
+        assert rig.wire.runtime_payloads == [rig.unit._runtime_payload((0, 930.0)),
                                              default_runtime_payload()]
         assert _hold_state(rig) == RELEASED
         assert rig.unit._prev_states_stale is True
         assert rig.errors() == []
 
+
+
+class TestAfcBMCUParkedSwapClearHead:
+    def test_another_head_is_left_to_the_parked_swap(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        lane = _loaded_lane(rig)
+        lane.sensor = True
+        assert rig.unit.parked_swap_clear_head(lane, rig.extruder) is None
+        assert rig.afc.move_e_pos.calls == []
+        assert lane.unsync_to_extruder.called is False
+        assert _motions(rig) == []
+        assert rig.logger.messages == []
+
+    def test_not_connected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch, connected=False)
+        rig.extruder.filament_sensor_name = "e0_filament"
+        lane = _loaded_lane(rig)
+        lane.sensor = True
+        assert rig.unit.parked_swap_clear_head(lane, rig.extruder) == (
+            False, "BMCU not connected (/dev/ttyACM0)")
+        assert rig.afc.move_e_pos.calls == []
+        assert lane.unsync_to_extruder.called is False
+
+    def test_the_extruder_assists_until_the_sensor_clears(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.extruder.filament_sensor_name = "e0_filament"
+        lane = _loaded_lane(rig)
+        lane.sensor_readings = [True, True, False]
+        assert rig.unit.parked_swap_clear_head(lane, rig.extruder) == (True, "")
+        assert lane.unsync_to_extruder.called is True
+        # Two steps of 5 mm at 600 mm/min, no fixed tool_stn_unload
+        assert rig.afc.move_e_pos.calls == [
+            ((-5.0, 10.0, "BMCU unload assist"), {"wait_tool": True})] * 2
+        # The BMCU is not asked to pull: the channel keeps the motion the pre-tip set
+        assert _motions(rig) == []
+        assert rig.logger.messages == [
+            ("info", "BMCU BMCU_1: lane1 cleared the head sensor after a 10.0mm assist")]
+
+    def test_the_follower_is_brought_to_rest_once_the_sensor_is_clear(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.extruder.filament_sensor_name = "e0_filament"
+        lane = _pre_tipped(rig)
+        lane.sensor_readings = [True, False]
+        assert rig.wire.motion[0] == MOTION_BEFORE_PULL_BACK
+        assert rig.unit.parked_swap_clear_head(lane, rig.extruder) == (True, "")
+        assert _motions(rig) == [bytes([0, MOTION_IDLE])]
+        assert rig.wire.motion[0] == MOTION_IDLE
+        # The swap's hold and its length are kept for the pull-back
+        assert _hold_state(rig) == (True, 1, {0}, {0: True}, set(), set())
+        assert rig.wire.runtime_payloads == []
+
+    def test_a_follower_that_cannot_be_read_does_not_fail_a_clear_head(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.extruder.filament_sensor_name = "e0_filament"
+        lane = _pre_tipped(rig)
+        lane.sensor_readings = [True, False]
+        connection_of(rig).refresh = Recorder(  # type: ignore[method-assign]
+            raises=BMCUTimeoutError("no status"))
+        assert rig.unit.parked_swap_clear_head(lane, rig.extruder) == (True, "")
+        assert _motions(rig) == []
+        assert rig.logger.messages == [
+            ("info", "BMCU BMCU_1: lane1 cleared the head sensor after a 5.0mm assist")]
+
+    def test_the_bmcu_pulls_out_what_the_assist_left(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.extruder.filament_sensor_name = "e0_filament"
+        rig.wire.pullback = None
+        lane = _loaded_lane(rig)
+        # 25 readings of the assist (one before it, one after each of 24 steps), then the
+        # pull-back's
+        lane.sensor_readings = [True] * 26 + [False, False]
+        assert rig.unit.parked_swap_clear_head(lane, rig.extruder) == (True, "")
+        assert len(rig.afc.move_e_pos.calls) == 24
+        assert _motions(rig)[0] == bytes([0, MOTION_PULL_BACK])
+        assert _last_motion(rig) == bytes([0, MOTION_IDLE])
+        assert rig.logger.messages == [
+            ("info", "BMCU BMCU_1: the U1 toolhead still detects filament of lane1 after a "
+                     "120.0mm assist, the BMCU pulls it out of the head"),
+            ("info", "BMCU BMCU_1: lane1 cleared the head sensor after a 0mm pull-back")]
+
+    def test_a_sensor_still_reading_after_the_bmcus_pull_fails(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.extruder.filament_sensor_name = "e0_filament"
+        rig.wire.pullback = {"polls": 2, "meters": 0.12, "present": None}
+        lane = _loaded_lane(rig)
+        lane.sensor = True
+        assert rig.unit.parked_swap_clear_head(lane, rig.extruder) == (
+            False, "BMCU BMCU_1: the head sensor still reads filament after a 120mm pull-back "
+                   "of lane1 that met no resistance. The filament did not leave the head, or "
+                   "a piece of it is left at the sensor: check the head, then unload lane1 "
+                   "again")
+        assert len(rig.afc.move_e_pos.calls) == 24
+        assert rig.logger.messages == [
+            ("info", "BMCU BMCU_1: the U1 toolhead still detects filament of lane1 after a "
+                     "120.0mm assist, the BMCU pulls it out of the head")]
 
 
 class TestAfcBMCUParkedSwapPreTipDocked:
@@ -12080,8 +12211,8 @@ class TestAfcBMCUParkedSwapPreTipDocked:
         rig.unit._parked_swap_aborted.add(0)
         rig.unit._parked_swap_prestaged[0] = {"lane": "lane1"}
         assert rig.unit.parked_swap_pre_tip_docked(lane, rig.extruder) == (True, "")
-        assert _types(rig) == [MSG_RUNTIME_SYNC, MSG_SET_MOTION]
-        assert rig.wire.runtime_payloads == default_runtime_payload_for(1000.0, 0)
+        assert _types(rig) == [MSG_GET_STATUS, MSG_RUNTIME_SYNC, MSG_SET_MOTION]
+        assert rig.wire.runtime_payloads == default_runtime_payload_for(930.0, 0)
         assert _motions(rig) == [bytes([0, MOTION_BEFORE_PULL_BACK])]
         assert rig.reactor.pauses == []
         assert _hold_state(rig) == (True, 1, {0}, {0: True}, set(), set())
@@ -12104,7 +12235,7 @@ class TestAfcBMCUParkedSwapPreTipDocked:
         assert rig.unit.parked_swap_pre_tip_docked(lane, rig.extruder) == (
             False, "BMCU could not prepare the unload for lane1: BMCU BMCU_1: command "
                    "rejected, error 7")
-        assert rig.wire.runtime_payloads == [rig.unit._runtime_payload((0, 1000.0)),
+        assert rig.wire.runtime_payloads == [rig.unit._runtime_payload((0, 930.0)),
                                              default_runtime_payload()]
         assert (_hold_state(rig), rig.reactor.pauses) == (RELEASED, [])
 
@@ -12160,12 +12291,23 @@ class TestAfcBMCUDockedTipForm:
         self._docked_retract(rig, lane, 0.075)
         rig.wire.pullback = {"polls": 2, "meters": 0.9, "present": None}
         assert rig.unit.parked_swap_pull_back(lane, rig.extruder, StopScript()) == (True, "")
-        # The same temporary length is used, set once at the pre-tip and restored at the end.
-        assert rig.wire.runtime_payloads == [default_runtime_payload()]
-        # The pull-back goes straight from BEFORE_PULL_BACK to PULL_BACK, as in _unload_steps.
-        assert _motions(rig) == [bytes([0, MOTION_PULL_BACK])]
-        # Its own count starts after a fresh status, so the docked retract is not in it.
-        assert rig.logger.messages == [("info", "BMCU parked swap: pulled lane1 back 900mm")]
+        # The channel moved 75 mm with the retract, 3 mm more than the head's tool_stn of
+        # 72 mm: those 3 mm come off the 930 mm to the merger. Then the swap's length, and
+        # the standing lengths at the end.
+        assert rig.wire.runtime_payloads == (
+            default_runtime_payload_for(927.0, 0) + default_runtime_payload_for(930.0, 0)
+            + [default_runtime_payload()])
+        # The follower is brought to rest first, as in _unload_inner, so the pull-back
+        # counts its length from its own start.
+        assert _motions(rig) == [bytes([0, MOTION_IDLE]), bytes([0, MOTION_PULL_BACK])]
+        # 900 mm of the 927 mm asked for, more than the 20 mm margin short: at the switch.
+        assert rig.logger.messages == [
+            ("debug", "BMCU BMCU_1: channel 1 moved 75mm during the unload, tip 3mm behind "
+                      "the head"),
+            ("info", "BMCU BMCU_1: the unload left lane1 3mm behind the head, 927mm of the "
+                     "930mm to the merger are left"),
+            ("info", "BMCU parked swap: pulled lane1 back 900mm, to its switch")]
+        assert rig.unit._strand_of(lane) is None
         assert (rig.wire.route[0], _hold_state(rig)) == (ROUTE_EMPTY, RELEASED)
 
     def test_a_buffer_the_retract_left_on_a_stop_is_waited_for(
@@ -12288,18 +12430,26 @@ class TestAfcBMCUParkedSwapPullBack:
         # Held, prepared and running in every round of the pull-back's wait.
         assert len(seen) == 3
         assert seen == [(True, 1, {1}, {1: True}, {1}, set())] * 3
-        assert _types(rig) == [MSG_GET_STATUS, MSG_SET_MOTION, MSG_GET_STATUS, MSG_GET_STATUS,
-                               MSG_GET_STATUS, MSG_GET_STATUS, MSG_MARK_UNLOADED,
-                               MSG_GET_STATUS, MSG_RUNTIME_SYNC]
-        assert _motions(rig) == [bytes([1, MOTION_PULL_BACK])]
-        assert rig.wire.runtime_payloads == [default_runtime_payload()]
+        # The follower brought to rest and the travel read, the retract to the merger with
+        # its own length, the commit, the configured lengths again.
+        assert _types(rig) == (
+            [MSG_GET_STATUS] + IDLE_STOP + [MSG_GET_STATUS, MSG_GET_STATUS]
+            + [MSG_RUNTIME_SYNC, MSG_SET_MOTION, MSG_GET_STATUS, MSG_GET_STATUS,
+               MSG_GET_STATUS, MSG_RUNTIME_SYNC]
+            + [MSG_GET_STATUS, MSG_MARK_UNLOADED, MSG_GET_STATUS, MSG_RUNTIME_SYNC])
+        assert _motions(rig) == [bytes([1, MOTION_IDLE]), bytes([1, MOTION_PULL_BACK])]
+        # 900 mm of bowden and the hub's 30 mm clear move, then the standing lengths
+        assert rig.wire.runtime_payloads == (default_runtime_payload_for(930.0, 1) * 2
+                                             + [default_runtime_payload()])
         assert (rig.wire.route[1], rig.wire.motion[1]) == (ROUTE_EMPTY, MOTION_IDLE)
         # The hub signal follows AFC's state, which in this test still has the lane loaded.
-        assert (lane.loaded_to_hub, lane._load_state, rig.unit._is_staged(lane)) == (
-            True, True, False)
+        # The pull ran its whole length: the tip rests behind the merger, recorded staged.
+        assert (lane.loaded_to_hub, lane._load_state, rig.unit._strand_of(lane)) == (
+            True, True, "staged")
         assert _hold_state(rig) == RELEASED
         assert rig.unit._prev_states_stale is True
-        assert rig.logger.messages == [("info", "BMCU parked swap: pulled lane2 back 950mm")]
+        assert rig.logger.messages == [
+            ("info", "BMCU parked swap: pulled lane2 back 950mm, behind the merger")]
         # AFC's lane state and the toolhead are the job's, not the unit's.
         assert (lane.status, lane.tool_loaded, lane.current_led_state) == (None, True, "")
         assert lane.set_tool_unloaded.called is False
@@ -12329,7 +12479,7 @@ class TestAfcBMCUParkedSwapPullBack:
         rig.wire.pullback = {"polls": 1, "meters": 0.3, "present": 0}
         ok, reason = rig.unit.parked_swap_pull_back(lane, rig.extruder, StopScript())
         assert (ok, reason[:44]) == (False, "filament of lane1 did not return to BMCU cha")
-        assert rig.wire.runtime_payloads == [default_runtime_payload()]
+        assert rig.wire.runtime_payloads[-1] == default_runtime_payload()
         assert _hold_state(rig) == RELEASED
         assert rig.errors() == []
 
@@ -12347,7 +12497,7 @@ class TestAfcBMCUParkedSwapPullBack:
         assert rig.unit.parked_swap_pull_back(lane, rig.extruder, stop) == (False, "stopped")
         assert rig.wire.motion[0] == MOTION_IDLE
         assert rig.wire.sent(MSG_MARK_UNLOADED) == []
-        assert rig.wire.runtime_payloads == [default_runtime_payload()]
+        assert rig.wire.runtime_payloads[-1] == default_runtime_payload()
         assert _hold_state(rig) == RELEASED
 
     def test_a_foreground_operation_on_another_channel_does_not_release_the_hold(
@@ -12379,20 +12529,30 @@ class TestAfcBMCUParkedSwapPullBackSteps:
         lane = _pre_tipped(rig)
         stop = StopScript()
         assert self._run(rig, lane, stop) == (True, "")
-        assert _types(rig) == [MSG_GET_STATUS, MSG_SET_MOTION, MSG_GET_STATUS, MSG_GET_STATUS,
-                               MSG_MARK_UNLOADED, MSG_GET_STATUS]
-        assert _motions(rig) == [bytes([0, MOTION_PULL_BACK])]
+        assert _types(rig) == (
+            [MSG_GET_STATUS] + IDLE_STOP + [MSG_GET_STATUS, MSG_GET_STATUS]
+            + [MSG_RUNTIME_SYNC, MSG_SET_MOTION, MSG_GET_STATUS, MSG_RUNTIME_SYNC]
+            + [MSG_GET_STATUS, MSG_MARK_UNLOADED, MSG_GET_STATUS])
+        # the follower is brought to rest, so the pull-back's length is its own
+        assert _motions(rig) == [bytes([0, MOTION_IDLE]), bytes([0, MOTION_PULL_BACK])]
+        assert rig.wire.runtime_payloads == default_runtime_payload_for(930.0, 0) * 2
         assert rig.wire.route[0] == ROUTE_EMPTY
-        assert (lane.loaded_to_hub, lane._load_state, rig.unit._is_staged(lane)) == (
-            True, False, False)
-        # before the start, in the buffer wait, before the pull-back, in it, twice after
+        # The wire's 150 mm are well short of the 930 mm to the merger: the firmware ended
+        # the pull at the channel switch, so the lane is at the unit, with no record.
+        assert (lane.loaded_to_hub, lane._load_state, rig.unit._strand_of(lane)) == (
+            True, False, None)
+        # before the start, after the travel is read, in the buffer wait, in the
+        # pull-back, twice after
         assert stop.calls == 6
-        assert rig.logger.messages == [("info", "BMCU parked swap: pulled lane1 back 150mm")]
+        assert rig.logger.messages == [
+            ("info", "BMCU parked swap: pulled lane1 back 150mm, to its switch")]
 
     @pytest.mark.parametrize("call, motions, statuses", [
-        (1, [MOTION_IDLE], 2), (2, [MOTION_IDLE], 3), (3, [MOTION_IDLE], 3),
-        (4, [MOTION_PULL_BACK, MOTION_IDLE], 4), (5, [MOTION_PULL_BACK, MOTION_IDLE], 4),
-        (6, [MOTION_PULL_BACK, MOTION_IDLE], 5)])
+        (1, [MOTION_IDLE], 2), (2, [MOTION_IDLE, MOTION_IDLE], 6),
+        (3, [MOTION_IDLE, MOTION_IDLE], 6),
+        (4, [MOTION_IDLE, MOTION_PULL_BACK, MOTION_IDLE], 8),
+        (5, [MOTION_IDLE, MOTION_PULL_BACK, MOTION_IDLE], 8),
+        (6, [MOTION_IDLE, MOTION_PULL_BACK, MOTION_IDLE], 9)])
     def test_stop_at_each_check(self, monkeypatch: pytest.MonkeyPatch, call: int,
                                 motions: List[int], statuses: int) -> None:
         rig = make_unit(monkeypatch)
@@ -12417,7 +12577,8 @@ class TestAfcBMCUParkedSwapPullBackSteps:
         assert self._run(rig, lane, stop) == (False, "stopped")
         # five half-second rounds of the docked pull-back's wait ran before the stop
         assert rig.reactor.monotonic() == pytest.approx(start + 2.5)
-        assert _motions(rig) == [bytes([0, MOTION_PULL_BACK]), bytes([0, MOTION_IDLE])]
+        assert _motions(rig) == [bytes([0, MOTION_IDLE]), bytes([0, MOTION_PULL_BACK]),
+                                 bytes([0, MOTION_IDLE])]
         assert rig.wire.motion[0] == MOTION_IDLE
 
     def test_stop_inside_the_buffer_wait(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -12427,17 +12588,18 @@ class TestAfcBMCUParkedSwapPullBackSteps:
         stop = stop_at(5)
         start = rig.reactor.monotonic()
         assert self._run(rig, lane, stop) == (False, "stopped")
-        assert rig.reactor.monotonic() == pytest.approx(start + 0.3)
-        assert _motions(rig) == [bytes([0, MOTION_IDLE])]
+        # the third check inside the wait, two rounds of 0.1 s after its first
+        assert rig.reactor.monotonic() == pytest.approx(start + 0.2)
+        assert _motions(rig) == [bytes([0, MOTION_IDLE])] * 2
 
     def test_without_pre_tip_it_prepares_first(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         lane = _loaded_lane(rig)
         stop = StopScript()
         assert self._run(rig, lane, stop) == (True, "")
-        assert _types(rig)[:3] == [MSG_RUNTIME_SYNC, MSG_SET_MOTION, MSG_GET_STATUS]
-        assert rig.wire.runtime_payloads == default_runtime_payload_for(1000.0, 0)
-        assert _motions(rig) == [bytes([0, MOTION_BEFORE_PULL_BACK]),
+        assert _types(rig)[:3] == [MSG_GET_STATUS, MSG_RUNTIME_SYNC, MSG_SET_MOTION]
+        assert rig.wire.runtime_payloads == default_runtime_payload_for(930.0, 0) * 3
+        assert _motions(rig) == [bytes([0, MOTION_BEFORE_PULL_BACK]), bytes([0, MOTION_IDLE]),
                                  bytes([0, MOTION_PULL_BACK])]
         assert stop.calls == 7
         assert rig.unit._parked_swap_held == {0}
@@ -12458,7 +12620,7 @@ class TestAfcBMCUParkedSwapPullBackSteps:
         assert self._run(rig, lane) == (
             False, "BMCU could not prepare the unload for lane1: BMCU BMCU_1: command "
                    "rejected, error 35")
-        assert _types(rig) == [MSG_RUNTIME_SYNC] + IDLE_STOP
+        assert _types(rig) == [MSG_GET_STATUS, MSG_RUNTIME_SYNC] + IDLE_STOP
         assert rig.wire.motion[0] == MOTION_IDLE
 
     def test_first_refresh_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -12469,7 +12631,9 @@ class TestAfcBMCUParkedSwapPullBackSteps:
         assert self._run(rig, lane) == (False, "BMCU pull-back failed for lane1: no status")
         # The channel's own stop needs a status too, so every channel is stopped.
         assert _types(rig) == [MSG_STOP_ALL]
+        # The travel could not be read either: the retract would be its whole length.
         assert rig.logger.messages == [
+            ("debug", "BMCU BMCU_1: unload travel of channel 1 not measured: no status"),
             ("error", "BMCU BMCU_1: could not stop channel 1 (no status), stopping every "
                       "channel")]
 
@@ -12480,7 +12644,7 @@ class TestAfcBMCUParkedSwapPullBackSteps:
         assert self._run(rig, lane) == (
             False, "BMCU pull-back failed for lane1: BMCU BMCU_1: buffer stayed at 99% "
                    "before the pull-back")
-        assert _motions(rig) == [bytes([0, MOTION_IDLE])]
+        assert _motions(rig) == [bytes([0, MOTION_IDLE])] * 2
         assert rig.wire.motion[0] == MOTION_IDLE
 
     def test_a_pinned_buffer_is_not_a_jam_when_docked(
@@ -12490,7 +12654,9 @@ class TestAfcBMCUParkedSwapPullBackSteps:
         rig.wire.pullback = {"polls": 6, "meters": 0.95, "present": None}
         rig.wire.pullback_buffer = [50] + [99] * 5
         assert self._run(rig, lane) == (True, "")
-        assert rig.logger.messages == [("info", "BMCU parked swap: pulled lane1 back 950mm")]
+        assert rig.logger.messages == [
+            ("info", "BMCU parked swap: pulled lane1 back 950mm, behind the merger")]
+        assert rig.unit._strand_of(lane) == "staged"
 
     def test_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, values={"unload_timeout": 2.0})
@@ -12559,7 +12725,8 @@ class TestAfcBMCUParkedSwapPullBackSteps:
 
         def refresh() -> Dict[str, Any]:
             calls.append(1)
-            if len(calls) == 3:
+            # the first status after the pull-back restored the swap's length
+            if len(rig.wire.runtime_payloads) == 2:
                 raise BMCUTimeoutError("no status")
             return real()
         conn.refresh = refresh  # type: ignore[method-assign]
@@ -13727,13 +13894,17 @@ class TestAfcBMCUParkedSwapAbort:
             False, "stopped")
         # Up to the method's own wake-up the abort sent nothing and the hold stayed, also
         # through a foreground operation that began and ended meanwhile.
+        # The one length sent by then is the pull-back's own, as it began.
         assert seen == [("after abort", [], 1), ("in foreground", 2),
-                        ("after foreground", True, [])]
-        # Then the method stopped the channel and restored the length, once each.
+                        ("after foreground", True, default_runtime_payload_for(930.0, 0))]
+        # Then the method stopped the channel, the pull-back gave the swap's length back
+        # and the cleanup restored the standing lengths.
         sent = _types(rig)
-        assert sent[-4:] == IDLE_STOP + [MSG_RUNTIME_SYNC]
-        assert _motions(rig) == [bytes([0, MOTION_PULL_BACK]), bytes([0, MOTION_IDLE])]
-        assert rig.wire.runtime_payloads == [default_runtime_payload()]
+        assert sent[-5:] == IDLE_STOP + [MSG_RUNTIME_SYNC, MSG_RUNTIME_SYNC]
+        assert _motions(rig) == [bytes([0, MOTION_IDLE]), bytes([0, MOTION_PULL_BACK]),
+                                 bytes([0, MOTION_IDLE])]
+        assert rig.wire.runtime_payloads == (default_runtime_payload_for(930.0, 0) * 2
+                                             + [default_runtime_payload()])
         assert _hold_state(rig) == RELEASED
 
     def test_a_stale_stop_flag_is_cleared(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -13768,18 +13939,34 @@ class TestAfcBMCUParkedSwapClearPrestage:
         rig.wire.pullback_buffer = [99] * 3
         rig.wire.pullback = {"polls": 3, "meters": 0.9, "present": None}
         assert rig.unit._parked_swap_clear_prestage(connection_of(rig), 1) == ""
-        assert _types(rig) == [MSG_RUNTIME_SYNC, MSG_SET_MOTION, MSG_GET_STATUS, MSG_GET_STATUS,
-                               MSG_GET_STATUS, MSG_RUNTIME_SYNC, MSG_MARK_UNLOADED,
-                               MSG_GET_STATUS]
-        # over the lane's unload length, not the BMCU's standing 200 mm
-        assert rig.wire.runtime_payloads == [rig.unit._runtime_payload((1, 1000.0)),
+        assert _types(rig) == [MSG_GET_STATUS, MSG_RUNTIME_SYNC, MSG_SET_MOTION, MSG_GET_STATUS,
+                               MSG_GET_STATUS, MSG_GET_STATUS, MSG_RUNTIME_SYNC,
+                               MSG_MARK_UNLOADED, MSG_GET_STATUS]
+        # over the retract to the merger, not the BMCU's standing 200 mm
+        assert rig.wire.runtime_payloads == [rig.unit._runtime_payload((1, 930.0)),
                                              default_runtime_payload()]
         assert _motions(rig) == [bytes([1, MOTION_PULL_BACK])]
         assert rig.unit._parked_swap_prestaged == {}
-        assert (lane.loaded_to_hub, lane._load_state, rig.unit._is_staged(lane)) == (
-            True, False, False)
+        # 900 mm of 930 mm is more than the 20 mm margin short: back at the switch
+        assert (lane.loaded_to_hub, lane._load_state, rig.unit._strand_of(lane)) == (
+            True, False, None)
         assert rig.logger.messages == [("info", "BMCU BMCU_1: pulled back lane2, which a parked "
                                                 "swap had fed to the toolhead")]
+
+    def test_a_pull_of_the_whole_length_leaves_the_lane_staged(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        lane = _prestage(rig, "lane2")
+        lane.sensor_readings = [False]
+        rig.unit._unload_past_head_mm[1] = 400.0
+        rig.wire.pullback = {"polls": 3, "meters": 0.915, "present": None}
+        assert rig.unit._parked_swap_clear_prestage(connection_of(rig), 1) == ""
+        # An earlier unload's travel is not this pull's: the whole 930 mm are asked for,
+        # and 915 mm is within the 20 mm margin of them.
+        assert rig.wire.runtime_payloads == [rig.unit._runtime_payload((1, 930.0)),
+                                             default_runtime_payload()]
+        assert (lane.loaded_to_hub, rig.unit._strand_of(lane)) == (True, "staged")
+        assert rig.unit._unload_past_head_mm == {}
 
     def test_a_gripped_lane_is_backed_out_of_the_gears_first(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -13793,12 +13980,13 @@ class TestAfcBMCUParkedSwapClearPrestage:
         rig.wire.route[1] = ROUTE_LOADED
         rig.wire.motion[1] = MOTION_ON_USE
         assert rig.unit._parked_swap_clear_prestage(connection_of(rig), 1) == ""
-        assert _motions(rig) == [bytes([1, MOTION_BEFORE_PULL_BACK]),
+        # eased for the back out, brought to rest, then the retract to the merger
+        assert _motions(rig) == [bytes([1, MOTION_BEFORE_PULL_BACK]), bytes([1, MOTION_IDLE]),
                                  bytes([1, MOTION_PULL_BACK])]
         assert rig.afc.move_e_pos.calls == [
             ((-110.0, 25.0, "BMCU parked swap back out"), {"wait_tool": True})]
         assert (rig.wire.route[1], rig.unit._parked_swap_prestaged) == (ROUTE_EMPTY, {})
-        assert rig.wire.runtime_payloads == [rig.unit._runtime_payload((1, 1000.0)),
+        assert rig.wire.runtime_payloads == [rig.unit._runtime_payload((1, 930.0)),
                                              default_runtime_payload()]
 
     def test_a_lane_engaged_at_the_finish_is_backed_out_too(
@@ -13814,8 +14002,8 @@ class TestAfcBMCUParkedSwapClearPrestage:
         assert rig.unit._parked_swap_clear_prestage(connection_of(rig), 1) == ""
         assert rig.afc.move_e_pos.calls == [
             ((-110.0, 25.0, "BMCU parked swap back out"), {"wait_tool": True})]
-        assert _motions(rig)[-2:] == [bytes([1, MOTION_BEFORE_PULL_BACK]),
-                                      bytes([1, MOTION_PULL_BACK])]
+        assert _motions(rig)[-3:] == [bytes([1, MOTION_BEFORE_PULL_BACK]),
+                                      bytes([1, MOTION_IDLE]), bytes([1, MOTION_PULL_BACK])]
 
     def test_an_engaged_lane_needs_the_head_picked_up(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -13845,7 +14033,7 @@ class TestAfcBMCUParkedSwapClearPrestage:
         assert rig.unit._parked_swap_clear_prestage(connection_of(rig), 1) == ""
         assert rig.afc.move_e_pos.calls == []
 
-    def test_a_failed_back_out_restores_the_length_and_stops(
+    def test_a_failed_back_out_stops_with_the_lengths_untouched(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         rig.extruder.picked = True
@@ -13856,7 +14044,7 @@ class TestAfcBMCUParkedSwapClearPrestage:
         rig.wire.received.clear()
         assert rig.unit._parked_swap_clear_prestage(connection_of(rig), 1) == (
             "BMCU BMCU_1: buffer stayed at 99% before the pull-back")
-        assert rig.wire.runtime_payloads[-1] == default_runtime_payload()
+        assert rig.wire.runtime_payloads == []
         assert rig.wire.motion[1] == MOTION_IDLE
         assert bytes([1, MOTION_PULL_BACK]) not in _motions(rig)
 
