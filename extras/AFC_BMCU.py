@@ -148,11 +148,17 @@ U1_UNLOAD_ASSIST_MM = 120.0
 U1_UNLOAD_ASSIST_CHUNK_MM = 5.0
 U1_UNLOAD_ASSIST_FEED = 600.0
 U1_UNLOAD_ASSIST_SETTLE_S = 0.08
-# When the assist cannot clear the head sensor (the strand is past the gears, or a thin strand
-# holds the sensor), the BMCU pulls it out instead. Its buffer under the firmware's retract
-# limit (bmcu_protocol.cpp process_distance_op: below 5) means the filament is held: the
-# unload failed.
+# When the assist cannot clear the head sensor (the gears slip on the tip, the strand is past
+# them, or a thin strand holds the sensor), the BMCU and the extruder pull it out together:
+# the extruder retracts a chunk while the BMCU pulls the same length at the same speed, so
+# the gears never stand still against the pull. The extruder's move is queued first and
+# given a lead, so the BMCU does not pull against gears that have not started yet. The
+# BMCU's buffer under the firmware's retract limit (bmcu_protocol.cpp process_distance_op:
+# below 5) means the filament is held: the unload failed.
 U1_PULL_BUFFER_LIMIT_PCT = 5
+U1_SYNC_PULL_CHUNK_MM = 20.0
+U1_SYNC_PULL_SPEED = 12.0
+U1_SYNC_PULL_LEAD_S = 0.3
 # U1 head park and coil checks (SnapmakerU1Endpoint.wait_parked_for_prestage, load_ready).
 U1_PARK_POLL_S = 0.05
 U1_COIL_SETTLE_S = 0.1
@@ -2355,7 +2361,8 @@ class afcBMCU(afcUnit):
         self._conn = None
         self._join_unstaged_thread()
 
-    def _runtime_payload(self, retract_override: Optional[Tuple[int, float]] = None) -> bytes:
+    def _runtime_payload(self, retract_override: Optional[Tuple[int, float]] = None,
+                         pull_speed: Optional[float] = None) -> bytes:
         """
         The RUNTIME_SYNC payload for this unit's settings. A channel a parked swap prepared
         keeps the pull-back length it was given: RUNTIME_SYNC sets every channel's length at
@@ -2365,16 +2372,22 @@ class afcBMCU(afcUnit):
 
         :param retract_override: (channel, mm) to use for one channel's pull-back length
             instead of unload_retract
+        :param pull_speed: mm/s to pull back at over the whole length, with no slower end,
+            instead of pull_speed and pull_speed_end
         :return bytes: pack_runtime_sync result
         """
+        speed = self.pull_speed
+        speed_end = self.pull_speed_end
+        if pull_speed is not None:
+            speed = speed_end = pull_speed
         retract = [self.unload_retract] * CHANNELS
         for held_channel, held_mm in self._parked_swap_lengths.items():
             retract[held_channel] = held_mm
         if retract_override is not None:
             channel, millimeters = retract_override
             retract[channel] = millimeters
-        return pack_runtime_sync(self.load_pressure_pct, self.load_speed, self.pull_speed,
-                                 self.pull_speed_end, self.jam_timeout * 1000.0,
+        return pack_runtime_sync(self.load_pressure_pct, self.load_speed, speed,
+                                 speed_end, self.jam_timeout * 1000.0,
                                  self.before_pullback_target_pct, retract,
                                  [self.autoload_length] * CHANNELS, self._system_led_rgb)
 
@@ -3746,7 +3759,8 @@ class afcBMCU(afcUnit):
             reactor.pause(min(deadline, now + FEED_POLL_S))
 
     def _retract_distance(self, conn: BMCUConnection, channel: int, millimeters: float,
-                          from_rest: bool = False, **pull_options: Any) -> Dict[str, Any]:
+                          from_rest: bool = False, pull_speed: Optional[float] = None,
+                          **pull_options: Any) -> Dict[str, Any]:
         """
         Pull a channel back a set distance by running the pull-back with a temporary
         length, then restore the configured length. The firmware counts a pull-back that
@@ -3758,6 +3772,8 @@ class afcBMCU(afcUnit):
         :param channel: 0-based channel
         :param millimeters: distance (clamped to the firmware's 10..2000)
         :param from_rest: True to bring a channel in BEFORE_PULL_BACK to rest first
+        :param pull_speed: mm/s for this pull's whole length instead of the configured
+            speeds, which are restored with the length
         :param pull_options: _pull_back's stop_when and limit_pct, and for a parked swap its
             interrupt and allow_transient_buffer_extremes
         :return dict: _pull_back's result
@@ -3767,7 +3783,7 @@ class afcBMCU(afcUnit):
             conn.refresh()
             if conn.channel_motion(channel) == MOTION_BEFORE_PULL_BACK:
                 conn.stop_channel(channel)
-        conn.runtime_sync(self._runtime_payload((channel, distance)))
+        conn.runtime_sync(self._runtime_payload((channel, distance), pull_speed))
         try:
             return self._pull_back(conn, channel, self.unload_timeout, **pull_options)
         finally:
@@ -6077,8 +6093,8 @@ class afcBMCU(afcUnit):
         Unload transport, from the tip form to the filament out of the head. On a Snapmaker
         U1 head this is BMCU-Klipper's U1 fast unload: the toolhead assist until the head
         sensor clears, the head parked, then the BMCU's pull-back. When the assist cannot
-        clear the sensor, the BMCU pulls the filament out of the head first (see
-        _u1_pull_clear_head). With rewind_on_unload off it stops once the head is clear and
+        clear the sensor, the BMCU and the extruder pull the filament out of the head together
+        before the park (see _u1_pull_clear_head). With rewind_on_unload off it stops once the head is clear and
         the channel is marked unloaded, leaving the tip just out of the head (Unloaded). With
         it on, the tip is pulled back to behind the merger and recorded staged there.
 
@@ -6134,11 +6150,12 @@ class afcBMCU(afcUnit):
             with contextlib.suppress(BMCUError):
                 self._end_unload_follow(conn, channel)
             message = None
-            if self.u1_park_on_unload:
-                message = self._park_head(cur_extruder)
-            if (message is None
-                and not head_cleared):
+            # Before the park: the synced pull moves the extruder where the assist did.
+            if not head_cleared:
                 message = self._u1_pull_clear_head(conn, cur_lane, channel)
+            if (message is None
+                and self.u1_park_on_unload):
+                message = self._park_head(cur_extruder)
             if message is not None:
                 afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print())
                 return False
@@ -6503,7 +6520,7 @@ class afcBMCU(afcUnit):
         head as this unit's own unload does (_unload_inner). The extruder pulls in short
         steps until the head's sensor reads clear (_u1_assist_unload), not a fixed
         tool_stn_unload after the tip form's own pull out. A sensor still reading then is
-        not a failed release yet: the strand is past the gears and the BMCU pulls it out
+        not a failed release yet: the BMCU and the extruder pull it out together
         (_u1_pull_clear_head). The channel is brought to rest once the gears have let go, so
         the BMCU does not go on pulling while the head docks.
 
@@ -7408,8 +7425,10 @@ class afcBMCU(afcUnit):
         """
         Pull the filament out of a U1 head with the extruder in short steps until the head
         sensor reads clear, as BMCU-Klipper v1.1.1's SnapmakerU1Endpoint.assist_unload does.
-        A sensor still reading after the assist is not a failed unload here: the strand is
-        past the gears, which can no longer move it, and the BMCU pulls it out instead.
+        The BMCU only takes up the slack then (BEFORE_PULL_BACK holds its buffer), so gears
+        that slip on the tip move nothing. A sensor still reading after the assist is not a
+        failed unload here: the BMCU and the extruder pull it out together instead
+        (_u1_pull_clear_head).
 
         :param cur_lane: lane being unloaded
         :return bool: True once the sensor reads clear, False when it still reads filament
@@ -7427,8 +7446,8 @@ class afcBMCU(afcUnit):
             detected = bool(cur_lane.get_toolhead_pre_sensor_state())
         if detected:
             self.logger.info(f"BMCU {self.name}: the U1 toolhead still detects filament of "
-                             f"{cur_lane.name} after a {moved:.1f}mm assist, the BMCU pulls it "
-                             "out of the head")
+                             f"{cur_lane.name} after a {moved:.1f}mm assist, the BMCU and the "
+                             "extruder pull it out together")
             return False
         self.logger.info(f"BMCU {self.name}: {cur_lane.name} cleared the head sensor after a "
                          f"{moved:.1f}mm assist")
@@ -7437,34 +7456,53 @@ class afcBMCU(afcUnit):
     def _u1_pull_clear_head(self, conn: BMCUConnection, cur_lane: AFCLane,
                             channel: int) -> Optional[str]:
         """
-        Pull the filament out of a U1 head with the BMCU after the assist left the head
-        sensor reading filament. The pull-back runs U1_UNLOAD_ASSIST_MM and ends early once
-        the sensor reads clear. The buffer under U1_PULL_BUFFER_LIMIT_PCT stops it at once:
-        the filament is held and the unload failed. A sensor still reading after the full
-        pull is a failed unload too: the filament is still in the head, or a piece of it is
-        left at the sensor, and the next load would be refused there anyway.
+        Pull the filament out of a U1 head with the BMCU and the extruder together after the
+        assist left the head sensor reading filament, as a lane synced to its extruder is
+        unloaded by AFC's own sequence. Up to U1_UNLOAD_ASSIST_MM in chunks: the extruder
+        retracts a chunk while the BMCU pulls the same length at the same speed, and a chunk
+        ends early once the sensor reads clear. The buffer under U1_PULL_BUFFER_LIMIT_PCT
+        stops it at once: the filament is held and the unload failed. A sensor still reading
+        after the full pull is a failed unload too: the filament is still in the head, or a
+        piece of it is left at the sensor, and the next load would be refused there anyway.
 
         :param conn: the link
         :param cur_lane: lane being unloaded
         :param channel: 0-based channel
         :return Optional[str]: why the unload failed, None once the filament is pulled out
         """
+        afc = self.afc
+        reactor = afc.reactor
+        requested = 0.0
+        pulled_mm = 0.0
         try:
             self._wait_unload_buffer_ready(conn, channel)
-            pulled = self._retract_distance(
-                conn, channel, U1_UNLOAD_ASSIST_MM, from_rest=True,
-                stop_when=lambda: not cur_lane.get_toolhead_pre_sensor_state(),
-                limit_pct=U1_PULL_BUFFER_LIMIT_PCT)
+            while requested < U1_UNLOAD_ASSIST_MM:
+                step = max(min(U1_SYNC_PULL_CHUNK_MM, U1_UNLOAD_ASSIST_MM - requested),
+                           PULL_MIN_MM)
+                afc.move_e_pos(-step, U1_SYNC_PULL_SPEED, "BMCU synced pull", wait_tool=False)
+                reactor.pause(reactor.monotonic() + U1_SYNC_PULL_LEAD_S)
+                try:
+                    pulled = self._retract_distance(
+                        conn, channel, step, from_rest=True, pull_speed=U1_SYNC_PULL_SPEED,
+                        stop_when=lambda: not cur_lane.get_toolhead_pre_sensor_state(),
+                        limit_pct=U1_PULL_BUFFER_LIMIT_PCT)
+                finally:
+                    afc.toolhead.wait_moves()
+                requested += step
+                pulled_mm += pulled["encoder_mm"]
+                if not cur_lane.get_toolhead_pre_sensor_state():
+                    self.logger.info(f"BMCU {self.name}: {cur_lane.name} cleared the head "
+                                     f"sensor after a {pulled_mm:.0f}mm pull-back with the "
+                                     "extruder")
+                    return None
         except BMCUError as e:
-            return f"BMCU pull-back of {cur_lane.name} out of the U1 head failed: {e}"
-        if cur_lane.get_toolhead_pre_sensor_state():
-            return (f"BMCU {self.name}: the head sensor still reads filament after a "
-                    f"{pulled['encoder_mm']:.0f}mm pull-back of {cur_lane.name} that met no "
-                    "resistance. The filament did not leave the head, or a piece of it is left "
-                    f"at the sensor: check the head, then unload {cur_lane.name} again")
-        self.logger.info(f"BMCU {self.name}: {cur_lane.name} cleared the head sensor after "
-                         f"a {pulled['encoder_mm']:.0f}mm pull-back")
-        return None
+            return (f"BMCU pull-back of {cur_lane.name} out of the U1 head with the extruder "
+                    f"failed: {e}. The filament is held in the head: release the extruder's "
+                    f"tension arm and pull it out by hand, then unload {cur_lane.name} again")
+        return (f"BMCU {self.name}: the head sensor still reads filament after a "
+                f"{pulled_mm:.0f}mm pull-back of {cur_lane.name} with the extruder that met "
+                "no resistance. The filament did not leave the head, or a piece of it is left "
+                f"at the sensor: check the head, then unload {cur_lane.name} again")
 
     def _wait_head_parked(self, cur_extruder: AFCExtruder) -> Optional[str]:
         """
