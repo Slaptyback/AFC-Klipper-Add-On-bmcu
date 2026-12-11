@@ -15,7 +15,7 @@ from __future__ import annotations
 import configparser
 import re
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import jinja2
 import pytest
@@ -166,15 +166,16 @@ class TestTheModulePurgeHonoursTheLength:
 U1_UNLOAD = "SNAPMAKER_MOVE_THEN_UNLOAD"
 
 
-def _render_unload() -> List[str]:
+def _render_unload(params: Optional[Dict[str, str]] = None) -> List[str]:
     """
     Render the U1 unload macro.
 
+    :param params: the macro's parameters, none by default
     :return list: the rendered lines, stripped, without the empty ones and the comments
     """
     env = jinja2.Environment("{%", "%}", "{", "}")
     text = str(env.from_string(_macro(U1_MACROS, U1_UNLOAD)).render(
-        {"printer": {}, "params": {}, "rawparams": ""}))
+        {"printer": {}, "params": params or {}, "rawparams": ""}))
     lines = [line.strip() for line in text.split("\n")]
     return [line for line in lines if line and not line.startswith("#")]
 
@@ -185,6 +186,18 @@ class TestSnapmakerMoveThenUnload:
             "MOVE_TO_DISCARD_FILAMENT_POSITION", "M83", "G1 E15 F400", "G1 E3 F1500",
             "G1 E5 F600", "G1 E-27 F2700", "G1 E-5.5 F40", "G4 P3500", "G1 E-37.5 F1500",
             "M400", "M106 S255", "G4 P1000", "INNER_CUTOFF_BASE_DISCARD",
+            "INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=2",
+            "INNER_DISCARD_FILAMENT_BASE_DISCARD", "M107"]
+
+    @pytest.mark.parametrize("value", ["1", "2"])
+    def test_pull_out_set_keeps_the_pull_out_of_the_gears(self, value: str) -> None:
+        assert "G1 E-37.5 F1500" in _render_unload({"PULL_OUT": value})
+
+    def test_pull_out_0_leaves_the_filament_in_the_gears(self) -> None:
+        assert _render_unload({"PULL_OUT": "0"}) == [
+            "MOVE_TO_DISCARD_FILAMENT_POSITION", "M83", "G1 E15 F400", "G1 E3 F1500",
+            "G1 E5 F600", "G1 E-27 F2700", "G1 E-5.5 F40", "G4 P3500", "M400", "M106 S255",
+            "G4 P1000", "INNER_CUTOFF_BASE_DISCARD",
             "INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=2",
             "INNER_DISCARD_FILAMENT_BASE_DISCARD", "M107"]
 
