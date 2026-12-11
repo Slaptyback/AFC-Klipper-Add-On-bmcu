@@ -181,11 +181,11 @@ are optional.
 formed, in place of the `tool_stn_unload` retract: the unit takes the filament
 out of the head as its own unload does and returns `(ok, reason)`, or `None`
 to leave the head to `tool_stn_unload`. The BMCU has it for a U1 head: the
-extruder pulls in 5 mm steps until the head's sensor reads clear, up to
-120 mm, the BMCU stops following, and when the sensor still reads then, the
-BMCU pulls the strand out of the head, also up to 120 mm. Only a sensor still
-reading after both fails the release. The head's sensor must read clear after
-either way.
+BMCU stops following, and when the head's sensor still reads filament, the
+extruder and the BMCU pull the strand out together, up to 120 mm in 20 mm
+chunks at the same speed. A sensor still reading after that, or a pull the
+filament is held against, fails the release. The head's sensor must read
+clear after either way.
 
 The BMCU pulls a lane back as its own unload rewinds it: to behind the
 merger, not to the unit. The length is the hub's `afc_bowden_length` plus its

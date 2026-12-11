@@ -1456,7 +1456,7 @@ class TestTheTipFormedDocked:
         assert world.stock_tool_load(world.old) == ""
         assert world.trace() == [
             ("gcode", "SELECT_TOOL T=2"),
-            ("wire", "FEED_TO_CONTACT", 0, 1000.0, 82),
+            ("wire", "FEED_TO_CONTACT", 0, 1056.0, 82),
             ("wire", "MARK_LOADED", 0),
             ("wire", "SET_MOTION", 0, MOTION_ON_USE),
             ("afc.move_e_pos", 50.0, 25.0, "tool stn", False),
@@ -1767,7 +1767,7 @@ class TestFallbackToTheStockLoad:
             ("wire", "RUNTIME_SYNC"),
             ("wire", "MARK_UNLOADED", 1),
             # then lane6 loads: staged at the merger, 900 + 100
-            ("wire", "FEED_TO_CONTACT", 2, 1000.0, 82),
+            ("wire", "FEED_TO_CONTACT", 2, 1056.0, 82),
             ("wire", "MARK_LOADED", 2),
             ("wire", "SET_MOTION", 2, MOTION_ON_USE),
             ("afc.move_e_pos", 50.0, 25.0, "tool stn", False),
@@ -1913,7 +1913,7 @@ class TestTheStockChangeAfterAStoppedPullBack:
         assert world.stock_tool_load(world.old) == ""
         assert world.trace() == [
             ("gcode", "SELECT_TOOL T=2"),
-            ("wire", "FEED_TO_CONTACT", 0, 1000.0, 82),
+            ("wire", "FEED_TO_CONTACT", 0, 1056.0, 82),
             ("wire", "MARK_LOADED", 0),
             ("wire", "SET_MOTION", 0, MOTION_ON_USE),
             ("afc.move_e_pos", 50.0, 25.0, "tool stn", False),
