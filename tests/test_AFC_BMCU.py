@@ -10393,6 +10393,33 @@ def _pulling(rig: UnitRig, channel: int = 0, meters: float = 2.0, pwm: int = 50)
     connection_of(rig).refresh()
 
 
+def _trace_start(chunk: int, step: int = 20, runs: str = "-1.67s to +0.00s",
+                 buf: int = 50) -> Tuple[str, str]:
+    """
+    :return tuple: the debug line a synced pull's chunk logs before the BMCU starts. The
+        rig's toolhead is a mock whose times read 1.0, so its move ends now
+    """
+    return ("debug", f"BMCU BMCU_1: synced pull of lane1 chunk {chunk}: {step}mm, the "
+                     f"extruder's move runs from {runs} of now, buffer {buf}%")
+
+
+def _trace_frame(chunk: int, at: str, motion: str, pulled: str, buf: int = 50,
+                 pwm: int = 0) -> Tuple[str, str]:
+    """
+    :return tuple: the debug line a synced pull's chunk logs for one status frame
+    """
+    return ("debug", f"BMCU BMCU_1: synced pull of lane1 chunk {chunk}: +{at}s {motion} buf "
+                     f"{buf}% pwm {pwm} pulled {pulled}mm")
+
+
+def _trace_end(chunk: int, pulled: str, buf: int = 50) -> Tuple[str, str]:
+    """
+    :return tuple: the debug line a synced pull's chunk logs once the BMCU's pull ended
+    """
+    return ("debug", f"BMCU BMCU_1: synced pull of lane1 chunk {chunk}: the BMCU pulled "
+                     f"{pulled}mm, buffer {buf}%")
+
+
 def _last_motion(rig: UnitRig) -> bytes:
     """
     :return bytes: the payload of the last SET_MOTION frame the wire got
@@ -10411,6 +10438,27 @@ class TestAfcBMCUPullBack:
         assert rig.wire.received[0][3] == bytes([1, MOTION_PULL_BACK])
         # the refresh, two polls and the motion gate watch's first status request
         assert types.count(MSG_GET_STATUS) == 5
+
+    def test_no_trace_logs_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.wire.pullback = {"polls": 4, "meters": 0.12, "present": None}
+        rig.unit._pull_back(connection_of(rig), 1, 10.0)
+        assert rig.logger.messages == []
+
+    def test_a_trace_logs_each_fresh_status_frame_once(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.wire.pullback = {"polls": 3, "meters": 0.03, "present": None}
+        rig.wire.pullback_buffer = [44, 38]
+        rig.wire.pwm[1] = 512
+        result = rig.unit._pull_back(connection_of(rig), 1, 10.0, trace="my pull")
+        assert result["encoder_mm"] == pytest.approx(30.0)
+        # Four rounds of the loop, one of them on a frame already logged: three lines.
+        assert len(rig.reactor.pauses) == 3
+        assert rig.logger.messages == [
+            ("debug", "BMCU BMCU_1: my pull: +0.00s pull_back buf 44% pwm 512 pulled 0.0mm"),
+            ("debug", "BMCU BMCU_1: my pull: +0.10s pull_back buf 38% pwm 512 pulled 0.0mm"),
+            ("debug", "BMCU BMCU_1: my pull: +0.30s idle buf 38% pwm 512 pulled 30.0mm")]
 
     def test_the_cached_idle_status_is_not_read_as_the_end(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -12199,6 +12247,8 @@ class TestAfcBMCUParkedSwapClearHead:
         assert _motions(rig)[0] == bytes([0, MOTION_PULL_BACK])
         assert _last_motion(rig) == bytes([0, MOTION_IDLE])
         assert rig.logger.messages == [
+            _trace_start(1), _trace_frame(1, "0.00", "pull_back", "0.0"),
+            _trace_frame(1, "0.10", "pull_back", "0.0"), _trace_end(1, "0.0"),
             ("info", "BMCU BMCU_1: lane1 cleared the head sensor after a 0mm pull-back with "
                      "the extruder")]
 
@@ -12215,7 +12265,11 @@ class TestAfcBMCUParkedSwapClearHead:
                    "leave the head, or a piece of it is left at the sensor: check the head, "
                    "then unload lane1 again")
         assert len(rig.afc.move_e_pos.calls) == 6
-        assert rig.logger.messages == []
+        free: List[Tuple[str, str]] = []
+        for chunk in range(1, 7):
+            free += [_trace_start(chunk), _trace_frame(chunk, "0.00", "pull_back", "0.0"),
+                     _trace_frame(chunk, "0.10", "idle", "20.0"), _trace_end(chunk, "20.0")]
+        assert rig.logger.messages == free
 
 
 class TestAfcBMCUParkedSwapPreTipDocked:
@@ -16959,6 +17013,8 @@ class TestAfcBMCUU1PullClearHead:
         assert self._frames(rig) == [(12.0, 12.0, [20.0, 200.0, 200.0, 200.0]),
                                      (80.0, 12.0, [200.0] * 4)]
         assert rig.logger.messages == [
+            _trace_start(1), _trace_frame(1, "0.00", "pull_back", "0.0"),
+            _trace_frame(1, "0.10", "pull_back", "0.0"), _trace_end(1, "0.0"),
             ("info", "BMCU BMCU_1: lane1 cleared the head sensor after a 0mm pull-back with "
                      "the extruder")]
 
@@ -16985,6 +17041,8 @@ class TestAfcBMCUU1PullClearHead:
         assert rig.afc.toolhead.wait_moves.call_count == 2
         assert len(self._frames(rig)) == 4
         assert rig.logger.messages == [
+            _trace_start(1), _trace_frame(1, "0.00", "idle", "20.0"), _trace_end(1, "20.0"),
+            _trace_start(2), _trace_frame(2, "0.00", "idle", "20.0"), _trace_end(2, "20.0"),
             ("info", "BMCU BMCU_1: lane1 cleared the head sensor after a 40mm pull-back with "
                      "the extruder")]
 
@@ -17003,7 +17061,8 @@ class TestAfcBMCUU1PullClearHead:
         # The extruder's chunk is waited out before the failure is reported.
         assert len(rig.afc.move_e_pos.calls) == 1
         assert rig.afc.toolhead.wait_moves.call_count == 1
-        assert rig.logger.messages == []
+        assert rig.logger.messages == [
+            _trace_start(1), _trace_frame(1, "0.00", "pull_back", "0.0", buf=4)]
 
     def test_a_sensor_still_reading_after_a_free_pull_fails_the_unload(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -17019,7 +17078,11 @@ class TestAfcBMCUU1PullClearHead:
         assert rig.afc.move_e_pos.calls == [
             ((-20.0, 12.0, "BMCU synced pull"), {"wait_tool": False})] * 6
         assert rig.afc.toolhead.wait_moves.call_count == 6
-        assert rig.logger.messages == []
+        free: List[Tuple[str, str]] = []
+        for chunk in range(1, 7):
+            free += [_trace_start(chunk), _trace_frame(chunk, "0.00", "pull_back", "0.0"),
+                     _trace_frame(chunk, "0.10", "idle", "20.0"), _trace_end(chunk, "20.0")]
+        assert rig.logger.messages == free
 
     def test_the_last_chunk_is_never_under_the_firmwares_shortest_pull(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -17046,6 +17109,30 @@ class TestAfcBMCUU1PullClearHead:
         lane.sensor_readings = [True, False, False]
         assert rig.unit._u1_pull_clear_head(connection_of(rig), lane, 0) is None
         assert _motions(rig)[:2] == [bytes([0, MOTION_IDLE]), bytes([0, MOTION_PULL_BACK])]
+
+    def test_the_trace_times_the_extruders_move_against_now(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(bmcu_module, "U1_SYNC_PULL_MM", 30.0)
+        rig = make_unit(monkeypatch)
+        rig.wire.pullback = {"polls": 1, "meters": 0.0, "present": None}
+        rig.wire.buffer_pct[0] = 37
+        connection_of(rig).refresh()
+        # Each move ends 2 s after the print time read once the lead has passed: a 20mm
+        # chunk at 12mm/s takes 1.67 s, a 10mm one 0.83 s.
+        rig.afc.toolhead.get_last_move_time.side_effect = [50.0, 61.5]
+        rig.afc.toolhead.mcu.estimated_print_time.side_effect = [48.0, 59.5]
+        lane = rig.lane("lane1")
+        lane.sensor = True
+        assert rig.unit._u1_pull_clear_head(connection_of(rig), lane, 0) is not None
+        # The print time is read after the lead, on the reactor's clock.
+        assert [call[0][0] for call in
+                rig.afc.toolhead.mcu.estimated_print_time.call_args_list] == pytest.approx(
+                    [100.2, rig.reactor.pauses[0] + (rig.reactor.monotonic() - 100.2)])
+        assert rig.logger.messages == [
+            _trace_start(1, runs="+0.33s to +2.00s", buf=37),
+            _trace_frame(1, "0.00", "idle", "0.0", buf=37), _trace_end(1, "0.0", buf=37),
+            _trace_start(2, step=10, runs="+1.17s to +2.00s", buf=37),
+            _trace_frame(2, "0.00", "idle", "0.0", buf=37), _trace_end(2, "0.0", buf=37)]
 
     def test_a_buffer_at_a_stop_before_the_pull_fails(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -17751,12 +17838,14 @@ class TestAfcBMCUUnloadInner:
             ((-20.0, 12.0, "BMCU synced pull"), {"wait_tool": False})]
         assert len(pulls.calls) == 1
         assert pulls.calls[0][1]["limit_pct"] == 5
+        assert pulls.calls[0][1]["trace"] == "synced pull of lane1 chunk 1"
         assert callable(pulls.calls[0][1]["stop_when"])
         assert rig.wire.route[0] == ROUTE_LOADED
         assert led.call_count == 1
         assert _failures(rig) == []
         assert rig.logger.messages == [
             ("info", "BMCU BMCU_1: U1 feeder left channel 2 AUTO off for extruder"),
+            _trace_start(1), _trace_end(1, "930.0"),
             ("info", "BMCU BMCU_1: lane1 cleared the head sensor after a 930mm pull-back "
                      "with the extruder")]
 
