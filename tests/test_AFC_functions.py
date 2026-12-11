@@ -2123,12 +2123,15 @@ class TestIsHomed:
             (True, True, "xz", False),
             (True, True, "yz", False),
             (True, True, "", False),
-            # for_move=False, disable_homing_check=False: homing_check is True,
-            # so behavior matches the for_move=True/disable_homing_check=False case.
+            # for_move=False, disable_homing_check=False: a load or unload needs x and y
+            # only, z homed or not; each of x and y missing alone returns False.
             (False, False, "xyz", True),
-            (False, False, "xy", False),
+            (False, False, "xy", True),
             (False, False, "xz", False),
             (False, False, "yz", False),
+            (False, False, "x", False),
+            (False, False, "y", False),
+            (False, False, "z", False),
             (False, False, "", False),
             # for_move=False, disable_homing_check=True: homing_check is False,
             # so the result is always True regardless of which axes are homed.
@@ -2149,14 +2152,14 @@ class TestIsHomed:
         for_move=False cases above when called with no argument."""
         func = _make_func()
         self._wire(func, homed_axes="xy", disable_homing_check=False)
-        assert func.is_homed() is False
-
-        func = _make_func()
-        self._wire(func, homed_axes="xyz", disable_homing_check=False)
         assert func.is_homed() is True
 
         func = _make_func()
-        self._wire(func, homed_axes="xy", disable_homing_check=True)
+        self._wire(func, homed_axes="x", disable_homing_check=False)
+        assert func.is_homed() is False
+
+        func = _make_func()
+        self._wire(func, homed_axes="x", disable_homing_check=True)
         assert func.is_homed() is True
 
 

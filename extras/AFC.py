@@ -1280,8 +1280,12 @@ class afc:
 
         :return newpos: Position list with updated z position
         """
-        max_z = self.toolhead.get_status(0)['axis_maximum'][2]
         newpos = self.gcode_move.last_position
+        # A load or unload runs with only x and y homed: z is then left where it is.
+        if not self.function.is_homed(for_move=True):
+            self.function.log_toolhead_pos(f"move_z_pos({string}): z not homed, not moving: ")
+            return newpos[2]
+        max_z = self.toolhead.get_status(0)['axis_maximum'][2]
 
         # Determine z movement, get the min value to not exceed max z movement
         newpos[2] = min(max_z - 1, z_amount)

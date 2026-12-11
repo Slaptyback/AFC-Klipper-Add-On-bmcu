@@ -407,7 +407,7 @@ class afcFunction:
         :param error_msg: Error message to report when the printer isn't homed and
             auto_home is disabled, defaults to a generic message
         :param gcmd: command context to run the homing/leveling macros through, if any
-        :return boolean: True if xyz is homed
+        :return boolean: True if xy is homed
         """
         if not self.is_homed():
             if self.afc.auto_home:
@@ -433,23 +433,24 @@ class afcFunction:
 
     def is_homed(self, for_move: bool=False) -> bool:
         """
-        Helper function to determine if printer is currently homed
+        Helper function to determine if printer is currently homed. A load or unload needs
+        only x and y: it moves no z. A check guarding a move needs z as well.
 
         :param for_move: True if the check is guarding a move, always returning hardware state
-        :return boolean: True if xyz is homed
+        :return boolean: True if xy is homed, xyz when `for_move` is set
         """
         curtime = self.afc.reactor.monotonic()
-        kin_status = self.afc.toolhead.get_kinematics().get_status(curtime)
+        homed_axes = self.afc.toolhead.get_kinematics().get_status(curtime)['homed_axes']
         # Always return real homed status if the check is explicitly guarding a move,
         # or if homing_check is not disabled in the config
-        homing_check = for_move or not self.afc.disable_homing_check
-        if (homing_check and
-            ('x' not in kin_status['homed_axes']
-            or 'y' not in kin_status['homed_axes']
-            or 'z' not in kin_status['homed_axes'])):
-            return False
-        else:
+        if (not for_move
+            and self.afc.disable_homing_check):
             return True
+        if ('x' not in homed_axes
+            or 'y' not in homed_axes):
+            return False
+        return (not for_move
+                or 'z' in homed_axes)
 
     def is_moving(self):
         """

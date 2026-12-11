@@ -3303,6 +3303,48 @@ def _make_afc_for_save_pos():
     return obj
 
 
+
+class TestMoveZPos:
+    @staticmethod
+    def _afc(z: float = 10.0):
+        obj = _make_afc()
+        obj.gcode_move = MagicMock()
+        obj.gcode_move.last_position = [1.0, 2.0, z, 3.0]
+        obj.toolhead = MagicMock()
+        obj.toolhead.get_status.return_value = {"axis_maximum": [300.0, 300.0, 250.0, 0.0]}
+        obj._get_resume_speedz = MagicMock(return_value=7.0)
+        return obj
+
+    def test_moves_z_when_homed(self):
+        obj = self._afc()
+        obj.function.is_homed.return_value = True
+        assert obj.move_z_pos(15.0, "hop") == 15.0
+        obj.function.is_homed.assert_called_once_with(for_move=True)
+        obj.gcode_move.move_with_transform.assert_called_once_with([1.0, 2.0, 15.0, 3.0], 7.0)
+        obj.toolhead.wait_moves.assert_not_called()
+        obj.function.log_toolhead_pos.assert_called_once_with("move_z_pos(hop): ")
+
+    def test_z_is_kept_under_the_axis_maximum(self):
+        obj = self._afc()
+        obj.function.is_homed.return_value = True
+        assert obj.move_z_pos(400.0) == 249.0
+        obj.gcode_move.move_with_transform.assert_called_once_with([1.0, 2.0, 249.0, 3.0], 7.0)
+
+    def test_waits_for_the_move_when_asked(self):
+        obj = self._afc()
+        obj.function.is_homed.return_value = True
+        obj.move_z_pos(15.0, "hop", wait_moves=True)
+        obj.toolhead.wait_moves.assert_called_once_with()
+
+    def test_z_not_homed_moves_nothing(self):
+        obj = self._afc()
+        obj.function.is_homed.return_value = False
+        assert obj.move_z_pos(15.0, "hop", wait_moves=True) == 10.0
+        obj.gcode_move.move_with_transform.assert_not_called()
+        obj.toolhead.wait_moves.assert_not_called()
+        obj.function.log_toolhead_pos.assert_called_once_with(
+            "move_z_pos(hop): z not homed, not moving: ")
+
 class TestSavePos:
     def test_saves_position_with_full_precision_when_not_in_toolchange_error_or_paused(self):
         """Happy path: not in a toolchange, no error, not paused, position not already
