@@ -15447,7 +15447,7 @@ class TestAfcBMCUTipPastMerger:
 
 
 class TestAfcBMCUNotAtHeadText:
-    @pytest.mark.parametrize("reason", ["contact", "buffer_limit"])
+    @pytest.mark.parametrize("reason", ["contact", "buffer_limit", "stalled"])
     def test_resistance(self, monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
         rig = make_unit(monkeypatch)
         assert rig.unit._not_at_head_text(
@@ -15463,6 +15463,15 @@ class TestAfcBMCUNotAtHeadText:
             "Filament did not reach the toolhead sensor after 80mm for lane1 and met no "
             "resistance: the filament is not moving or the head sensor does not read it, "
             "check the filament path")
+
+    def test_timeout_names_the_time_not_a_distance(self,
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.unit.feed_timeout = 42.0
+        assert rig.unit._not_at_head_text(
+            rig.lane("lane1"), {"reason": "timeout", "measured_mm": 80.4}) == (
+            "BMCU feed for lane1 ran for feed_timeout (42s) and had fed only 80mm, short of "
+            "the toolhead sensor")
 
     def test_any_other_end(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
@@ -15830,7 +15839,9 @@ class TestAfcBMCULoadInner:
         _arrive(rig, 2, OP_STATE_FAILED, 400.0, (False, False))
         rig.afc.function.in_print.return_value = True
         assert _load(rig) is False
-        assert _failures(rig) == [("BMCU feed for lane1 stopped: timeout after 400mm", True)]
+        assert _failures(rig) == [(
+            "BMCU feed for lane1 ran for feed_timeout (100s) and had fed only 400mm, short of "
+            "the toolhead sensor", True)]
 
     def test_without_a_sensor_a_good_stop_loads(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, tool_start=None)
@@ -16332,6 +16343,182 @@ class TestAfcBMCUFeedToHead:
         assert rig.logger.messages == [
             self._retry_line(97, 1),
             ("info", "BMCU BMCU_1: no retry for lane1: BMCU BMCU_1: pull-back jammed")]
+
+    def test_a_u1_feed_stalled_under_the_contact_percentage_is_ended_as_resistance(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._staged(monkeypatch, feed_retries=0)
+        rig.lane("lane1").sensor = False
+        rig.wire.buffer_pct[0] = 96
+        # The motor ran before it stalled: no closed motion gate.
+        rig.wire.pwm[0] = -900
+        rig.wire.abort_measured_mm = 146.0
+        _hang(rig)
+        result = self._feed(rig)
+        assert (result["reason"], result["ok"], result["measured_mm"]) == (
+            "stalled", False, 146.0)
+        assert len(rig.wire.sent(MSG_ABORT_OP)) == 1
+        # Ended by the stall, long before feed_timeout (100 s).
+        assert 102.0 <= rig.reactor.monotonic() < 106.0
+        assert _motions(rig) == []
+        assert rig.logger.messages == []
+
+    def test_a_stalled_feed_is_pulled_back_and_fed_again(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._staged(monkeypatch, feed_retries=1)
+        rig.lane("lane1").sensor = False
+        rig.wire.buffer_pct[0] = 96
+        # The motor ran before it stalled: no closed motion gate.
+        rig.wire.pwm[0] = -900
+        rig.wire.abort_measured_mm = 146.0
+        _hang(rig)
+        _script(rig, state=OP_STATE_FAILED, reason=11, measured_mm=10.0)
+        result = self._feed(rig)
+        # 146 fed, 50 pulled back, 10 fed
+        assert (result["reason"], result["measured_mm"]) == (
+            "distance_limit", pytest.approx(106.0))
+        assert self._feeds(rig) == pytest.approx([1000.0, 904.0])
+        assert _motions(rig) == [bytes([0, MOTION_PULL_BACK])]
+        assert rig.logger.messages == [self._retry_line(146, 1, "stalled", 96, 1)]
+
+    def test_a_u1_feed_without_a_sensor_is_watched_for_a_stall_too(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._staged(monkeypatch)
+        rig.wire.buffer_pct[0] = 96
+        _hang(rig)
+        assert self._feed(rig, sensor=False)["reason"] == "stalled"
+        assert len(rig.wire.sent(MSG_ABORT_OP)) == 1
+
+    def test_the_head_sensor_ends_a_feed_before_the_stall_check(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._staged(monkeypatch)
+        rig.lane("lane1").sensor = True
+        rig.wire.buffer_pct[0] = 96
+        _hang(rig)
+        stalls = Recorder(result=True)
+        monkeypatch.setattr(rig.unit, "_head_feed_stalled", stalls)
+        result = self._feed(rig)
+        assert (result["reason"], result["ok"]) == ("aborted", False)
+        assert stalls.calls == []
+
+    def test_a_stalled_feed_that_ends_by_itself_keeps_its_own_reason(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._staged(monkeypatch, feed_retries=0)
+        rig.lane("lane1").sensor = False
+        rig.wire.buffer_pct[0] = 96
+        # The motor ran before it stalled: no closed motion gate.
+        rig.wire.pwm[0] = -900
+        rig.wire.refuse = {MSG_ABORT_OP: 2}
+        _hang(rig)
+        _finish_feed_at(rig, 104.0, OP_STATE_FAILED, 9, 150.0)
+        result = self._feed(rig)
+        assert (result["reason"], result["measured_mm"]) == ("motion_stopped", 150.0)
+        assert len(rig.wire.sent(MSG_ABORT_OP)) == 1
+        assert rig.logger.messages == [
+            ("debug", "BMCU BMCU_1: abort failed: BMCU BMCU_1: command rejected, error 2")]
+
+    def test_a_plain_head_feed_is_not_watched_for_a_stall(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = self._staged(monkeypatch)
+        rig.lane("lane1").sensor = False
+        rig.wire.buffer_pct[0] = 96
+        # The motor ran before it stalled: no closed motion gate.
+        rig.wire.pwm[0] = -900
+        _script(rig, reason=CONTACT, measured_mm=80.0)
+        stalls = Recorder(result=True)
+        monkeypatch.setattr(rig.unit, "_head_feed_stalled", stalls)
+        rig.unit.feed_retries = 0
+        assert self._feed(rig, u1=False)["reason"] == "contact"
+        assert stalls.calls == []
+
+
+class TestAfcBMCUHeadFeedStalled:
+    @staticmethod
+    def _rig(monkeypatch: pytest.MonkeyPatch, pct: int = 96) -> Tuple[UnitRig, Dict[str, float]]:
+        """
+        :return tuple: a rig whose channel 1 reads `pct`, and a mark that asks for no status
+            frame by itself, so the tests decide when a fresh one comes in
+        """
+        rig = make_unit(monkeypatch)
+        rig.wire.buffer_pct[0] = pct
+        rig.wire.meters[0] = 1.497
+        push_status(rig)
+        return rig, {"next_poll": 1e9}
+
+    def _check(self, rig: UnitRig, mark: Dict[str, float], fresh: bool = True) -> bool:
+        if fresh:
+            push_status(rig)
+        stalled: bool = rig.unit._head_feed_stalled(connection_of(rig), 0, mark)
+        return stalled
+
+    def test_the_first_frame_only_sets_the_mark(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, mark = self._rig(monkeypatch)
+        assert self._check(rig, mark) is False
+        assert mark == {"next_poll": 1e9, "revision": connection_of(rig).status_revision,
+                        "meters": pytest.approx(1.497), "at": 100.0}
+
+    def test_a_high_still_buffer_stalls_after_two_seconds(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, mark = self._rig(monkeypatch)
+        assert self._check(rig, mark) is False
+        rig.reactor.advance(1.9)
+        assert self._check(rig, mark) is False
+        rig.reactor.advance(0.1)
+        assert self._check(rig, mark) is True
+        assert mark["at"] == 100.0
+
+    def test_a_cached_frame_is_not_counted_again(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, mark = self._rig(monkeypatch)
+        assert self._check(rig, mark) is False
+        rig.reactor.advance(5.0)
+        assert self._check(rig, mark, fresh=False) is False
+        assert self._check(rig, mark) is True
+
+    @pytest.mark.parametrize("pressure, pct, stalled", [(95, 89, False), (95, 90, True),
+                                                        (82, 76, False), (82, 77, True)])
+    def test_only_a_buffer_near_the_load_pressure_counts(
+            self, monkeypatch: pytest.MonkeyPatch, pressure: int, pct: int,
+            stalled: bool) -> None:
+        rig, mark = self._rig(monkeypatch, pct)
+        rig.unit.load_pressure_pct = pressure
+        assert self._check(rig, mark) is False
+        rig.reactor.advance(3.0)
+        assert self._check(rig, mark) is stalled
+        assert mark["at"] == (100.0 if stalled else 103.0)
+
+    @pytest.mark.parametrize("moved_mm, stalled", [(0.5, True), (-0.5, True), (1.5, False),
+                                                   (-1.5, False)])
+    def test_a_moving_odometer_starts_the_count_again(
+            self, monkeypatch: pytest.MonkeyPatch, moved_mm: float, stalled: bool) -> None:
+        rig, mark = self._rig(monkeypatch)
+        assert self._check(rig, mark) is False
+        rig.reactor.advance(3.0)
+        rig.wire.meters[0] = 1.497 + moved_mm / 1000.0
+        assert self._check(rig, mark) is stalled
+        assert mark["meters"] == pytest.approx(1.497 if stalled else 1.497 + moved_mm / 1000.0)
+        assert mark["at"] == (100.0 if stalled else 103.0)
+
+    def test_asks_for_a_status_frame_every_half_second(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, _mark = self._rig(monkeypatch)
+        mark: Dict[str, float] = {}
+        rig.wire.received.clear()
+        self._check(rig, mark, fresh=False)
+        assert mark["next_poll"] == pytest.approx(100.5)
+        rig.reactor.advance(0.4)
+        self._check(rig, mark, fresh=False)
+        assert len(rig.wire.sent(MSG_GET_STATUS)) == 1
+        rig.reactor.advance(0.1)
+        self._check(rig, mark, fresh=False)
+        assert len(rig.wire.sent(MSG_GET_STATUS)) == 2
+        assert mark["next_poll"] == pytest.approx(101.0)
+
+    def test_a_status_request_that_fails_is_ignored(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, _mark = self._rig(monkeypatch)
+        mark: Dict[str, float] = {}
+        monkeypatch.setattr(connection_of(rig), "send", Recorder(raises=BMCUError("gone")))
+        assert self._check(rig, mark, fresh=False) is False
+        assert mark["next_poll"] == pytest.approx(100.5)
 
 
 class TestAfcBMCURetractBeforeRetry:

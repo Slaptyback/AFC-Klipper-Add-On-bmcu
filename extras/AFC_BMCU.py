@@ -180,6 +180,15 @@ FEED_MIN_MM = 5.0
 # resistance short of the sensor is pulled back HEAD_FEED_RETRY_RETRACT_MM, then fed again.
 HEAD_FEED_SLIP = 1.1
 HEAD_FEED_RETRY_RETRACT_MM = 50.0
+# The firmware feeds until its buffer reaches load_pressure_pct, then holds that pressure
+# and cuts the motor a few percent above it (Motion_control.cpp MC_LOAD_TUNING: hard stop
+# 90..97 %), always under U1_ARRIVAL_CONTACT_PCT: a feed against resistance never ends on
+# its buffer and would sit until feed_timeout. A buffer within this margin of
+# load_pressure_pct with the odometer still for this long is resistance, and ends the feed.
+HEAD_FEED_STALL_MARGIN_PCT = 5
+HEAD_FEED_STALL_S = 2.0
+HEAD_FEED_STALL_MM = 1.0
+HEAD_FEED_STALL_POLL_S = 0.5
 # Extension, ours (the owner's rulings, 5 and 6 Nov 2026): the merger's bend shows in the
 # buffer of a feed that runs the whole route to the head sensor. The detectors below are
 # ported from the AFC-Rosetta daemon (src/afc_rosetta/units/bmcu.py merger_bump and
@@ -4491,7 +4500,7 @@ class afcBMCU(afcUnit):
         :return str: the lane failure's message
         """
         fed = result["measured_mm"]
-        if result["reason"] in ("contact", "buffer_limit"):
+        if result["reason"] in ("contact", "buffer_limit", "stalled"):
             return (f"BMCU feed for {cur_lane.name} met resistance after {fed:.0f}mm before "
                     "reaching the toolhead sensor, check the filament path between the BMCU "
                     "and the toolhead")
@@ -4499,6 +4508,10 @@ class afcBMCU(afcUnit):
             return (f"Filament did not reach the toolhead sensor after {fed:.0f}mm for "
                     f"{cur_lane.name} and met no resistance: the filament is not moving or "
                     "the head sensor does not read it, check the filament path")
+        if result["reason"] == "timeout":
+            return (f"BMCU feed for {cur_lane.name} ran for feed_timeout "
+                    f"({self.feed_timeout:.0f}s) and had fed only {fed:.0f}mm, short of the "
+                    "toolhead sensor")
         return f"BMCU feed for {cur_lane.name} stopped: {result['reason']} after {fed:.0f}mm"
 
     def _feed_to_head(self, conn: BMCUConnection, cur_lane: AFCLane, channel: int,
@@ -4508,8 +4521,11 @@ class afcBMCU(afcUnit):
         Feed a lane to its head sensor: on a U1 head a feed of the budget with
         U1_ARRIVAL_CONTACT_PCT as BMCU-Klipper's U1 load runs it, elsewhere a feed to contact.
 
+        A U1 feed that stalls against resistance under that percentage (see
+        _head_feed_stalled) is ended with the reason "stalled".
+
         Extension, ours (BMCU-Klipper fails the load here): a feed the buffer ended
-        (buffer_limit or contact) short of the head sensor is pulled back
+        (buffer_limit, contact or stalled) short of the head sensor is pulled back
         HEAD_FEED_RETRY_RETRACT_MM (_retract_before_retry) and fed again for what is left
         of the budget, feed_retries times at most. A buffer end with the head sensor reading
         is an arrival and is not fed again; without a head sensor contact is the extruder
@@ -4526,15 +4542,35 @@ class afcBMCU(afcUnit):
         :raises BMCUError: when a feed cannot run (see _feed_distance, _feed_to_contact)
         """
         def feed(millimeters: float) -> Dict[str, Any]:
-            if u1_head:
-                return self._feed_distance(conn, channel, millimeters, interrupt,
-                                           U1_ARRIVAL_CONTACT_PCT)
-            return self._feed_to_contact(conn, channel, millimeters, interrupt)
+            if not u1_head:
+                return self._feed_to_contact(conn, channel, millimeters, interrupt)
+            mark: Dict[str, float] = {}
+            stalled = False
+
+            def poll() -> bool:
+                """
+                Ask the caller's interrupt, then the stall check.
+
+                :return bool: True to abort the feed
+                """
+                nonlocal stalled
+                if (interrupt is not None
+                    and interrupt()):
+                    return True
+                stalled = self._head_feed_stalled(conn, channel, mark)
+                return stalled
+
+            result = self._feed_distance(conn, channel, millimeters, poll,
+                                         U1_ARRIVAL_CONTACT_PCT)
+            if (stalled
+                and result["reason"] == "aborted"):
+                return dict(result, reason="stalled", ok=False)
+            return result
 
         result = feed(budget)
         fed = float(result["measured_mm"])
         tries = 0
-        while (result["reason"] in ("buffer_limit", "contact")
+        while (result["reason"] in ("buffer_limit", "contact", "stalled")
                and budget - fed >= FEED_MIN_MM
                and tries < self.feed_retries
                and interrupt is not None
@@ -4552,6 +4588,37 @@ class afcBMCU(afcUnit):
             result = feed(budget - fed)
             fed += float(result["measured_mm"])
         return dict(result, measured_mm=max(fed, 0.0))
+
+    def _head_feed_stalled(self, conn: BMCUConnection, channel: int,
+                           mark: Dict[str, float]) -> bool:
+        """
+        Whether a running feed has stalled against resistance: across fresh status frames
+        the buffer stayed within HEAD_FEED_STALL_MARGIN_PCT of `load_pressure_pct` or
+        above it and the odometer within HEAD_FEED_STALL_MM for HEAD_FEED_STALL_S. Asks for
+        a status frame every HEAD_FEED_STALL_POLL_S, so a cached frame is never counted twice.
+
+        :param conn: the link
+        :param channel: 0-based channel
+        :param mark: this feed's state between calls, empty at its start
+        :return bool: True once the feed has stalled
+        """
+        now = self.afc.reactor.monotonic()
+        if now >= mark.get("next_poll", 0.0):
+            with contextlib.suppress(BMCUError):
+                conn.send(MSG_GET_STATUS)
+            mark["next_poll"] = now + HEAD_FEED_STALL_POLL_S
+        if conn.status_revision == mark.get("revision"):
+            return False
+        mark["revision"] = conn.status_revision
+        meters = conn.channel_meters(channel)
+        stall_pct = self.load_pressure_pct - HEAD_FEED_STALL_MARGIN_PCT
+        if (conn.channel_buffer_pct(channel) < stall_pct
+            or "meters" not in mark
+            or abs(meters - mark["meters"]) * 1000.0 >= HEAD_FEED_STALL_MM):
+            mark["meters"] = meters
+            mark["at"] = now
+            return False
+        return now - mark["at"] >= HEAD_FEED_STALL_S
 
     def _retract_before_retry(self, conn: BMCUConnection, cur_lane: AFCLane, channel: int,
                               fed: float) -> Optional[float]:
