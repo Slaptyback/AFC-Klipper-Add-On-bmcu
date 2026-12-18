@@ -143,6 +143,15 @@ GATE_POLL_S = 0.15
 # and how long a resume of following waits for a running operation.
 REST_DELAY_S = 1.0
 RESUME_RETRY_S = 0.5
+# Jam watch of a lane that feeds a print. The firmware is built with its own cutoff off and
+# leaves it to the host (Motion_control.h BMCU_KLIPPER_HOST_JAM), so these follow its limits:
+# a following lane holds its buffer near 53 % at up to two thirds of the full motor PWM (900),
+# and one whose filament is held runs the buffer down, or the motor at full power.
+JAM_POLL_S = 2.0
+JAM_BUFFER_PCT = 35
+JAM_BUFFER_S = 5.0
+JAM_MOTOR_PWM = 800
+JAM_MUTEX_POLL_S = 0.1
 # When a U1 head's sensor still reads filament after the tip form (the gears hold the strand,
 # it is past them, or a thin strand holds the sensor), the BMCU and the extruder pull it out
 # together, up to U1_SYNC_PULL_MM: the extruder retracts a chunk while the BMCU pulls the
@@ -2293,6 +2302,11 @@ class afcBMCU(afcUnit):
         self._readings_due = False
         self._readings_logged_at = 0.0
         self._readings_state: Optional[Tuple[Any, ...]] = None
+        # Jam watch: its timer, since when each (lane, sign) has been seen, and whether a
+        # pause for one is under way.
+        self._jam_timer: Any = None
+        self._jam_since: Dict[Tuple[str, str], float] = {}
+        self._jam_pausing = False
         self._prev_states_stale = False
         self._calibration: Optional[CalibrationRun] = None
         self._prev_present: Dict[str, bool] = {}
@@ -2347,7 +2361,7 @@ class afcBMCU(afcUnit):
         `klippy:ready`: sort the lanes, seed the virtual hub, then defer the serial connect
         onto a reactor callback so it runs once the reactor is fully up. Registers the
         timer that puts the channels to rest (unless both options are off) and starts the
-        readings log's timer unless readings_log_interval is 0.
+        jam watch's timer, and the readings log's unless readings_log_interval is 0.
         """
         super().handle_ready()
         for lane in self.lanes.values():
@@ -2357,6 +2371,8 @@ class afcBMCU(afcUnit):
         if (self.stop_follow_on_idle
             or self.passive_when_idle):
             self._rest_timer = self.afc.reactor.register_timer(self._rest_tick)
+        self._jam_timer = self.afc.reactor.register_timer(
+            self._jam_tick, self.afc.reactor.monotonic() + JAM_POLL_S)
         if self.readings_log_interval > 0:
             waketime = self.afc.reactor.monotonic() + self.readings_log_interval
             self._readings_timer = self.afc.reactor.register_timer(self._readings_tick,
@@ -2823,6 +2839,97 @@ class afcBMCU(afcUnit):
                          f"odo {status['meters'][channel]:.3f}m")
         self.logger.debug(f"BMCU {self.name}: readings: {' | '.join(parts)}", only_debug=True)
 
+    def _jam_tick(self, eventtime: float) -> float:
+        """
+        Reactor timer of the jam watch: during a print ask the BMCU for a status, whose frame
+        `_watch_for_jam` then looks at. Nothing waits for the answer.
+
+        :param eventtime: reactor event time
+        :return float: the next tick
+        """
+        conn = self._connected()
+        if (conn is not None
+            and self._is_printing()):
+            with contextlib.suppress(BMCUError):
+                conn.send(MSG_GET_STATUS)
+        return eventtime + JAM_POLL_S
+
+    def _watch_for_jam(self, status: Dict[str, Any]) -> None:
+        """
+        Pause the print when the lane feeding it no longer gets filament to the extruder: its
+        buffer stays under JAM_BUFFER_PCT for JAM_BUFFER_S, or its motor at JAM_MOTOR_PWM or
+        more for jam_timeout. The odometer is no sign of it, as the wheel slips on a strand
+        that is held. An empty channel is left to the runout handling.
+
+        :param status: parse_status result
+        """
+        if (self._jam_pausing
+            or self.afc.in_toolchange
+            or not self._is_printing()):
+            self._jam_since.clear()
+            return
+        now = self.afc.reactor.monotonic()
+        for lane in self.lanes.values():
+            channel = self._channel(lane)
+            feeds = (status["motion"][channel] == MOTION_ON_USE
+                     and bool(status["present"][channel])
+                     and lane.extruder_obj.lane_loaded == lane.name
+                     and lane.extruder_obj.on_shuttle())
+            buffer_pct = status["buffer_pct"][channel]
+            low_s = self._jam_sign_s(lane, "buffer", feeds and buffer_pct < JAM_BUFFER_PCT, now)
+            full_s = self._jam_sign_s(
+                lane, "motor", feeds and abs(status["motor_pwm"][channel]) >= JAM_MOTOR_PWM, now)
+            if low_s >= JAM_BUFFER_S:
+                reason = f"its buffer stayed under {JAM_BUFFER_PCT}% for {low_s:.0f}s"
+            elif full_s >= self.jam_timeout:
+                reason = f"its motor ran at full power for {full_s:.0f}s"
+            else:
+                continue
+            message = (f"BMCU {self.name}: {lane.name} does not get its filament to "
+                       f"{lane.extruder_obj.name}: {reason} (buffer {buffer_pct}%). It ran out, "
+                       "is held at the spool or is jammed in the unit. Free or replace the "
+                       "filament, then resume.")
+            self._jam_pausing = True
+            self._jam_since.clear()
+            self.afc.reactor.register_callback(
+                lambda eventtime, message=message: self._pause_for_jam(message))
+            return
+
+    def _jam_sign_s(self, lane: AFCLane, sign: str, seen: bool, now: float) -> float:
+        """
+        How long a lane has shown a sign of a jam without a break.
+
+        :param lane: the lane
+        :param sign: name of the sign
+        :param seen: whether this status shows it
+        :param now: reactor time of this status
+        :return float: seconds since it was first seen, 0 when it is not seen now
+        """
+        key = (lane.name, sign)
+        if not seen:
+            self._jam_since.pop(key, None)
+            return 0.0
+        return now - self._jam_since.setdefault(key, now)
+
+    def _pause_for_jam(self, message: str) -> None:
+        """
+        Reactor callback: pause the print for a jam. The file is stopped first and the command
+        it is in is let finish, as a PAUSE run inside a homing move shuts Klipper down.
+
+        :param message: the error to show
+        """
+        try:
+            if not self._is_printing():
+                return
+            self.afc.error.pause_resume.send_pause_command()
+            reactor = self.afc.reactor
+            while (self.gcode.get_mutex().test()
+                   and not self.printer.is_shutdown()):
+                reactor.pause(reactor.monotonic() + JAM_MUTEX_POLL_S)
+            self.afc.error.AFC_error(message, pause=True)
+        finally:
+            self._jam_pausing = False
+
     def _reconnect_problem(self, lane: AFCLane, conn: BMCUConnection,
                            checked_heads: Set[str]) -> Optional[str]:
         """
@@ -3037,14 +3144,17 @@ class afcBMCU(afcUnit):
     def _on_status(self, status: Dict[str, Any]) -> None:
         """
         Status stream callback: log the readings when the readings timer asked for this
-        frame, and keep the lanes in step with the hardware when idle.
+        frame, and, with no operation running, keep the lanes in step with the hardware and
+        watch the lane that feeds a print for a jam.
 
         :param status: parse_status result
         """
         self._log_readings(status)
         if self._operation_active:
+            self._jam_since.clear()
             return
         self._sync_channel_states(status)
+        self._watch_for_jam(status)
 
     def _sync_channel_states(self, status: Dict[str, Any]) -> None:
         """
@@ -4101,6 +4211,12 @@ class afcBMCU(afcUnit):
 
         if succeeded:
             if not cur_lane.prep_state:
+                if (cur_lane.tool_loaded
+                    and cur_lane.extruder_obj.lane_loaded == cur_lane.name
+                    and self._head_reads_clear(cur_lane)):
+                    # succeeded is only still True with a link.
+                    assert conn is not None
+                    self._resume_removed(conn, cur_lane)
                 if not cur_lane.raw_load_state:
                     self.lane_not_ready(cur_lane)
                     msg += "<span class=success--text>EMPTY READY FOR SPOOL</span>"
@@ -4185,6 +4301,45 @@ class afcBMCU(afcUnit):
         return not (cur_lane.get_toolhead_pre_sensor_state()
                     or extruder.tool_end_state)
 
+    def _stop_following(self, conn: BMCUConnection, cur_lane: AFCLane) -> None:
+        """
+        Set a lane's channel idle unless it is. Best effort: a refusal is a warning.
+
+        :param conn: the link
+        :param cur_lane: the lane
+        """
+        channel = self._channel(cur_lane)
+        try:
+            if conn.channel_motion(channel) != MOTION_IDLE:
+                conn.set_motion(channel, MOTION_IDLE)
+        except BMCUError as e:
+            self.logger.warning(f"BMCU {self.name}: could not stop {cur_lane.name} following "
+                                f"the extruder: {e}")
+
+    def _resume_removed(self, conn: BMCUConnection, cur_lane: AFCLane) -> None:
+        """
+        PREP found a lane AFC restored as loaded in its toolhead while neither its channel nor
+        the head's sensors read filament: it was taken out by hand. AFC's lane and extruder
+        state are set unloaded and the lane's records forgotten, so it preps as an empty one.
+
+        :param conn: the link
+        :param cur_lane: the lane, with its channel empty
+        """
+        extruder = cur_lane.extruder_obj
+        with self._operation():
+            self._stop_following(conn, cur_lane)
+            try:
+                conn.refresh()
+            except BMCUError as e:
+                self.logger.debug(f"BMCU {self.name}: status refresh failed: {e}")
+        # Not following any more, so lane_tool_unloaded records no strand in the path.
+        self._idle_stopped.discard(cur_lane.name)
+        cur_lane.set_tool_unloaded(normal_toolchange=self.afc.current == cur_lane.name)
+        self._set_not_ready(cur_lane)
+        self.afc.save_vars()
+        self._console(f"{cur_lane.name} was saved as loaded in {extruder.name}, but neither its "
+                      "channel nor the head sensor reads filament: recorded empty")
+
     def _resume_unloaded(self, conn: BMCUConnection, cur_lane: AFCLane) -> None:
         """
         PREP found a lane AFC restored as loaded in its toolhead while the head's sensors read
@@ -4201,12 +4356,7 @@ class afcBMCU(afcUnit):
         channel = self._channel(cur_lane)
         extruder = cur_lane.extruder_obj
         with self._operation():
-            try:
-                if conn.channel_motion(channel) != MOTION_IDLE:
-                    conn.set_motion(channel, MOTION_IDLE)
-            except BMCUError as e:
-                self.logger.warning(f"BMCU {self.name}: could not stop {cur_lane.name} following "
-                                    f"the extruder: {e}")
+            self._stop_following(conn, cur_lane)
             if conn.channel_route(channel) != ROUTE_LOADED:
                 self._mark_strand_loaded(cur_lane)
             try:

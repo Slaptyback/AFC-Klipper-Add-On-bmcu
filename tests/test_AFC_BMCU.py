@@ -21890,6 +21890,94 @@ class TestAfcBMCUHeadReadsClear:
         assert rig.unit._head_reads_clear(_in_tool(rig)) is True
 
 
+class TestAfcBMCUStopFollowing:
+    def _rig(self, monkeypatch: pytest.MonkeyPatch, motion: int) -> Tuple[UnitRig, Any]:
+        rig = make_unit(monkeypatch)
+        rig.wire.motion[2] = motion
+        connection_of(rig).refresh()
+        rig.wire.received.clear()
+        return rig, rig.lane("lane3")
+
+    def test_a_following_channel_is_set_idle(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, lane = self._rig(monkeypatch, MOTION_ON_USE)
+        rig.unit._stop_following(connection_of(rig), lane)
+        assert _motions(rig) == [bytes([2, MOTION_IDLE])]
+        assert rig.wire.motion[2] == MOTION_IDLE
+        assert rig.logger.messages == []
+
+    def test_an_idle_channel_is_not_sent_a_motion(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, lane = self._rig(monkeypatch, MOTION_IDLE)
+        rig.unit._stop_following(connection_of(rig), lane)
+        assert _motions(rig) == []
+        assert rig.logger.messages == []
+
+    def test_a_refusal_is_a_warning(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, lane = self._rig(monkeypatch, MOTION_ON_USE)
+        rig.wire.refuse[MSG_SET_MOTION] = 3
+        rig.unit._stop_following(connection_of(rig), lane)
+        assert rig.wire.motion[2] == MOTION_ON_USE
+        assert rig.logger.messages == [
+            ("warning", "BMCU BMCU_1: could not stop lane3 following the extruder: "
+                        "BMCU BMCU_1: command rejected, error 3")]
+
+
+REMOVED_LINE = ("lane1 was saved as loaded in extruder, but neither its channel nor the head "
+                "sensor reads filament: recorded empty")
+
+
+class TestAfcBMCUResumeRemoved:
+    def _rig(self, monkeypatch: pytest.MonkeyPatch,
+             motion: int = MOTION_ON_USE) -> Tuple[UnitRig, Any]:
+        rig = make_unit(monkeypatch)
+        rig.wire.present[0] = 0
+        rig.wire.motion[0] = motion
+        connection_of(rig).refresh()
+        rig.wire.received.clear()
+        lane = _in_tool(rig)
+        lane.loaded_to_hub = True
+        lane._load_state = True
+        _afc_set_tool_unloaded(rig, lane)
+        return rig, lane
+
+    def test_the_lane_is_recorded_empty_and_stops_following(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, lane = self._rig(monkeypatch)
+        rig.afc.current = "lane1"
+        rig.unit._idle_stopped.add("lane1")
+        rig.unit._set_strand(lane, "unretracted")
+        rig.unit._resume_removed(connection_of(rig), lane)
+        assert _motions(rig) == [bytes([0, MOTION_IDLE])]
+        assert lane.set_tool_unloaded_calls == [True]
+        assert rig.afc.spool.set_active_spool.call_args_list == [((None,), {})]
+        assert (lane.tool_loaded, lane.extruder_obj.lane_loaded) == (False, None)
+        assert lane.status == AFCLaneState.NONE
+        assert lane.loaded_to_hub is False
+        assert lane._load_state is False
+        assert rig.unit._strand_of(lane) is None
+        assert rig.unit._idle_stopped == set()
+        assert rig.afc.save_vars.call_count == 1
+        assert rig.logger.messages == [("raw", REMOVED_LINE)]
+
+    def test_a_lane_of_an_idle_head_keeps_the_active_spool(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, lane = self._rig(monkeypatch)
+        rig.afc.current = "lane2"
+        rig.unit._resume_removed(connection_of(rig), lane)
+        assert lane.set_tool_unloaded_calls == [False]
+        assert rig.afc.spool.set_active_spool.called is False
+
+    def test_a_failed_refresh_is_logged_and_the_lane_still_recorded_empty(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, lane = self._rig(monkeypatch, motion=MOTION_IDLE)
+        connection_of(rig).refresh = Recorder(  # type: ignore[method-assign]
+            raises=BMCUError("link busy"))
+        rig.unit._resume_removed(connection_of(rig), lane)
+        assert lane.tool_loaded is False
+        assert rig.logger.messages == [
+            ("debug", "BMCU BMCU_1: status refresh failed: link busy"), ("raw", REMOVED_LINE)]
+
+
 class TestAfcBMCUResumeUnloaded:
     def _rig(self, monkeypatch: pytest.MonkeyPatch, route: int = ROUTE_LOADED,
              motion: int = MOTION_ON_USE) -> Tuple[UnitRig, Any]:
@@ -21965,6 +22053,72 @@ class TestAfcBMCUResumeUnloaded:
         rig.unit._resume_unloaded(connection_of(rig), lane)
         assert ("debug", "BMCU BMCU_1: status refresh failed: link busy") in rig.logger.messages
         assert rig.unit._strand_of(lane) == "unretracted"
+
+
+class TestAfcBMCUSystemTestRemoved:
+    FAULT = "<span class=error--text>CHECK FILAMENT Prep: False - Load: True</span>"
+
+    def _rig(self, monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> Tuple[UnitRig, Any]:
+        rig = make_unit(monkeypatch, **kwargs)
+        rig.wire.present[0] = 0
+        rig.wire.route[0] = ROUTE_LOADED
+        # Seen empty before PREP, as at a start: the removal itself is not logged here.
+        connection_of(rig).refresh()
+        rig.logger.messages.clear()
+        lane = _in_tool(rig)
+        _afc_set_tool_unloaded(rig, lane)
+        return rig, lane
+
+    def test_a_lane_taken_out_by_hand_preps_as_empty(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, lane = self._rig(monkeypatch)
+        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.logger.messages == [("raw", REMOVED_LINE)] + _log(EMPTY)
+        assert (lane.tool_loaded, lane.extruder_obj.lane_loaded) == (False, None)
+        assert lane.current_led_state == "not_ready"
+        assert rig.wire.route[0] == ROUTE_EMPTY
+        assert rig.unit._strand_of(lane) is None
+
+    def test_filament_at_the_head_sensor_keeps_the_fault(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, lane = self._rig(monkeypatch)
+        lane.sensor = True
+        assert rig.unit.system_Test(lane, 0.0, False, False) is False
+        assert rig.logger.messages == _log(self.FAULT)
+        assert (lane.tool_loaded, lane.extruder_obj.lane_loaded) == (True, "lane1")
+        assert lane.current_led_state == "fault"
+
+    def test_a_head_without_a_sensor_keeps_the_fault(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, lane = self._rig(monkeypatch, tool_start=None)
+        assert rig.unit.system_Test(lane, 0.0, False, False) is False
+        assert rig.logger.messages == _log(self.FAULT)
+        assert lane.tool_loaded is True
+
+    def test_a_head_that_holds_another_lane_is_left_alone(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, lane = self._rig(monkeypatch)
+        lane.extruder_obj.lane_loaded = "lane2"
+        assert rig.unit.system_Test(lane, 0.0, False, False) is False
+        assert lane.set_tool_unloaded_calls == []
+        assert lane.extruder_obj.lane_loaded == "lane2"
+        assert rig.logger.messages == _log(self.FAULT)
+
+    def test_an_empty_lane_that_was_not_loaded_clears_no_toolhead(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, lane = self._rig(monkeypatch)
+        lane.tool_loaded = False
+        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert lane.set_tool_unloaded_calls == []
+        assert rig.logger.messages == _log(EMPTY)
+
+    def test_a_real_hub_still_reading_filament_keeps_the_fault(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, lane = self._rig(monkeypatch, hub_virtual=False)
+        lane._load_state = True
+        assert rig.unit.system_Test(lane, 0.0, False, False) is False
+        assert lane.tool_loaded is False
+        assert rig.logger.messages == [("raw", REMOVED_LINE)] + _log(self.FAULT)
 
 
 class TestAfcBMCUSystemTestHeadClear:
@@ -22672,6 +22826,9 @@ class TestAfcBMCUInitIdleAndReadings:
         assert unit.passive_when_idle is True
         assert unit._resting == set()
         assert unit._rest_timer is None
+        assert unit._jam_timer is None
+        assert unit._jam_since == {}
+        assert unit._jam_pausing is False
         handlers = rig.printer._event_handlers
         assert unit._handle_idle in handlers["idle_timeout:idle"]
         assert unit._handle_idle in handlers["idle_timeout:ready"]
@@ -22701,7 +22858,7 @@ class TestAfcBMCUHandleReadyReadingsTimer:
         rig = make_unit(monkeypatch, connected=False, values={"readings_log_interval": 0.0})
         rig.unit.handle_ready()
         assert rig.unit._readings_timer is None
-        assert rig.reactor.timers == [rig.unit._rest_timer]
+        assert rig.reactor.timers == [rig.unit._rest_timer, rig.unit._jam_timer]
         assert rig.logger.messages == []
 
     def test_registers_the_rest_timer_unscheduled(self, monkeypatch: pytest.MonkeyPatch
@@ -22725,7 +22882,7 @@ class TestAfcBMCUHandleReadyReadingsTimer:
             "stop_follow_on_idle": False, "passive_when_idle": False})
         rig.unit.handle_ready()
         assert rig.unit._rest_timer is None
-        assert rig.reactor.timers == [rig.unit._readings_timer]
+        assert rig.reactor.timers == [rig.unit._jam_timer, rig.unit._readings_timer]
 
 
 class TestAfcBMCUHandleActive:
@@ -23007,6 +23164,226 @@ class TestAfcBMCULogReadings:
         assert rig.logger.messages == [("debug", READINGS_REST.replace(old, new))]
         assert rig.unit._readings_state == (
             tuple(status["route_state"]), tuple(status["motion"]), tuple(status["present"]))
+
+
+def _feeding_a_print(monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> UnitRig:
+    """
+    A rig whose lane1 feeds a running print from the head on the shuttle.
+
+    :param monkeypatch: pytest monkeypatch
+    :param kwargs: make_unit arguments
+    :return UnitRig: the rig
+    """
+    rig = make_unit(monkeypatch, **kwargs)
+    lane = _loaded_in_head(rig, "lane1")
+    lane.extruder_obj.picked = True
+    rig.afc.function.is_printing.return_value = True
+    return rig
+
+
+def _watch(rig: UnitRig, buffer_pct: int = 53, pwm: int = -550, after: float = 0.0,
+           motion: int = MOTION_ON_USE, present: int = 1) -> None:
+    """
+    Give the jam watch one status of lane1.
+
+    :param rig: the rig
+    :param buffer_pct: buffer reading
+    :param pwm: motor PWM
+    :param after: seconds since the status before
+    :param motion: channel motion
+    :param present: channel switch
+    """
+    rig.reactor._monotonic += after
+    rig.unit._watch_for_jam(_reading_status(
+        rig, motion=[motion, 0, 0, 0], present=[present, 0, 0, 0],
+        buffer_pct=[buffer_pct, 50, 50, 50], pwm=[pwm, 0, 0, 0]))
+
+
+def _jam_message(reason: str, buffer_pct: int) -> str:
+    return (f"BMCU {UNIT}: lane1 does not get its filament to extruder: {reason} (buffer "
+            f"{buffer_pct}%). It ran out, is held at the spool or is jammed in the unit. Free "
+            "or replace the filament, then resume.")
+
+
+class TestAfcBMCUJamTick:
+    @pytest.mark.parametrize("printing,sent", [(True, [MSG_GET_STATUS]), (False, [])])
+    def test_a_status_is_asked_for_only_in_a_print(
+            self, monkeypatch: pytest.MonkeyPatch, printing: bool, sent: List[int]) -> None:
+        rig = make_unit(monkeypatch)
+        rig.afc.function.is_printing.return_value = printing
+        assert rig.unit._jam_tick(50.0) == 52.0
+        rig.reactor.idle()
+        assert [item[0] for item in rig.wire.received] == sent
+
+    def test_without_a_link_it_keeps_ticking(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch, connected=False)
+        rig.afc.function.is_printing.return_value = True
+        assert rig.unit._jam_tick(50.0) == 52.0
+        assert rig.logger.messages == []
+
+
+class TestAfcBMCUWatchForJam:
+    def test_a_buffer_that_stays_low_pauses_the_print(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = _feeding_a_print(monkeypatch)
+        pause = Recorder()
+        monkeypatch.setattr(rig.unit, "_pause_for_jam", pause)
+        _watch(rig, buffer_pct=34)
+        _watch(rig, buffer_pct=20, after=4.5)
+        assert rig.unit._jam_pausing is False
+        _watch(rig, buffer_pct=9, after=0.5)
+        assert rig.unit._jam_pausing is True
+        assert rig.unit._jam_since == {}
+        rig.reactor.run_callbacks()
+        assert pause.calls == [((_jam_message("its buffer stayed under 35% for 5s", 9),), {})]
+
+    def test_a_buffer_at_the_limit_is_not_low(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = _feeding_a_print(monkeypatch)
+        _watch(rig, buffer_pct=35)
+        _watch(rig, buffer_pct=35, after=60.0)
+        assert rig.unit._jam_since == {}
+        assert rig.unit._jam_pausing is False
+
+    @pytest.mark.parametrize("pwm", [-800, 900])
+    def test_a_motor_at_full_power_pauses_after_jam_timeout(
+            self, monkeypatch: pytest.MonkeyPatch, pwm: int) -> None:
+        rig = _feeding_a_print(monkeypatch, values={"jam_timeout": 12.0})
+        pause = Recorder()
+        monkeypatch.setattr(rig.unit, "_pause_for_jam", pause)
+        _watch(rig, buffer_pct=45, pwm=pwm)
+        _watch(rig, buffer_pct=45, pwm=pwm, after=11.5)
+        assert rig.unit._jam_pausing is False
+        _watch(rig, buffer_pct=45, pwm=pwm, after=0.5)
+        assert rig.unit._jam_pausing is True
+        rig.reactor.run_callbacks()
+        assert pause.calls == [((_jam_message("its motor ran at full power for 12s", 45),), {})]
+
+    def test_a_motor_under_full_power_is_no_sign(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = _feeding_a_print(monkeypatch)
+        _watch(rig, pwm=-799)
+        _watch(rig, pwm=-799, after=60.0)
+        assert rig.unit._jam_since == {}
+        assert rig.unit._jam_pausing is False
+
+    def test_a_break_in_a_sign_starts_its_time_again(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = _feeding_a_print(monkeypatch)
+        _watch(rig, buffer_pct=20)
+        _watch(rig, buffer_pct=53, after=4.0)
+        _watch(rig, buffer_pct=20, after=2.0)
+        assert rig.unit._jam_since == {("lane1", "buffer"): rig.reactor.monotonic()}
+        assert rig.unit._jam_pausing is False
+
+    @pytest.mark.parametrize("fields", [{"motion": MOTION_STOP_ON_USE}, {"present": 0}])
+    def test_a_lane_that_does_not_follow_or_is_empty_is_not_watched(
+            self, monkeypatch: pytest.MonkeyPatch, fields: Dict[str, int]) -> None:
+        rig = _feeding_a_print(monkeypatch)
+        _watch(rig, buffer_pct=9, pwm=-900, **fields)
+        _watch(rig, buffer_pct=9, pwm=-900, after=60.0, **fields)
+        assert rig.unit._jam_since == {}
+        assert rig.unit._jam_pausing is False
+
+    @pytest.mark.parametrize("lane_loaded,picked", [("lane2", True), ("lane1", False)])
+    def test_a_lane_that_does_not_feed_the_active_head_is_not_watched(
+            self, monkeypatch: pytest.MonkeyPatch, lane_loaded: str, picked: bool) -> None:
+        rig = _feeding_a_print(monkeypatch)
+        extruder = rig.lane("lane1").extruder_obj
+        extruder.lane_loaded = lane_loaded
+        extruder.picked = picked
+        _watch(rig, buffer_pct=9, pwm=-900)
+        _watch(rig, buffer_pct=9, pwm=-900, after=60.0)
+        assert rig.unit._jam_since == {}
+        assert rig.unit._jam_pausing is False
+
+    @pytest.mark.parametrize("printing,in_toolchange,pausing", [
+        (False, False, False), (True, True, False), (True, False, True)])
+    def test_outside_plain_printing_the_times_are_forgotten(
+            self, monkeypatch: pytest.MonkeyPatch, printing: bool, in_toolchange: bool,
+            pausing: bool) -> None:
+        rig = _feeding_a_print(monkeypatch)
+        _watch(rig, buffer_pct=9)
+        assert ("lane1", "buffer") in rig.unit._jam_since
+        rig.afc.function.is_printing.return_value = printing
+        rig.afc.in_toolchange = in_toolchange
+        rig.unit._jam_pausing = pausing
+        rig.reactor.callbacks.clear()
+        _watch(rig, buffer_pct=9, after=60.0)
+        assert rig.unit._jam_since == {}
+        assert rig.unit._jam_pausing is pausing
+        assert rig.reactor.callbacks == []
+
+
+class TestAfcBMCUJamSignS:
+    def test_it_counts_from_the_first_sight_and_forgets_a_break(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        lane = rig.lane("lane1")
+        assert rig.unit._jam_sign_s(lane, "buffer", True, 10.0) == 0.0
+        assert rig.unit._jam_sign_s(lane, "buffer", True, 13.5) == 3.5
+        assert rig.unit._jam_sign_s(lane, "motor", True, 14.0) == 0.0
+        assert rig.unit._jam_sign_s(lane, "buffer", False, 15.0) == 0.0
+        assert rig.unit._jam_since == {("lane1", "motor"): 14.0}
+
+
+class TestAfcBMCUPauseForJam:
+    def _rig(self, monkeypatch: pytest.MonkeyPatch, held: List[bool],
+             shutdown: bool = False) -> Tuple[UnitRig, List[Any]]:
+        rig = _feeding_a_print(monkeypatch)
+        rig.unit._jam_pausing = True
+        steps: List[Any] = []
+        mutex = types.SimpleNamespace(test=lambda: held.pop(0) if held else False)
+        monkeypatch.setattr(rig.unit.gcode, "get_mutex", lambda: mutex)
+        monkeypatch.setattr(rig.printer, "is_shutdown", lambda: shutdown, raising=False)
+        monkeypatch.setattr(rig.reactor, "pause", lambda until: steps.append("wait"))
+        rig.afc.error.pause_resume.send_pause_command.side_effect = (
+            lambda: steps.append("stop file"))
+        rig.afc.error.AFC_error.side_effect = (
+            lambda message, pause: steps.append((message, pause, rig.unit._jam_pausing)))
+        return rig, steps
+
+    def test_the_running_command_finishes_before_the_pause(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, steps = self._rig(monkeypatch, held=[True, True, False])
+        rig.unit._pause_for_jam("held")
+        assert steps == ["stop file", "wait", "wait", ("held", True, True)]
+        assert rig.unit._jam_pausing is False
+
+    def test_a_print_that_already_stopped_is_left_alone(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, steps = self._rig(monkeypatch, held=[])
+        rig.afc.function.is_printing.return_value = False
+        rig.unit._pause_for_jam("held")
+        assert steps == []
+        assert rig.unit._jam_pausing is False
+
+    def test_a_shutdown_ends_the_wait(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, steps = self._rig(monkeypatch, held=[True, True], shutdown=True)
+        rig.unit._pause_for_jam("held")
+        assert steps == ["stop file", ("held", True, True)]
+
+    def test_a_failed_pause_leaves_the_watch_on(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig, _ = self._rig(monkeypatch, held=[])
+        rig.afc.error.AFC_error.side_effect = RuntimeError("no pause")
+        with pytest.raises(RuntimeError, match="no pause"):
+            rig.unit._pause_for_jam("held")
+        assert rig.unit._jam_pausing is False
+
+
+class TestAfcBMCUOnStatusJam:
+    def test_a_frame_reaches_the_jam_watch(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = _feeding_a_print(monkeypatch)
+        _following(rig, "lane1")
+        rig.unit._jam_since.clear()
+        rig.wire.pwm[0] = -900
+        push_status(rig)
+        assert list(rig.unit._jam_since) == [("lane1", "motor")]
+
+    def test_an_operation_forgets_the_times(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = _feeding_a_print(monkeypatch)
+        rig.unit._jam_since[("lane1", "motor")] = 1.0
+        rig.unit._operation_active = True
+        push_status(rig)
+        assert rig.unit._jam_since == {}
 
 
 class TestAfcBMCUOnStatusReadings:
