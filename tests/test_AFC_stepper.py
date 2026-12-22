@@ -16,7 +16,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 import pytest
 
-from extras.AFC_stepper import AFCExtruderStepper, TrapqAppendWrapper
+from extras.AFC_stepper import AFCExtruderStepper, TrapqAppendWrapper, _alloc_x_stepper_kinematics
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -136,32 +136,32 @@ class TestSetCurrent:
     def test_no_script_when_tmc_print_current_is_none(self):
         s = _make_stepper()
         s.tmc_print_current = None
-        s._set_current(1.0)
+        s._set_current(1.0, gcmd=MagicMock())
         s.afc.gcode.run_script_from_command.assert_not_called()
 
     def test_no_script_when_current_arg_is_none(self):
         s = _make_stepper()
         s.tmc_print_current = 0.8
-        s._set_current(None)
+        s._set_current(None, gcmd=MagicMock())
         s.afc.gcode.run_script_from_command.assert_not_called()
 
     def test_runs_script_when_both_set(self):
         s = _make_stepper()
         s.tmc_print_current = 0.8
-        s._set_current(0.6)
+        s._set_current(0.6, gcmd=MagicMock())
         s.afc.gcode.run_script_from_command.assert_called_once()
 
     def test_script_contains_stepper_name(self):
         s = _make_stepper(name="lane1")
         s.tmc_print_current = 0.8
-        s._set_current(0.6)
+        s._set_current(0.6, gcmd=MagicMock())
         script = s.afc.gcode.run_script_from_command.call_args[0][0]
         assert "lane1" in script
 
     def test_script_contains_current_value(self):
         s = _make_stepper()
         s.tmc_print_current = 0.8
-        s._set_current(0.6)
+        s._set_current(0.6, gcmd=MagicMock())
         script = s.afc.gcode.run_script_from_command.call_args[0][0]
         assert "0.6" in script
 
@@ -175,17 +175,18 @@ class TestCurrentHelpers:
         s.tmc_load_current = 1.2
         s._print_current_set = True
         s._set_current = MagicMock()
-        s.set_load_current()
-        s._set_current.assert_called_once_with(1.2, None)
+        gcmd = MagicMock()
+        s.set_load_current(gcmd=gcmd)
+        s._set_current.assert_called_once_with(1.2, gcmd=gcmd)
         assert not s._print_current_set
-    
+
     def test_set_load_current_print_current_not_set(self):
         s = _make_stepper()
         s.tmc_print_current = 0.8
         s.tmc_load_current = 1.2
         s._print_current_set = False
         s._set_current = MagicMock()
-        s.set_load_current()
+        s.set_load_current(gcmd=MagicMock())
         s._set_current.assert_not_called()
 
     def test_set_load_current_print_current_not_set_called_twice(self):
@@ -194,9 +195,10 @@ class TestCurrentHelpers:
         s.tmc_load_current = 1.2
         s._print_current_set = True
         s._set_current = MagicMock()
-        s.set_load_current()
-        s.set_load_current()
-        s._set_current.assert_called_once_with(1.2, None)
+        gcmd = MagicMock()
+        s.set_load_current(gcmd=gcmd)
+        s.set_load_current(gcmd=gcmd)
+        s._set_current.assert_called_once_with(1.2, gcmd=gcmd)
         assert not s._print_current_set
 
     def test_set_print_current_calls_set_current_with_print_value(self):
@@ -204,8 +206,9 @@ class TestCurrentHelpers:
         s.tmc_print_current = 0.5
         s.tmc_load_current = 1.0
         s._set_current = MagicMock()
-        s.set_print_current()
-        s._set_current.assert_called_once_with(0.5, None)
+        gcmd = MagicMock()
+        s.set_print_current(gcmd=gcmd)
+        s._set_current.assert_called_once_with(0.5, gcmd=gcmd)
         assert s._print_current_set
 
     def test_set_print_current_calls_set_current_with_print_value_called_twice(self):
@@ -213,9 +216,10 @@ class TestCurrentHelpers:
         s.tmc_print_current = 0.5
         s.tmc_load_current = 1.0
         s._set_current = MagicMock()
-        s.set_print_current()
-        s.set_print_current()
-        s._set_current.assert_called_once_with(0.5, None)
+        gcmd = MagicMock()
+        s.set_print_current(gcmd=gcmd)
+        s.set_print_current(gcmd=gcmd)
+        s._set_current.assert_called_once_with(0.5, gcmd=gcmd)
         assert s._print_current_set
 
     def test_set_print_current_call_already_enabled(self):
@@ -224,7 +228,7 @@ class TestCurrentHelpers:
         s.tmc_print_current = 0.5
         s.tmc_load_current = 1.0
         s._set_current = MagicMock()
-        s.set_print_current()
+        s.set_print_current(gcmd=MagicMock())
         s._set_current.assert_not_called()
 
 
@@ -248,6 +252,25 @@ class TestUpdateRotationDistance:
         s.base_rotation_dist = 8.0
         s.update_rotation_distance(4.0)
         s.extruder_stepper.stepper.set_rotation_distance.assert_called_once_with(2.0)
+
+
+# ── get_current_rotation_distance ────────────────────────────────────────────
+
+class TestGetCurrentRotationDistance:
+    def test_returns_steppers_currently_set_rotation_distance(self):
+        s = _make_stepper()
+        s.extruder_stepper.stepper.get_rotation_distance.return_value = (3.21, 16)
+        assert s.get_current_rotation_distance() == 3.21
+
+
+# ── set_current_rotation_distance ────────────────────────────────────────────
+
+class TestSetCurrentRotationDistance:
+    def test_sets_rotation_distance_directly_without_base_multiplier_math(self):
+        s = _make_stepper()
+        s.base_rotation_dist = 8.0
+        s.set_current_rotation_distance(5.55)
+        s.extruder_stepper.stepper.set_rotation_distance.assert_called_once_with(5.55)
 
 
 # ── get_kinematics / get_steppers / calc_position ────────────────────────────
@@ -334,7 +357,7 @@ class TestSyncUnsync:
         s = _make_stepper(extruder_name="extruder")
         s._set_current = MagicMock()
         s.set_print_current = MagicMock()
-        s.sync_to_extruder(update_current=False)
+        s.sync_to_extruder(update_current=False, gcmd=MagicMock())
         s.extruder_stepper.sync_to_extruder.assert_called_once_with("extruder")
 
     def test_sync_calls_extruder_stepper_sync_already_synced(self):
@@ -342,7 +365,7 @@ class TestSyncUnsync:
         s._synced_to_extruder = "extruder"
         s._set_current = MagicMock()
         s.set_print_current = MagicMock()
-        s.sync_to_extruder(update_current=True)
+        s.sync_to_extruder(update_current=True, gcmd=MagicMock())
         s.extruder_stepper.sync_to_extruder.assert_not_called()
         s.set_print_current.assert_called_once()
 
@@ -355,7 +378,7 @@ class TestSyncUnsync:
         s._synced_to_extruder = "extruder1"
         s._set_current = MagicMock()
         s.set_print_current = MagicMock()
-        s.sync_to_extruder(update_current=True)
+        s.sync_to_extruder(update_current=True, gcmd=MagicMock())
         s.extruder_stepper.sync_to_extruder.assert_called_once_with("extruder")
         assert s._synced_to_extruder == "extruder"
 
@@ -363,42 +386,42 @@ class TestSyncUnsync:
         s = _make_stepper(extruder_name="extruder")
         s._set_current = MagicMock()
         s.set_print_current = MagicMock()
-        s.sync_to_extruder(update_current=False)
-        s.sync_to_extruder(update_current=False)
+        s.sync_to_extruder(update_current=False, gcmd=MagicMock())
+        s.sync_to_extruder(update_current=False, gcmd=MagicMock())
         s.extruder_stepper.sync_to_extruder.assert_called_once_with("extruder")
         assert s._synced_to_extruder
 
     def test_sync_calls_set_print_current_when_update_current(self):
         s = _make_stepper(extruder_name="extruder")
         s.set_print_current = MagicMock()
-        s.sync_to_extruder(update_current=True)
+        s.sync_to_extruder(update_current=True, gcmd=MagicMock())
         s.set_print_current.assert_called_once()
 
     def test_sync_calls_set_print_current_when_update_current_called_twice(self):
         s = _make_stepper(extruder_name="extruder")
         s.set_print_current = MagicMock()
-        s.sync_to_extruder(update_current=True)
-        s.sync_to_extruder(update_current=True)
+        s.sync_to_extruder(update_current=True, gcmd=MagicMock())
+        s.sync_to_extruder(update_current=True, gcmd=MagicMock())
         s.extruder_stepper.sync_to_extruder.assert_called_once_with("extruder")
 
     def test_sync_calls_set_print_current_when_update_current_synced_set(self):
         s = _make_stepper(extruder_name="extruder")
         s._synced_to_extruder = "extruder"
         s.set_print_current = MagicMock()
-        s.sync_to_extruder(update_current=True)
+        s.sync_to_extruder(update_current=True, gcmd=MagicMock())
         s.extruder_stepper.sync_to_extruder.assert_not_called()
         s.set_print_current.assert_called_once()
 
     def test_sync_skips_set_print_current_when_update_current_false(self):
         s = _make_stepper(extruder_name="extruder")
         s.set_print_current = MagicMock()
-        s.sync_to_extruder(update_current=False)
+        s.sync_to_extruder(update_current=False, gcmd=MagicMock())
         s.set_print_current.assert_not_called()
 
     def test_sync_uses_override_extruder_name(self):
         s = _make_stepper(extruder_name="extruder")
         s.set_print_current = MagicMock()
-        s.sync_to_extruder(update_current=False, th_extruder_name="extruder2")
+        s.sync_to_extruder(update_current=False, th_extruder_name="extruder2", gcmd=MagicMock())
         s.extruder_stepper.sync_to_extruder.assert_called_once_with("extruder2")
         assert s._synced_to_extruder == "extruder2"
 
@@ -408,7 +431,7 @@ class TestSyncUnsync:
         s = _make_stepper(extruder_name="extruder")
         s._synced_to_extruder = "extruder1"
         s.set_print_current = MagicMock()
-        s.sync_to_extruder(update_current=False, th_extruder_name="extruder2")
+        s.sync_to_extruder(update_current=False, th_extruder_name="extruder2", gcmd=MagicMock())
         s.extruder_stepper.sync_to_extruder.assert_called_once_with("extruder2")
         assert s._synced_to_extruder == "extruder2"
 
@@ -416,28 +439,28 @@ class TestSyncUnsync:
         s = _make_stepper()
         s.set_load_current = MagicMock()
         s._synced_to_extruder = "extruder"
-        s.unsync_to_extruder(update_current=False)
+        s.unsync_to_extruder(update_current=False, gcmd=MagicMock())
         s.extruder_stepper.sync_to_extruder.assert_called_once_with(None)
         assert s._synced_to_extruder is None
 
     def test_unsync_calls_set_load_current_when_update_current(self):
         s = _make_stepper()
         s.set_load_current = MagicMock()
-        s.unsync_to_extruder(update_current=True)
+        s.unsync_to_extruder(update_current=True, gcmd=MagicMock())
         s.set_load_current.assert_called_once()
 
     def test_unsync_skips_set_load_current_when_update_current_false(self):
         s = _make_stepper()
         s.set_load_current = MagicMock()
-        s.unsync_to_extruder(update_current=False)
+        s.unsync_to_extruder(update_current=False, gcmd=MagicMock())
         s.set_load_current.assert_not_called()
 
     def test_unsync_synced_twice(self):
         s = _make_stepper()
         s._synced_to_extruder = "extruder"
         s.set_load_current = MagicMock()
-        s.unsync_to_extruder(update_current=False)
-        s.unsync_to_extruder(update_current=False)
+        s.unsync_to_extruder(update_current=False, gcmd=MagicMock())
+        s.unsync_to_extruder(update_current=False, gcmd=MagicMock())
         s.extruder_stepper.sync_to_extruder.assert_called_once_with(None)
         assert s._synced_to_extruder is None
 
@@ -445,8 +468,8 @@ class TestSyncUnsync:
         s = _make_stepper()
         s._synced_to_extruder = None
         s.set_load_current = MagicMock()
-        s.unsync_to_extruder(update_current=False)
-        s.unsync_to_extruder(update_current=False)
+        s.unsync_to_extruder(update_current=False, gcmd=MagicMock())
+        s.unsync_to_extruder(update_current=False, gcmd=MagicMock())
         s.extruder_stepper.sync_to_extruder.assert_not_called()
         assert not s._synced_to_extruder
 
@@ -455,14 +478,14 @@ class TestSyncUnsync:
         s.set_print_current = MagicMock()
         gcmd = MagicMock()
         s.sync_to_extruder(update_current=True, gcmd=gcmd)
-        s.set_print_current.assert_called_once_with(gcmd)
+        s.set_print_current.assert_called_once_with(gcmd=gcmd)
 
     def test_unsync_passes_gcmd_to_set_load_current(self):
         s = _make_stepper()
         s.set_load_current = MagicMock()
         gcmd = MagicMock()
         s.unsync_to_extruder(update_current=True, gcmd=gcmd)
-        s.set_load_current.assert_called_once_with(gcmd)
+        s.set_load_current.assert_called_once_with(gcmd=gcmd)
 
 # ── TrapqAppendWrapper  ───────────────────────────────────────────────────
  
@@ -553,6 +576,41 @@ class TestTrapqAppend:
         fn = MagicMock()
         obj.trapq_append(fn, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
         assert fn.call_count == 1
+
+
+# ── _alloc_x_stepper_kinematics ───────────────────────────────────────────────
+
+class TestAllocXStepperKinematics:
+    def test_calls_coefficient_signature_when_three_args(self):
+        """Current Klipper's 3-arg cartesian_stepper_alloc(double, double, double)
+        must be called with the x-axis coefficients, not the old axis char."""
+        _, ffi_main, ffi_lib = _make_chelper_mock(num_args=3)
+        _alloc_x_stepper_kinematics(ffi_main, ffi_lib)
+        ffi_lib.cartesian_stepper_alloc.assert_called_once_with(1., 0., 0.)
+
+    def test_calls_char_signature_when_not_three_args(self):
+        """Kalico/older Klipper's 1-arg cartesian_stepper_alloc(char) must be
+        called with the old axis char, not coefficients."""
+        _, ffi_main, ffi_lib = _make_chelper_mock(num_args=1)
+        _alloc_x_stepper_kinematics(ffi_main, ffi_lib)
+        ffi_lib.cartesian_stepper_alloc.assert_called_once_with(b'x')
+
+    def test_typeof_called_with_cartesian_stepper_alloc(self):
+        """ffi_main.typeof() must receive ffi_lib.cartesian_stepper_alloc as its
+        argument, so the detection inspects the right function."""
+        _, ffi_main, ffi_lib = _make_chelper_mock(num_args=3)
+        _alloc_x_stepper_kinematics(ffi_main, ffi_lib)
+        ffi_main.typeof.assert_called_once_with(ffi_lib.cartesian_stepper_alloc)
+
+    def test_returns_ffi_main_gc_result(self):
+        """The allocated pointer must be wrapped with ffi_main.gc(ptr, ffi_lib.free)
+        so Python's garbage collector frees the C allocation."""
+        _, ffi_main, ffi_lib = _make_chelper_mock(num_args=3)
+        result = _alloc_x_stepper_kinematics(ffi_main, ffi_lib)
+        ffi_main.gc.assert_called_once_with(
+            ffi_lib.cartesian_stepper_alloc.return_value, ffi_lib.free)
+        assert result is ffi_main.gc.return_value
+
 
 class TestDoEnable:
     def test_do_enable_enable_lines_is_none(self):
@@ -737,6 +795,28 @@ class TestHandleReadyFpsEndstops:
 
         s._add_endstop.assert_not_called()
 
+    def test_registers_fps_endstops_when_buffer_is_comp(self):
+        """type=COMP builds the same AFCFPSBuffer class as FPS_PSF (see
+        AFC_buffer.py's load_config_prefix) and is treated the same way here
+        via FPS_PSF_TYPES, so it must register these endstops too."""
+        s = _make_stepper()
+        s._add_endstop = MagicMock()
+        s.buffer_obj = MagicMock()
+        s.buffer_obj.type = "COMP"
+        s.buffer_obj.fps_endstop = "SENTINEL_ADVANCE_ENDSTOP"
+        s.buffer_obj.fps_trailing_endstop = "SENTINEL_TRAILING_ENDSTOP"
+
+        with patch.object(AFCLane, "_handle_ready", return_value=None):
+            s._handle_ready()
+
+        registered = {call.args[0]: (call.args[2], call.kwargs.get("mcu_endstop"))
+                     for call in s._add_endstop.call_args_list}
+        assert "tool_start" not in registered
+        assert registered == {
+            "buffer_advance": ("lane1_buffer_adv", "SENTINEL_ADVANCE_ENDSTOP"),
+            "buffer_trailing": ("lane1_buffer_trailing", "SENTINEL_TRAILING_ENDSTOP"),
+        }
+
     def test_skips_fps_endstops_when_no_buffer_obj(self):
         s = _make_stepper()
         s._add_endstop = MagicMock()
@@ -847,6 +927,26 @@ class TestInitEndstopsFpsPfsBuffer:
 
         with pytest.raises(Exception):
             s._init_endstops()
+
+    def test_comp_type_missing_advance_pin_skips_without_error(self):
+        """COMP shares AFCFPSBuffer with FPS_PSF (see AFC_buffer.py's
+        load_config_prefix) and is now in FPS_PSF_TYPES, so it must skip
+        the missing-advance_pin error the same way a true FPS_PSF buffer
+        does, rather than raising like "switched" does."""
+        s = self._make_endstop_stepper({
+            ("AFC_extruder", "extruder", "pin_tool_start"): "buffer",
+            ("AFC_extruder", "extruder", "buffer"): "Comp_1",
+            ("AFC_buffer", "Comp_1", "advance_pin"): None,
+            ("AFC_buffer", "Comp_1", "trailing_pin"): None,
+            ("AFC_buffer", "Comp_1", "type"): "COMP",
+        })
+        s.buffer_name = "Comp_1"
+
+        s._init_endstops()  # should not raise
+
+        tool_start_calls = [c for c in s._add_endstop.call_args_list
+                            if c.args[0] == "tool_start"]
+        assert tool_start_calls == []
 
     def test_switched_buffer_with_advance_pin_registers_tool_start(self):
         """Regression check: normal switched-buffer path is unaffected by the

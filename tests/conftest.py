@@ -6,7 +6,12 @@ here at the module level so that all test files can import AFC extras modules
 without a running Klipper instance.
 """
 
+# Opts in to the `pytester` fixture, used by test_klippy_conftest.py to run the
+# tests/klippy/ pytest plugin end to end against a fake klippy.py.
+pytest_plugins = ["pytester"]
+
 import configparser
+import inspect
 import logging
 import logging.handlers
 import os
@@ -214,6 +219,16 @@ def _make_klippy_ready_mock():
     class Printer:
         pass
     mod.Printer = Printer
+    return mod
+
+def _make_filament_protocol_mock():
+    mod = types.ModuleType("filament_protocol")
+    mod.FILAMENT_PROTO_MAIN_TYPE_MAPPING = {
+        "PLA": 1, "PETG": 2, "ABS": 3, "TPU": 4, "PVA": 5, "ASA": 6, "PA": 9,
+        "PA-CF": 10, "PA-GF": 11, "PC": 12, "PETG-CF": 17, "PLA-CF": 20,
+        "PEBA": 22, "TPE": 23, "PAHT-CF": 24, "PA6-CF": 25, "PA6-GF": 26,
+        "ASA-CF": 27, "Reserved": 0,
+    }
     return mod
 
 def _make_print_task_config():
@@ -564,6 +579,7 @@ class MockAFC:
         self.prep_done = False
         self.spoolman = None
         self.disable_weight_check = False
+        self.u1_outside_map_enable = False
         self.ignore_spoolman_material_temps = False
         self.auto_spool_switch = False
         self.auto_spool_switch_threshold = 25.0
@@ -616,6 +632,9 @@ class MockAFC:
         self.manual_home_has_probe_pos_param = False
         self.manual_home_requires_gcmd = False
 
+        self._rsfc_accepts_gcmd = "gcmd" in inspect.signature(
+            self.gcode.run_script_from_command).parameters
+
     # Real afc.run_script only touches self.gcode, so it runs unmodified here
     # instead of being duplicated.
     run_script = _AFC.run_script
@@ -665,6 +684,20 @@ class MockPrinter:
         if val is not default:
             self._objects[name] = val
         return val
+
+    def lookup_objects(self, module=None):
+        """Mirrors real Klipper's Printer.lookup_objects: with no module,
+        every registered object; with one, every "<module> <name>" section
+        plus a bare "<module>" section if one was registered under that
+        exact name."""
+        if module is None:
+            return list(self._objects.items())
+        prefix = module + ' '
+        objs = [(name, self._objects[name]) for name in self._objects
+                if name.startswith(prefix)]
+        if module in self._objects:
+            return [(module, self._objects[module])] + objs
+        return objs
 
     _NO_DEFAULT = object()
 
@@ -768,6 +801,21 @@ class MockConfig:
     def getlists(self, option, default=_MOCK_CONFIG_SENTINEL, **kwargs):
         val = self._require(option, default)
         return val if val is not None else ()
+
+    def getfloatlist(self, option, default=_MOCK_CONFIG_SENTINEL, sep=',', count=None, **kwargs):
+        try:
+            val = self.fileconfig.get(self.section, option)
+        except Exception:
+            val = self._require(option, default)
+        if val is None:
+            return None
+        parts = val.split(sep) if isinstance(val, str) else list(val)
+        result = tuple(float(p.strip()) for p in parts)
+        if count is not None and len(result) != count:
+            from configfile import error as KlipperError
+            error_str = f"Option '{option}' in section '{self.section}' must have {count} elements"
+            raise KlipperError(error_str)
+        return result
 
     def error(self, msg):
         from configfile import error as KlipperError

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 import sys
 import traceback
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
     from extras.AFC_logger import AFC_logger
     from extras.AFC_extruder import AFCExtruder
     from extras.AFC_lane import AFCLane
+    from extras.AFC_utils import AFCGcmd
 
 try: from extras.AFC_utils import ERROR_STR
 except:
@@ -1497,25 +1499,26 @@ class AFCParkedSwap:
         """
         for job in list(self.jobs.values()):
             if not job.running:
-                self._flush_leds(job)
+                self._flush_leds(job, gcmd="sub_command")
             if (not job.docked
                 or job.picked
                 or job.extruder is None
                 or not job.extruder.on_shuttle()):
                 continue
             if job.running:
-                self._picked_while_running(job)
+                self._picked_while_running(job, gcmd="sub_command")
             elif job.phase == PHASE_READY:
                 job.picked = True
                 self._close_without_finish(job, f"{job.extruder.name} was picked up without "
-                                                "CHANGE_TOOL_PARKED_FINISH", True)
+                                                "CHANGE_TOOL_PARKED_FINISH", True,
+                                           gcmd="sub_command")
             elif (job.report_at_finish
                   and self._left_past_hub(job)):
                 # A stopped or failed job with its lane past the hub, closed in this pick
                 job.picked = True
-                self._report_job_failure(job, False)
+                self._report_job_failure(job, False, gcmd="sub_command")
 
-    def _picked_while_running(self, job: ParkedSwapJob) -> None:
+    def _picked_while_running(self, job: ParkedSwapJob, *, gcmd: AFCGcmd) -> None:
         """
         A job's head was picked up with no finish command while its lanes were still
         moving. The job goes on and the picking command waits for it, with the finish's
@@ -1547,6 +1550,7 @@ class AFCParkedSwap:
         (AFC_functions.py:670-677).
 
         :param job: the running job
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         job.picked = True
         extruder = job.extruder
@@ -1562,19 +1566,20 @@ class AFCParkedSwap:
             self.logger.error(f"Parked swap on {job.key}: the background job is still "
                               f"running after {waited:.0f}s, the tool change goes on")
             return
-        self._flush_leds(job)
+        self._flush_leds(job, gcmd=gcmd)
         for lane in (job.outgoing, job.incoming):
             if lane.name != extruder.lane_loaded:
-                lane.unsync_to_extruder()
+                lane.unsync_to_extruder(gcmd=gcmd)
         if job.report_at_finish:
-            self._report_job_failure(job, False)
+            self._report_job_failure(job, False, gcmd=gcmd)
             return
         if job.phase == PHASE_READY:
             self._close_without_finish(job, f"{extruder.name} was picked up without "
                                             f"CHANGE_TOOL_PARKED_FINISH, the pick waited "
-                                            f"{waited:.0f}s for the background work", True)
+                                            f"{waited:.0f}s for the background work", True,
+                                       gcmd=gcmd)
 
-    def _flush_leds(self, job: ParkedSwapJob) -> None:
+    def _flush_leds(self, job: ParkedSwapJob, *, gcmd: AFCGcmd) -> None:
         """
         Set the light the background pull-back owes. The unit's LED hooks can run G-code
         (`SET_LED_EFFECT`, AFC_unit.py:520-521, 537-538) or queue a toolhead lookahead
@@ -1582,14 +1587,15 @@ class AFCParkedSwap:
         foreground only, and sets what `set_tool_unloaded` would have set (AFC_lane.py:1747).
 
         :param job: a job that is not running
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         if not job.led_pending:
             return
         job.led_pending = False
         if not job.outgoing.tool_loaded:
-            job.outgoing.unit_obj.lane_tool_unloaded(job.outgoing)
+            job.outgoing.unit_obj.lane_tool_unloaded(job.outgoing, gcmd=gcmd)
 
-    def _close_ready_job(self, job: ParkedSwapJob, reason: str) -> None:
+    def _close_ready_job(self, job: ParkedSwapJob, reason: str, *, gcmd: AFCGcmd) -> None:
         """
         Close a job that had finished its background work and was waiting for its finish
         command, or one that stopped or failed and whose lane is back in its unit
@@ -1599,11 +1605,12 @@ class AFCParkedSwap:
 
         :param job: the job
         :param reason: why no finish will run for it
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         job.phase = PHASE_CANCELLED
         job.result = RESULT_CANCELLED
         job.error = reason
-        self._flush_leds(job)
+        self._flush_leds(job, gcmd=gcmd)
         self.logger.info(f"Parked swap on {job.key} closed: {reason}")
 
     def _prestage_blocks_hub(self, lane: AFCLane) -> bool:
@@ -1623,7 +1630,8 @@ class AFCParkedSwap:
                     and not lane.is_direct_hub()
                     and hub.state)
 
-    def _close_without_finish(self, job: ParkedSwapJob, reason: str, inline: bool) -> bool:
+    def _close_without_finish(self, job: ParkedSwapJob, reason: str, inline: bool,
+                              *, gcmd: AFCGcmd) -> bool:
         """
         Close a ready job no finish will run for, or a stopped or failed one that left its
         lane past an occupied hub (`_report_job_failure`). A lane the docked feed left past an
@@ -1637,13 +1645,14 @@ class AFCParkedSwap:
         :param job: the ready job
         :param reason: why no finish will run for it
         :param inline: True to pull the lane back before returning
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return bool: True when the close said where the lane is instead of the tool change
             doing the swap: the unit no longer holds the record, or the pull-back failed
         """
         if not (job.prestaged
                 and self._prestage_blocks_hub(job.incoming)):
             lost = self._record_lost(job)
-            self._close_ready_job(job, reason)
+            self._close_ready_job(job, reason, gcmd=gcmd)
             if lost:
                 self.logger.error(f"Parked swap on {job.key}: {self._record_lost_text(job)}")
             return lost
@@ -1652,10 +1661,10 @@ class AFCParkedSwap:
             return False
         why = self._unstage(job)
         if why:
-            self._unstage_failed(job, why)
+            self._unstage_failed(job, why, gcmd=gcmd)
             return True
         self._close_ready_job(job, f"{reason}, {job.incoming.name} was pulled back to its "
-                                   "unit")
+                                   "unit", gcmd=gcmd)
         return False
 
     def _unstage(self, job: ParkedSwapJob) -> str:
@@ -1744,7 +1753,7 @@ class AFCParkedSwap:
         job.gear_fed = 0.0
         return ""
 
-    def _unstage_failed(self, job: ParkedSwapJob, reason: str) -> None:
+    def _unstage_failed(self, job: ParkedSwapJob, reason: str, *, gcmd: AFCGcmd) -> None:
         """
         A prestaged lane could not be pulled back. Nothing more is done: its filament is
         past the hub, so AFC's own check stops any stock load through that hub with its
@@ -1752,13 +1761,14 @@ class AFCParkedSwap:
 
         :param job: the job
         :param reason: why the pull-back failed
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         job.phase = PHASE_FAILED
         job.result = RESULT_FAILED
         job.error = f"{job.incoming.name} could not be pulled back: {reason}"
         job.report_at_finish = False
         job.reported = True
-        self._flush_leds(job)
+        self._flush_leds(job, gcmd=gcmd)
         gears = ""
         if job.gear_fed > 0:
             gears = (f" It is still {job.gear_fed:.0f}mm in the gears of {job.extruder.name}: "
@@ -1790,14 +1800,14 @@ class AFCParkedSwap:
         :param job: the job
         """
         job.doing = f"pulling {job.incoming.name} back to its unit for the stock tool change"
-        self._guard_commands(job)
+        self._guard_commands(job, gcmd="callback")
         try:
             why = self._unstage(job)
             if why:
-                self._unstage_failed(job, why)
+                self._unstage_failed(job, why, gcmd="callback")
             else:
                 self._close_ready_job(job, f"{job.close_reason}, {job.incoming.name} was "
-                                           "pulled back to its unit")
+                                           "pulled back to its unit", gcmd="callback")
         finally:
             self._release_commands(job)
             job.running = False
@@ -1847,7 +1857,7 @@ class AFCParkedSwap:
         if adapter is None:
             return None
         found: Callable[..., Any] = adapter
-        return lambda *args: found(self, unit, *args)
+        return lambda *args, **kwargs: found(self, unit, *args, **kwargs)
 
     def _unit_able(self, unit: Any) -> bool:
         """
@@ -1859,11 +1869,12 @@ class AFCParkedSwap:
         return (self._unit_method(unit, PULL_BACK_METHOD) is not None
                 and self._unit_method(unit, FEED_METHOD) is not None)
 
-    def _active_job(self, key: str) -> Optional[ParkedSwapJob]:
+    def _active_job(self, key: str, *, gcmd: AFCGcmd) -> Optional[ParkedSwapJob]:
         """
         The job that currently owns an extruder.
 
         :param key: configured extruder name
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return ParkedSwapJob: the job, None when the extruder is free
         """
         job = self.jobs.get(key)
@@ -1871,13 +1882,13 @@ class AFCParkedSwap:
             return None
         if (job.phase == PHASE_READY
             and self._ready_job_stale(job)):
-            self._close_stale(job)
+            self._close_stale(job, gcmd=gcmd)
         if (job.running
             or job.phase in ACTIVE_PHASES):
             return job
         return None
 
-    def _close_stale(self, job: ParkedSwapJob) -> bool:
+    def _close_stale(self, job: ParkedSwapJob, *, gcmd: AFCGcmd) -> bool:
         """
         Close a ready job whose head was used without its finish (`_ready_job_stale`), in
         the calling command, as one no finish runs for (`_close_without_finish`): a lane
@@ -1887,38 +1898,40 @@ class AFCParkedSwap:
         nothing to clear.
 
         :param job: the stale ready job
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return bool: True when the close said where the lane is instead of the tool change
             doing the swap
         """
         reason = f"{job.extruder.name} was used without CHANGE_TOOL_PARKED_FINISH"
         lane = job.incoming
         if lane.tool_loaded:
-            self._close_ready_job(job, reason)
+            self._close_ready_job(job, reason, gcmd=gcmd)
             return False
         if job.extruder.lane_loaded is None:
-            return self._close_without_finish(job, reason, True)
+            return self._close_without_finish(job, reason, True, gcmd=gcmd)
         said = ""
         if self._left_past_hub(job):
             said = self._past_hub_text(job, False, True)
         elif self._record_lost(job):
             said = self._record_lost_text(job)
-        self._close_ready_job(job, reason)
+        self._close_ready_job(job, reason, gcmd=gcmd)
         if said:
             self.logger.error(f"Parked swap on {job.key}: {job.extruder.lane_loaded} is loaded "
                               f"in {job.extruder.name}, so {lane.name} is left where it is. "
                               f"{said}")
         return bool(said)
 
-    def _unit_busy(self, unit: Any) -> bool:
+    def _unit_busy(self, unit: Any, *, gcmd: AFCGcmd) -> bool:
         """
         Whether a job already owns a unit. A unit's lanes share a path, so it carries one
         job at a time.
 
         :param unit: the unit object
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return bool: True when an active job has a lane on this unit
         """
         for key in self.jobs:
-            job = self._active_job(key)
+            job = self._active_job(key, gcmd=gcmd)
             if job is None:
                 continue
             if (job.outgoing.unit_obj is unit
@@ -1963,7 +1976,7 @@ class AFCParkedSwap:
             return float(str(purge_length).lstrip('='))
         except ValueError:
             self.afc.error.AFC_error("PURGE_LENGTH must be a numeric value, using the default "
-                                     "purge length", pause=False)
+                                     "purge length", pause=False, gcmd=gcmd)
             return None
 
     # Commands
@@ -1990,9 +2003,9 @@ class AFCParkedSwap:
         """
         incoming, reason = self._lane_from_gcmd(gcmd)
         if incoming is None:
-            self._refuse(reason)
+            self._refuse(reason, gcmd=gcmd)
             return
-        self.release(incoming)
+        self.release(incoming, gcmd=gcmd)
 
     cmd_CHANGE_TOOL_PARKED_FINISH_help = "Finish a parked lane swap at the head's next pick"
     def cmd_CHANGE_TOOL_PARKED_FINISH(self, gcmd: GCodeCommand) -> None:
@@ -2019,7 +2032,7 @@ class AFCParkedSwap:
         if incoming is None:
             self.logger.info(f"CHANGE_TOOL_PARKED_FINISH: {reason}, nothing to finish")
             return
-        self.finish(incoming, self._purge_length(gcmd))
+        self.finish(incoming, self._purge_length(gcmd), gcmd=gcmd)
 
     cmd_AFC_PARKED_SWAP_STATUS_help = "Report the parked swap job of each extruder"
     def cmd_AFC_PARKED_SWAP_STATUS(self, gcmd: GCodeCommand) -> None:
@@ -2085,7 +2098,8 @@ class AFCParkedSwap:
                 self._request_stop(job, "cancelled by AFC_PARKED_SWAP_CANCEL")
                 cancelled.append(key)
             elif job.phase == PHASE_READY:
-                self._close_without_finish(job, "cancelled by AFC_PARKED_SWAP_CANCEL", False)
+                self._close_without_finish(job, "cancelled by AFC_PARKED_SWAP_CANCEL", False,
+                                           gcmd=gcmd)
                 cancelled.append(key)
         if cancelled:
             gcmd.respond_info(f"Parked swap: stopping the job on {', '.join(cancelled)}")
@@ -2146,7 +2160,7 @@ class AFCParkedSwap:
     # The release
 
     def _refuse(self, reason: str, key: Optional[str] = None,
-                incoming: Optional[AFCLane] = None) -> None:
+                incoming: Optional[AFCLane] = None, *, gcmd: AFCGcmd) -> None:
         """
         A clean refusal: log it and note it in the status. AFC's state is untouched, so the
         stock tool change does the swap. Nothing moves, but for the quick pull of a head
@@ -2155,13 +2169,14 @@ class AFCParkedSwap:
         :param reason: why the swap cannot run parked
         :param key: configured extruder name, when the extruder is one of ours
         :param incoming: the lane asked for
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         self.logger.info(f"CHANGE_TOOL_PARKED refused: {reason}. The tool change does the "
                          "swap instead.")
         self._refusal_pull()
         if key is None:
             return
-        if self._active_job(key) is not None:
+        if self._active_job(key, gcmd=gcmd) is not None:
             return
         record = ParkedSwapJob(key, None, None, incoming, self.options[key]["feed_position"],
                                self.tip_form_status[key])
@@ -2199,11 +2214,12 @@ class AFCParkedSwap:
         self.logger.info(f"Parked swap on {key}: quick pull of 2mm for the refused swap, the "
                          "file leaves the retract to the parked swap on this head")
 
-    def _release_refusal(self, incoming: AFCLane) -> Tuple[str, Optional[str]]:
+    def _release_refusal(self, incoming: AFCLane, *, gcmd: AFCGcmd) -> Tuple[str, Optional[str]]:
         """
         Every reason a swap is refused before anything moves (design 6.1 step 1).
 
         :param incoming: the lane asked for
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return tuple: the refusal text, empty when the swap may run, and the configured
             extruder name once it is known
         """
@@ -2221,7 +2237,7 @@ class AFCParkedSwap:
         if (detector is None
             or not hasattr(detector, "get_park_detector_status")):
             return f"{extruder.name} has no U1 park detector", key
-        if self._active_job(key) is not None:
+        if self._active_job(key, gcmd=gcmd) is not None:
             return f"a parked swap is already running on {key}", key
         reason = self._tip_temperature_refusal()
         if reason:
@@ -2251,7 +2267,7 @@ class AFCParkedSwap:
             if not self._unit_able(unit):
                 return (f"unit {unit.name} ({getattr(unit, 'type', '')}) has no parked swap "
                         "support"), key
-            if self._unit_busy(unit):
+            if self._unit_busy(unit, gcmd=gcmd):
                 return f"a parked swap is already running on unit {unit.name}", key
         record = ParkedSwapJob(key, extruder, outgoing, incoming, FEED_DOCKED)
         activity = self._unit_activity(record)
@@ -2335,18 +2351,19 @@ class AFCParkedSwap:
             return f"the hub of {lane.name} is not clear"
         return ""
 
-    def release(self, incoming: AFCLane) -> None:
+    def release(self, incoming: AFCLane, *, gcmd: AFCGcmd) -> None:
         """
         The release (design 6.1): refuse cleanly or, with the head still picked up, form the
         tip, pull the filament out of the gears, check the head sensor, dock the head and
         start the background job.
 
         :param incoming: the lane to load next into the active head
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         afc = self.afc
-        reason, key = self._release_refusal(incoming)
+        reason, key = self._release_refusal(incoming, gcmd=gcmd)
         if reason:
-            self._refuse(reason, key, incoming)
+            self._refuse(reason, key, incoming, gcmd=gcmd)
             return
         assert key is not None
         extruder = incoming.extruder_obj
@@ -2359,7 +2376,7 @@ class AFCParkedSwap:
         afc.save_pos()
         if not afc.position_saved:
             self._refuse("AFC could not save the toolhead position (not homed, paused or in "
-                         "an error state)", key, incoming)
+                         "an error state)", key, incoming, gcmd=gcmd)
             return
         afc.in_toolchange = True
 
@@ -2378,23 +2395,23 @@ class AFCParkedSwap:
 
         # AFC.py:2178-2182. Where the tip is formed is decided in here too, so whatever
         # raises on the way is reported as a failed release.
-        afc._set_display_status('retraction', True)
+        afc._set_display_status('retraction', True, gcmd=gcmd)
         try:
             job.tip_form = self._swap_tip_form(key, extruder, outgoing)
             if job.tip_form == TIP_DOCKED:
                 job.tip_form_time = self._docked_time(extruder, outgoing)
                 self.logger.info(f"Parked swap on {key}: the tip is formed on the docked "
                                  f"head, {job.tip_form_time:.0f}s of the background work")
-                reason = self._release_steps_docked(job)
+                reason = self._release_steps_docked(job, gcmd=gcmd)
             else:
-                reason = self._release_steps(job)
+                reason = self._release_steps(job, gcmd=gcmd)
         except Exception:
-            self._unexpected_error(job, "CHANGE_TOOL_PARKED")
+            self._unexpected_error(job, "CHANGE_TOOL_PARKED", gcmd=gcmd)
             return
         finally:
-            afc._set_display_status('retraction', False)
+            afc._set_display_status('retraction', False, gcmd=gcmd)
         if reason:
-            self._release_fail(job, reason)
+            self._release_fail(job, reason, gcmd=gcmd)
             return
 
         afc.current_state = State.IDLE
@@ -2403,7 +2420,7 @@ class AFCParkedSwap:
         afc.afcDeltaTime.log_with_time("Parked swap: head docked, background job starts")
         self._start_job(job)
 
-    def _unexpected_error(self, job: ParkedSwapJob, command: str) -> None:
+    def _unexpected_error(self, job: ParkedSwapJob, command: str, *, gcmd: AFCGcmd) -> None:
         """
         A step of the release or of the finish raised. Everything is caught and reported
         through AFC's error as CHANGE_TOOL does (AFC.py:2733-2741), which pauses a print.
@@ -2414,6 +2431,7 @@ class AFCParkedSwap:
 
         :param job: the job in its release or finish
         :param command: the command that was running
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         afc = self.afc
         trace = traceback.format_exc()
@@ -2426,18 +2444,19 @@ class AFCParkedSwap:
         self.logger.error(f"Unexpected error during {command}:\n", traceback=trace)
         afc.error.AFC_error(f"An unexpected error occurred during {command}. Please check the "
                             "logs and report this issue to developers.",
-                            pause=afc.function.in_print())
+                            pause=afc.function.in_print(), gcmd=gcmd)
         afc.in_toolchange = False
         afc.current_loading = None
         if not afc.error_state:
             afc.current_state = State.IDLE
             afc.position_saved = False
 
-    def _release_steps(self, job: ParkedSwapJob) -> str:
+    def _release_steps(self, job: ParkedSwapJob, *, gcmd: AFCGcmd) -> str:
         """
         Steps 2 to 6 of the release, in AFC's own unload order.
 
         :param job: the job being released
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return str: why a step failed, empty when the head is docked and empty of filament
             past its sensor, and the lane written out of it (`_write_out_of_head`)
         """
@@ -2464,14 +2483,14 @@ class AFCParkedSwap:
         afc.last_toolhead_position[2] += rise
 
         # AFC.py:2249 (unload_sequence)
-        outgoing.unit_obj.lane_unloading(outgoing)
+        outgoing.unit_obj.lane_unloading(outgoing, gcmd=gcmd)
 
         # Step 3, AFC.py:2277-2287: quick pull, buffer off, lane synced and selected
         afc.move_e_pos(-2, extruder.tool_unload_speed, "Quick Pull", wait_tool=False)
         afc.function.log_toolhead_pos("TOOL_UNLOAD quick pull: ")
         outgoing.disable_buffer()
-        outgoing.sync_to_extruder()
-        outgoing.select_lane()
+        outgoing.sync_to_extruder(gcmd=gcmd)
+        outgoing.select_lane(gcmd=gcmd)
         pre_tip = self._unit_method(outgoing.unit_obj, PRE_TIP_METHOD)
         if pre_tip is not None:
             ok, reason = pre_tip(outgoing, extruder)
@@ -2479,12 +2498,12 @@ class AFCParkedSwap:
                 return f"{outgoing.unit_obj.name} could not prepare the tip: {reason}"
 
         # Step 4, AFC.py:2289: AFC's own tip step, unchanged
-        afc.do_tool_cut_tip_form(outgoing, extruder)
+        afc.do_tool_cut_tip_form(outgoing, extruder, gcmd=gcmd)
 
         if extruder.tool_start == "buffer":
             # Step 5 for a ramming toolhead, AFC.py:2293-2328: the lane first takes the
             # buffer back to its trailing switch, then the extruder retracts
-            reason = self._retract_buffer(outgoing)
+            reason = self._retract_buffer(outgoing, gcmd=gcmd)
             if reason:
                 return reason
             if extruder.tool_stn_unload > 0:
@@ -2499,14 +2518,14 @@ class AFCParkedSwap:
             cleared: Optional[Tuple[bool, str]] = None
             clear_head = self._unit_method(outgoing.unit_obj, CLEAR_HEAD_METHOD)
             if clear_head is not None:
-                cleared = clear_head(outgoing, extruder)
+                cleared = clear_head(outgoing, extruder, gcmd=gcmd)
             if cleared is not None:
                 ok, reason = cleared
                 if not ok:
                     return reason
             elif extruder.tool_stn_unload > 0:
                 # AFC.py:2367-2372: tool_stn_unload with the lane synced
-                outgoing.sync_to_extruder()
+                outgoing.sync_to_extruder(gcmd=gcmd)
                 with outgoing.assist_move(extruder.tool_unload_speed, True,
                                           outgoing.assisted_unload):
                     afc.move_e_pos(extruder.tool_stn_unload * -1, extruder.tool_unload_speed,
@@ -2519,10 +2538,10 @@ class AFCParkedSwap:
 
         # AFC.py:2385-2387
         afc.save_vars()
-        outgoing.unsync_to_extruder()
+        outgoing.unsync_to_extruder(gcmd=gcmd)
 
         # Step 6
-        reason = self._dock(extruder)
+        reason = self._dock(extruder, gcmd=gcmd)
         if reason:
             return reason
         self._write_out_of_head(job)
@@ -2553,7 +2572,7 @@ class AFCParkedSwap:
         job.extruder.lane_loaded = None
         self.afc.save_vars()
 
-    def _retract_buffer(self, lane: AFCLane) -> str:
+    def _retract_buffer(self, lane: AFCLane, *, gcmd: AFCGcmd) -> str:
         """
         Take a ramming toolhead's buffer back to its trailing switch with the lane's own
         short moves, then sync the lane for the extruder's retract. Copied from
@@ -2561,26 +2580,27 @@ class AFCParkedSwap:
         the release, in the foreground, so AFC's ordinary lane moves are used.
 
         :param lane: the lane being released
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return str: why the buffer did not come back, empty when it did
         """
         num_tries = 0
         attempts = lane.tool_max_unload_attempts or 0
-        lane.unsync_to_extruder()
+        lane.unsync_to_extruder(gcmd=gcmd)
         while (not lane.get_trailing()
                and attempts > 0):
             num_tries += 1
             self.afc.afcDeltaTime.log_with_time(
                 f'TOOL_UNLOAD: Retracting Buffer, Try:{num_tries}')
-            lane.move_advanced(lane.short_move_dis * -1, SpeedMode.SHORT)
+            lane.move_advanced(lane.short_move_dis * -1, SpeedMode.SHORT, gcmd=gcmd)
             self.reactor.pause(self.reactor.monotonic() + 0.5)
             if num_tries > attempts:
                 return (f"Buffer did not become compressed after {attempts} short moves.\n"
                         "Setting and increasing 'tool_max_unload_attempts' in AFC.cfg may "
                         "improve unloading reliability")
-        lane.sync_to_extruder(False)
+        lane.sync_to_extruder(False, gcmd=gcmd)
         return ""
 
-    def _release_fail(self, job: ParkedSwapJob, reason: str) -> None:
+    def _release_fail(self, job: ParkedSwapJob, reason: str, *, gcmd: AFCGcmd) -> None:
         """
         A failed release step: stop the unit, then AFC's normal lane error, which pauses a
         print exactly as a failed unload does. Nothing is left in the background, and AFC
@@ -2588,6 +2608,7 @@ class AFCParkedSwap:
 
         :param job: the job being released
         :param reason: why the step failed
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         afc = self.afc
         self._abort_unit(job.outgoing)
@@ -2597,7 +2618,8 @@ class AFCParkedSwap:
         message = (f"parked swap release failed: {reason}\n{job.outgoing.name} is still set "
                    f"as loaded in {job.extruder.name}. Once the issue is resolved the tool "
                    f"change for {job.incoming.name} unloads it and loads {job.incoming.name}.")
-        afc.error.handle_lane_failure(job.outgoing, message, pause=afc.function.in_print())
+        afc.error.handle_lane_failure(job.outgoing, message, pause=afc.function.in_print(),
+                                      gcmd=gcmd)
         # AFC.py:2671 (CHANGE_TOOL after a failed unload)
         afc.afc_stats.increase_unload_error_count(afc)
 
@@ -2630,7 +2652,7 @@ class AFCParkedSwap:
                                 "Parked swap STN unload retry", wait_tool=True)
         return ""
 
-    def _dock(self, extruder: AFCExtruder) -> str:
+    def _dock(self, extruder: AFCExtruder, *, gcmd: AFCGcmd) -> str:
         """
         Dock the active head: the dock command, `M400`, then the park detector must read
         PARKED within `dock_timeout`. Ported from BMCU-Klipper's `_park_selected_head` and
@@ -2638,6 +2660,7 @@ class AFCParkedSwap:
         bookkeeping of a docked tool around it (AFC_Toolchanger.py:171-197).
 
         :param extruder: the head to dock, which is the active one
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return str: why the head is not confirmed docked, empty when it reads PARKED
         """
         afc = self.afc
@@ -2665,12 +2688,12 @@ class AFCParkedSwap:
                         f"after {command} (park detector reads {state})")
             self.reactor.pause(min(deadline, now + SHORT_POLL_S))
 
-        afc.function.handle_activate_extruder()
+        afc.function.handle_activate_extruder(0, gcmd=gcmd)
         afc.spool.set_active_spool('')
         extruder.status = State.IDLE
         return ""
 
-    def _release_steps_docked(self, job: ParkedSwapJob) -> str:
+    def _release_steps_docked(self, job: ParkedSwapJob, *, gcmd: AFCGcmd) -> str:
         """
         The release of a head that forms its tip docked (design 6.8): AFC's unload order up
         to its tip step, then the move toward the dock carrying the tip's opening retract
@@ -2679,6 +2702,7 @@ class AFCParkedSwap:
         `tool_stn_unload` and the sensor check are the job's.
 
         :param job: the job being released
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return str: why a step failed, empty when the head is docked
         """
         afc = self.afc
@@ -2693,7 +2717,7 @@ class AFCParkedSwap:
         afc.function.check_absolute_mode("CHANGE_TOOL_PARKED")
 
         # AFC.py:2249 (unload_sequence)
-        outgoing.unit_obj.lane_unloading(outgoing)
+        outgoing.unit_obj.lane_unloading(outgoing, gcmd=gcmd)
 
         # AFC.py:2277-2287: quick pull, buffer off, lane synced and selected. For a head that
         # forms its tip docked the engine leaves its own retract out and counts it as done
@@ -2701,8 +2725,8 @@ class AFCParkedSwap:
         afc.move_e_pos(-2, extruder.tool_unload_speed, "Quick Pull", wait_tool=False)
         afc.function.log_toolhead_pos("TOOL_UNLOAD quick pull: ")
         outgoing.disable_buffer()
-        outgoing.sync_to_extruder()
-        outgoing.select_lane()
+        outgoing.sync_to_extruder(gcmd=gcmd)
+        outgoing.select_lane(gcmd=gcmd)
         # A unit whose lane the module moves in step has no docked pre-tip
         pre_tip = self._unit_method(outgoing.unit_obj, PRE_TIP_DOCKED_METHOD)
         if pre_tip is not None:
@@ -2717,8 +2741,8 @@ class AFCParkedSwap:
         # opening retract: the unsync flushes the toolhead's step generation before it
         # takes the drive off the extruder's queue (extruder.py:312-318), so the drive
         # follows that retract.
-        outgoing.unsync_to_extruder()
-        reason = self._dock(extruder)
+        outgoing.unsync_to_extruder(gcmd=gcmd)
+        reason = self._dock(extruder, gcmd=gcmd)
         if reason:
             return reason
         self._write_out_of_head(job)
@@ -2922,7 +2946,7 @@ class AFCParkedSwap:
 
         :param job: the job
         """
-        self._guard_commands(job)
+        self._guard_commands(job, gcmd="callback")
         try:
             try:
                 reason = ""
@@ -2937,7 +2961,7 @@ class AFCParkedSwap:
                     and job.feed_position == FEED_DOCKED):
                     job.phase = PHASE_FEED
                     job.doing = f"feeding {job.incoming.name} to {job.extruder.name}"
-                    reason = self._do_feed(job)
+                    reason = self._do_feed(job, gcmd="callback")
                     if not reason:
                         job.prestaged = True
                         job.doing = (f"feeding {job.incoming.name} into the gears of "
@@ -2996,7 +3020,7 @@ class AFCParkedSwap:
         afc.save_vars()
         return ""
 
-    def _do_feed(self, job: ParkedSwapJob) -> str:
+    def _do_feed(self, job: ParkedSwapJob, *, gcmd: AFCGcmd) -> str:
         """
         The unit's feed of the incoming lane to the head. A fed lane is prestaged, not
         loaded: AFC's state keeps the head empty and the lane loaded in its unit, saved, so
@@ -3005,6 +3029,7 @@ class AFCParkedSwap:
         finish calls it with the head picked up and moved forward.
 
         :param job: the job
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return str: why the feed failed or stopped, empty when the filament is at the head
         """
         afc = self.afc
@@ -3025,14 +3050,14 @@ class AFCParkedSwap:
             # ordinary lane moves (design 6.6)
             foreground_feed = self._unit_method(incoming.unit_obj, FOREGROUND_FEED_METHOD)
             if foreground_feed is not None:
-                feed = foreground_feed
+                feed = functools.partial(foreground_feed, gcmd=gcmd)
         if feed is None:
             return f"unit {incoming.unit_obj.name} lost its parked swap feed"
         # AFC.py:1714-1716. The loading light is a unit LED hook, foreground only.
         incoming.status = AFCLaneState.TOOL_LOADING
         afc.save_vars()
         if not job.docked:
-            incoming.unit_obj.lane_loading(incoming)
+            incoming.unit_obj.lane_loading(incoming, gcmd=gcmd)
         ok, reason = feed(incoming, job.extruder, lambda: self._should_stop(job))
         if not ok:
             if job.stop_reason:
@@ -3564,7 +3589,7 @@ class AFCParkedSwap:
 
     # The finish (design 6.4)
 
-    def finish(self, lane: AFCLane, purge_length: Optional[float] = None) -> None:
+    def finish(self, lane: AFCLane, purge_length: Optional[float] = None, *, gcmd: AFCGcmd) -> None:
         """
         The finish command's work: wait for the job; after a failed job raise AFC's lane
         error; after a good one pick the head, load to the nozzle and purge. Without a job
@@ -3572,6 +3597,7 @@ class AFCParkedSwap:
 
         :param lane: the lane the tool change that follows is for
         :param purge_length: length for the poop macro, None for AFC's default
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         job = None
         key = self._extruder_key(lane.extruder_obj)
@@ -3580,7 +3606,7 @@ class AFCParkedSwap:
         if (job is not None
             and job.phase == PHASE_READY
             and self._ready_job_stale(job)):
-            if self._close_stale(job):
+            if self._close_stale(job, gcmd=gcmd):
                 return
         if (job is None
             or not self._finish_pending(job)):
@@ -3590,21 +3616,21 @@ class AFCParkedSwap:
         if job.running:
             self._wait_for_job(job)
         if not job.running:
-            self._flush_leds(job)
+            self._flush_leds(job, gcmd=gcmd)
         if job.report_at_finish:
-            self._report_job_failure(job, True)
+            self._report_job_failure(job, True, gcmd=gcmd)
             return
         if job.incoming is not lane:
             lost = self._close_without_finish(job, f"the job prepared {job.incoming.name} but "
                                                    f"the finish was asked for {lane.name}",
-                                              False)
+                                              False, gcmd=gcmd)
             if not lost:
                 self.logger.info(f"CHANGE_TOOL_PARKED_FINISH: no parked swap to finish for "
                                  f"{lane.name}, the tool change does the swap")
             return
         job.phase = PHASE_FINISH
         job.docked = False
-        self._finish_ready(job, purge_length)
+        self._finish_ready(job, purge_length, gcmd=gcmd)
 
     def _finish_pending(self, job: ParkedSwapJob) -> bool:
         """
@@ -3687,7 +3713,7 @@ class AFCParkedSwap:
                 break
             self.reactor.pause(now + SHORT_POLL_S)
 
-    def _report_job_failure(self, job: ParkedSwapJob, pause: bool) -> None:
+    def _report_job_failure(self, job: ParkedSwapJob, pause: bool, *, gcmd: AFCGcmd) -> None:
         """
         Report a background failure. At the finish it is AFC's normal lane error, which
         pauses a print, as BMCU-Klipper raises its background failure at the next tool
@@ -3710,6 +3736,7 @@ class AFCParkedSwap:
 
         :param job: the failed or cancelled job
         :param pause: True for AFC's lane error, False to log only
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         afc = self.afc
         job.report_at_finish = False
@@ -3727,7 +3754,8 @@ class AFCParkedSwap:
                 # Nothing pulls the lane back: the finish raises AFC's lane error, so the
                 # print does not run on into the hub error of the tool change
                 afc.afc_stats.increase_load_error_count(afc)
-                afc.error.handle_lane_failure(job.incoming, text, pause=afc.function.in_print())
+                afc.error.handle_lane_failure(job.incoming, text, pause=afc.function.in_print(),
+                                              gcmd=gcmd)
                 return
             self.logger.info(f"Parked swap on {job.key}: {text}")
             if cleared:
@@ -3735,7 +3763,7 @@ class AFCParkedSwap:
                 # in force, a shutdown or a runout of the lane, is found again (`_stop_cause`)
                 job.stop_reason = ""
                 self._close_without_finish(job, f"it {job.result} with {job.incoming.name} "
-                                                "fed past its hub", not pause)
+                                                "fed past its hub", not pause, gcmd=gcmd)
             return
         message = f"parked swap {job.result} in the background: {job.error}\n"
         if self._record_lost(job):
@@ -3788,7 +3816,7 @@ class AFCParkedSwap:
             self.logger.error(f"Parked swap on {job.key}: {message}\nThe tool change under "
                               "way goes on from this state.")
             return
-        afc.error.handle_lane_failure(lane, message, pause=afc.function.in_print())
+        afc.error.handle_lane_failure(lane, message, pause=afc.function.in_print(), gcmd=gcmd)
 
     def _record_lost(self, job: ParkedSwapJob) -> bool:
         """
@@ -3905,7 +3933,7 @@ class AFCParkedSwap:
         return (f"pull it back with LANE_MOVE for {lane.name} until the toolhead sensor and "
                 f"the hub read clear, or run AFC_RESET and select {lane.name}")
 
-    def _finish_fail(self, job: ParkedSwapJob, reason: str) -> None:
+    def _finish_fail(self, job: ParkedSwapJob, reason: str, *, gcmd: AFCGcmd) -> None:
         """
         A failure in the finish itself: AFC's normal lane error, which pauses a print.
         Nothing claims the lane is in the head: the extruder is still empty in AFC's state.
@@ -3916,6 +3944,7 @@ class AFCParkedSwap:
 
         :param job: the job
         :param reason: why the finish failed
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         afc = self.afc
         lane = job.incoming
@@ -3925,7 +3954,7 @@ class AFCParkedSwap:
         message = f"parked swap finish failed: {reason}\n"
         if self._record_lost(job):
             message += self._record_lost_text(job)
-            afc.error.handle_lane_failure(lane, message, pause=afc.function.in_print())
+            afc.error.handle_lane_failure(lane, message, pause=afc.function.in_print(), gcmd=gcmd)
             return
         if job.engaged:
             # As a load_sequence failure past the toolhead sensor leaves it (AFC.py:1988-1993)
@@ -3936,7 +3965,7 @@ class AFCParkedSwap:
                         "until the color fully changes.")
             if afc.function.in_print():
                 message += "\nOnce filament is fully loaded click resume to continue printing"
-            afc.error.handle_lane_failure(lane, message, pause=afc.function.in_print())
+            afc.error.handle_lane_failure(lane, message, pause=afc.function.in_print(), gcmd=gcmd)
             return
         why = ""
         unstaged = False
@@ -3966,9 +3995,10 @@ class AFCParkedSwap:
             message += (f"{lane.name} is not set as loaded in {job.extruder.name}, its filament "
                         "may be at the toolhead sensor. Once the issue is resolved the tool "
                         f"change for {lane.name} loads it.")
-        afc.error.handle_lane_failure(lane, message, pause=afc.function.in_print())
+        afc.error.handle_lane_failure(lane, message, pause=afc.function.in_print(), gcmd=gcmd)
 
-    def _finish_ready(self, job: ParkedSwapJob, purge_length: Optional[float]) -> None:
+    def _finish_ready(self, job: ParkedSwapJob, purge_length: Optional[float],
+                      *, gcmd: AFCGcmd) -> None:
         """
         Finish a job whose background work is done, framed as CHANGE_TOOL frames a change
         (AFC.py:2606-2611, 2644-2654, 2713-2723, 2743) so the toolhead ends where the
@@ -3976,6 +4006,7 @@ class AFCParkedSwap:
 
         :param job: the ready job
         :param purge_length: length for the poop macro, None for AFC's default
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         afc = self.afc
         lane = job.incoming
@@ -3993,9 +4024,9 @@ class AFCParkedSwap:
                 self.logger.raw(f"//      Change {afc.current_toolchange} out of "
                                 f"{afc.number_of_toolchanges}")
 
-            reason = self._finish_steps(job, purge_length)
+            reason = self._finish_steps(job, purge_length, gcmd=gcmd)
             if reason:
-                self._finish_fail(job, reason)
+                self._finish_fail(job, reason, gcmd=gcmd)
             else:
                 job.phase = PHASE_DONE
                 job.result = RESULT_OK
@@ -4012,12 +4043,13 @@ class AFCParkedSwap:
             else:
                 afc.afc_stats.increase_load_error_count(afc)
         except Exception:
-            self._unexpected_error(job, "CHANGE_TOOL_PARKED_FINISH")
+            self._unexpected_error(job, "CHANGE_TOOL_PARKED_FINISH", gcmd=gcmd)
             afc.afc_stats.increase_load_error_count(afc)
         finally:
             afc.next_lane_load = None
 
-    def _finish_steps(self, job: ParkedSwapJob, purge_length: Optional[float]) -> str:
+    def _finish_steps(self, job: ParkedSwapJob, purge_length: Optional[float],
+                      *, gcmd: AFCGcmd) -> str:
         """
         The finish's steps in TOOL_LOAD's order: its checks and the pick (AFC.py:1651-1679),
         the load to the nozzle, then its tail from the purge to `post_load_macro`
@@ -4026,13 +4058,14 @@ class AFCParkedSwap:
 
         :param job: the job
         :param purge_length: length for the poop macro, None for AFC's default
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return str: why a step failed, empty when the lane is loaded and purged
         """
         afc = self.afc
         lane = job.incoming
         extruder = job.extruder
 
-        if not afc.function.check_homed():
+        if not afc.function.check_homed(gcmd=gcmd):
             return "the printer is not homed"
         error_str = afc.verify_macro_positions()
         if error_str:
@@ -4041,28 +4074,28 @@ class AFCParkedSwap:
 
         # Design 6.4 step 2: AFC's own pick
         if afc.function.get_current_extruder() != extruder.th_extruder_name:
-            lane.tool_swap()
+            lane.tool_swap(gcmd=gcmd)
         if afc.function.get_current_extruder() != extruder.th_extruder_name:
             return f"{extruder.name} is not the active head after the tool swap"
 
         afc.current_state = State.LOADING
         afc.current_loading = lane.name
-        afc._set_display_status('pushing', True)
+        afc._set_display_status('pushing', True, gcmd=gcmd)
         try:
-            reason = self._finish_load(job)
+            reason = self._finish_load(job, gcmd=gcmd)
         finally:
-            afc._set_display_status('pushing', False)
+            afc._set_display_status('pushing', False, gcmd=gcmd)
         if reason:
             return reason
 
-        lane.unit_obj.lane_tool_loaded(lane)
+        lane.unit_obj.lane_tool_loaded(lane, gcmd=gcmd)
         lane.espooler.do_assist_move()
-        self._poop_kick_wipe(job, purge_length)
+        self._poop_kick_wipe(job, purge_length, gcmd=gcmd)
 
         lane.enable_fault_detection()
         extruder.lane_loaded = lane.name
         afc.spool.set_active_spool(lane.spool_id)
-        lane.unit_obj.lane_tool_loaded(lane)
+        lane.unit_obj.lane_tool_loaded(lane, gcmd=gcmd)
         afc.save_vars()
         afc.current_state = State.IDLE
         lane.get_td1_data_load()
@@ -4078,7 +4111,8 @@ class AFCParkedSwap:
             afc.gcode.run_script_from_command(afc.post_load_macro)
         return ""
 
-    def _poop_kick_wipe(self, job: ParkedSwapJob, purge_length: Optional[float]) -> None:
+    def _poop_kick_wipe(self, job: ParkedSwapJob, purge_length: Optional[float],
+                        *, gcmd: AFCGcmd) -> None:
         """
         The finish's purge. Without a `purge_cmd` it is AFC's own `do_poop_kick_wipe`. With
         one it is a port of it (AFC.py:1560-1598) with `purge_cmd` in the place of
@@ -4090,6 +4124,7 @@ class AFCParkedSwap:
 
         :param job: the job, its lane loaded to the nozzle
         :param purge_length: length to purge, None for the command's default
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         afc = self.afc
         lane = job.incoming
@@ -4097,7 +4132,7 @@ class AFCParkedSwap:
         purge_cmd = self.purge_cmd_effective[job.key]
         if not purge_cmd:
             afc.do_poop_kick_wipe(cur_lane=lane, cur_extruder=extruder,
-                                  purge_length=purge_length)
+                                  purge_length=purge_length, gcmd=gcmd)
             return
         # AFC.py:1570-1574
         if afc.poop:
@@ -4128,7 +4163,7 @@ class AFCParkedSwap:
         afc.toolhead.wait_moves()
         lane.need_purge = False
 
-    def _finish_load(self, job: ParkedSwapJob) -> str:
+    def _finish_load(self, job: ParkedSwapJob, *, gcmd: AFCGcmd) -> str:
         """
         From the pick to the nozzle, as TOOL_LOAD goes on from "Loading". With the forward
         feed position the straight move and the feed run first. Then the chute, the
@@ -4137,6 +4172,7 @@ class AFCParkedSwap:
         entered halfway (AFC.py:1970-1974, 1982-2031).
 
         :param job: the job
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return str: why the load failed, empty when the filament is at the nozzle
         """
         afc = self.afc
@@ -4150,14 +4186,14 @@ class AFCParkedSwap:
                     f"of {lane.name}")
 
         if job.feed_position == FEED_FORWARD:
-            reason = self._forward_feed(job)
+            reason = self._forward_feed(job, gcmd=gcmd)
             if reason:
                 return reason
 
         # AFC.py:1714-1716 (TOOL_LOAD)
         lane.status = AFCLaneState.TOOL_LOADING
         afc.save_vars()
-        lane.unit_obj.lane_loading(lane)
+        lane.unit_obj.lane_loading(lane, gcmd=gcmd)
 
         # To the chute with AFC's park macro, as the tip step goes there (AFC.py:2220-2225)
         if afc.park:
@@ -4184,9 +4220,9 @@ class AFCParkedSwap:
         # the docked feed could not: it runs no selector homing.
         lane.status = AFCLaneState.TOOL_LOADED
         afc.save_vars()
-        lane.select_lane()
-        lane.sync_to_extruder()
-        lane.unit_obj.lane_tool_loaded_gears(lane)
+        lane.select_lane(gcmd=gcmd)
+        lane.sync_to_extruder(gcmd=gcmd)
+        lane.unit_obj.lane_tool_loaded_gears(lane, gcmd=gcmd)
 
         # AFC.py:1982-1996
         tool_attempts = 0
@@ -4208,34 +4244,35 @@ class AFCParkedSwap:
 
         # AFC.py:2006-2024, the buffer check of a ramming toolhead
         if extruder.tool_start == "buffer":
-            lane.unsync_to_extruder()
+            lane.unsync_to_extruder(gcmd=gcmd)
             load_checks = 0
             while lane.get_toolhead_pre_sensor_state():
-                lane.move_advanced(lane.short_move_dis * -1, SpeedMode.SHORT)
+                lane.move_advanced(lane.short_move_dis * -1, SpeedMode.SHORT, gcmd=gcmd)
                 load_checks += 1
                 self.reactor.pause(self.reactor.monotonic() + 0.1)
                 if load_checks > afc.tool_max_load_checks:
                     return (f"Buffer did not become compressed after {afc.tool_max_load_checks} "
                             "short moves.\nSetting and increasing 'tool_max_load_checks' in "
                             "AFC.cfg may improve loading reliability.")
-            lane.sync_to_extruder()
+            lane.sync_to_extruder(gcmd=gcmd)
 
         # AFC.py:2027-2031
-        lane.set_tool_loaded(normal_toolchange=True)
+        lane.set_tool_loaded(normal_toolchange=True, gcmd=gcmd)
         lane.enable_buffer(disable_fault=True)
         afc.save_vars()
         return ""
 
-    def _forward_feed(self, job: ParkedSwapJob) -> str:
+    def _forward_feed(self, job: ParkedSwapJob, *, gcmd: AFCGcmd) -> str:
         """
         The forward feed position (design 6.6): one straight move away from the dock, then
         the unit's feed to the gears, the same method the job calls for a docked feed.
 
         :param job: the job, whose background work was the pull-back only
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return str: why the feed failed, empty when the filament is at the head
         """
         self._forward_move(job)
-        reason = self._do_feed(job)
+        reason = self._do_feed(job, gcmd=gcmd)
         if reason:
             self._abort_unit(job.incoming)
         return reason
@@ -5011,7 +5048,7 @@ class AFCParkedSwap:
             activity = self._unit_activity(job)
         return ""
 
-    def _guard_commands(self, job: ParkedSwapJob) -> None:
+    def _guard_commands(self, job: ParkedSwapJob, *, gcmd: AFCGcmd) -> None:
         """
         While the job runs, refuse AFC's own commands that move a lane or the steppers of a
         unit it holds (`GUARDED_*_COMMANDS`): its lanes' and units' entries of the mux
@@ -5022,6 +5059,7 @@ class AFCParkedSwap:
         Other lanes and units are not touched.
 
         :param job: the job
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         units: List[Any] = []
         for unit in (job.outgoing.unit_obj, job.incoming.unit_obj):
@@ -5030,9 +5068,9 @@ class AFCParkedSwap:
         lanes = [lane.name for lane in self.afc.lanes.values() if lane.unit_obj in units]
         mux = getattr(self.gcode, "mux_commands", {})
         for command in GUARDED_LANE_COMMANDS:
-            self._swap_mux(job, mux, command, lanes)
+            self._swap_mux(job, mux, command, lanes, gcmd=gcmd)
         for command in GUARDED_UNIT_COMMANDS:
-            self._swap_mux(job, mux, command, [unit.name for unit in units])
+            self._swap_mux(job, mux, command, [unit.name for unit in units], gcmd=gcmd)
         for lane_name in lanes:
             self.guarded_lanes[lane_name] = job
         handlers = getattr(self.gcode, "ready_gcode_handlers", {})
@@ -5040,11 +5078,11 @@ class AFCParkedSwap:
             if (command in handlers
                 and command not in self.plain_swaps):
                 swap = RegistrySwap(handlers, command, command)
-                swap.install(self._plain_guard(command, swap))
+                swap.install(self._plain_guard(command, swap, gcmd=gcmd))
                 self.plain_swaps[command] = swap
 
     def _swap_mux(self, job: ParkedSwapJob, mux: Dict[str, Any], command: str,
-                  values: List[str]) -> None:
+                  values: List[str], *, gcmd: AFCGcmd) -> None:
         """
         Swap a mux command's entries for these values (gcode.py `register_mux_command`
         keeps them in `mux_commands[cmd][1]`, read at every call by `_cmd_mux`).
@@ -5053,6 +5091,7 @@ class AFCParkedSwap:
         :param mux: Klipper's `mux_commands`
         :param command: the command's name
         :param values: the lane or unit names held
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         for name in (command, f"_{command}"):
             entry = mux.get(name)
@@ -5064,10 +5103,11 @@ class AFCParkedSwap:
                     continue
                 swap = RegistrySwap(table, value, f"{name} {value}")
                 swap.install(lambda gcmd, value=value: self._refuse_command(job, command,
-                                                                           value))
+                                                                           value, gcmd=gcmd))
                 job.swaps.append(swap)
 
-    def _plain_guard(self, command: str, swap: RegistrySwap) -> Callable[[Any], Any]:
+    def _plain_guard(self, command: str, swap: RegistrySwap,
+                     *, gcmd: AFCGcmd) -> Callable[[Any], Any]:
         """
         The handler a plain command naming a lane has while a job runs: refused for a held
         lane, AFC's own otherwise. Klipper stores a non traditional command wrapped in its
@@ -5076,6 +5116,7 @@ class AFCParkedSwap:
 
         :param command: the command's name
         :param swap: the registry swap, which keeps AFC's handler
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return callable: the handler
         """
         def handler(gcmd: Any) -> Any:
@@ -5089,12 +5130,13 @@ class AFCParkedSwap:
             job = self.guarded_lanes.get(lane)
             if job is None:
                 return swap.original(gcmd)
-            self._refuse_command(job, command, lane)
+            self._refuse_command(job, command, lane, gcmd=gcmd)
             return None
 
         return handler
 
-    def _refuse_command(self, job: ParkedSwapJob, command: str, what: str) -> None:
+    def _refuse_command(self, job: ParkedSwapJob, command: str, what: str,
+                        *, gcmd: AFCGcmd) -> None:
         """
         Refuse an AFC command for a lane or a unit a running job holds, as AFC refuses its
         own commands (`AFC_error` without a pause, AFC.py:1114-1116).
@@ -5102,12 +5144,13 @@ class AFCParkedSwap:
         :param job: the job
         :param command: the command's name
         :param what: the lane or unit it names
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         self.afc.error.AFC_error(f"{command} for {what} is refused: the parked swap on "
                                  f"{job.key} is {job.doing} in the background. Wait for it "
                                  "to end (AFC_PARKED_SWAP_STATUS), or stop it with "
                                  f"AFC_PARKED_SWAP_CANCEL, then run {command} again.",
-                                 pause=False)
+                                 pause=False, gcmd=gcmd)
 
     def _release_commands(self, job: ParkedSwapJob) -> None:
         """
@@ -5564,7 +5607,8 @@ class AFCParkedSwap:
             self.mover.disable_motor(stepper)
 
     def _vivid_feed_foreground(self, unit: Any, cur_lane: AFCLane, cur_extruder: AFCExtruder,
-                               should_stop: Callable[[], bool]) -> Tuple[bool, str]:
+                               should_stop: Callable[[], bool],
+                               *, gcmd: AFCGcmd) -> Tuple[bool, str]:
         """
         The ViViD's feed with the head picked up and moved forward (design 6.6). The print
         is held, so this is load_sequence's own code with AFC's ordinary lane moves, copied
@@ -5575,6 +5619,7 @@ class AFCParkedSwap:
         :param cur_lane: lane to feed
         :param cur_extruder: its extruder, picked up
         :param should_stop: unused, AFC's lane moves cannot be stopped
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return tuple: ok and reason
         """
         afc = self.afc
@@ -5585,7 +5630,7 @@ class AFCParkedSwap:
             if afc.homing_enabled:
                 dist_to_hub += hub.move_dis
             _, _, warn = unit.move_to_hub(lane, dist_to_hub, MoveDirection.POS,
-                                          afc.homing_enabled, speed_mode=SpeedMode.LONG)
+                                          afc.homing_enabled, speed_mode=SpeedMode.LONG, gcmd=gcmd)
             if warn == AFCMoveWarning.ERROR:
                 return False, ("Homing error occurred when trying to move to hub sensor for "
                                f"{lane.name}")
@@ -5594,7 +5639,7 @@ class AFCParkedSwap:
         hub_attempts = 0
         while not hub.state:
             _, _, warn = unit.move_to_hub(lane, hub.move_dis, MoveDirection.POS,
-                                          afc.homing_enabled)
+                                          afc.homing_enabled, gcmd=gcmd)
             if warn == AFCMoveWarning.ERROR:
                 return False, ("Homing error occurred when trying to short move to hub sensor "
                                f"for {lane.name}")
@@ -5606,7 +5651,7 @@ class AFCParkedSwap:
         if getattr(hub, "use_dist_hub", False):
             distance = lane.dist_hub
         _, _, warn = unit.load_then_home(lane, distance, AssistActive.DYNAMIC,
-                                         lane.get_toolhead_endstop())
+                                         lane.get_toolhead_endstop(), gcmd=gcmd)
         if warn == AFCMoveWarning.ERROR:
             return False, ("Homing error occurred when trying to move to toolhead for "
                            f"{lane.name}")
@@ -5624,10 +5669,10 @@ class AFCParkedSwap:
                 max_attempts = 2
                 self.logger.info("Distance stopped short of commanded distance to toolhead, "
                                  "backing up and retrying load.")
-                lane.move_to(100 * MoveDirection.NEG, SpeedMode.SHORT, use_homing=False)
+                lane.move_to(100 * MoveDirection.NEG, SpeedMode.SHORT, use_homing=False, gcmd=gcmd)
             _, dist, warn = lane.move_to(move_distance, SpeedMode.SHORT,
                                              endstop=lane.get_toolhead_endstop(),
-                                             use_homing=home_to_tool)
+                                             use_homing=home_to_tool, gcmd=gcmd)
             if warn == AFCMoveWarning.ERROR:
                 return False, ("Homing error occurred when trying to slow move to toolhead "
                                f"for {lane.name}")

@@ -231,6 +231,10 @@ class FakeGcmd:
         self.responses.append(msg)
 
 
+# The command context the tests pass where the module only hands it on
+GCMD = FakeGcmd()
+
+
 class FakeHeater:
     """Heater that records every write to its target."""
 
@@ -450,37 +454,37 @@ class FakeUnit:
         if self.led_gcode is not None:
             self.led_gcode.run_script_from_command(f"SET_LED_EFFECT EFFECT={lane.name}_{hook}")
 
-    def lane_tool_unloaded(self, lane: Any) -> None:
+    def lane_tool_unloaded(self, lane: Any, *, gcmd: Any) -> None:
         """
         :param lane: the lane
         """
         self._led("lane_tool_unloaded", lane)
 
-    def lane_unloading(self, lane: Any) -> None:
+    def lane_unloading(self, lane: Any, *, gcmd: Any) -> None:
         """
         :param lane: the lane
         """
         self._led("lane_unloading", lane)
 
-    def lane_loading(self, lane: Any) -> None:
+    def lane_loading(self, lane: Any, *, gcmd: Any) -> None:
         """
         :param lane: the lane
         """
         self._led("lane_loading", lane)
 
-    def lane_tool_loaded(self, lane: Any) -> None:
+    def lane_tool_loaded(self, lane: Any, *, gcmd: Any) -> None:
         """
         :param lane: the lane
         """
         self._led("lane_tool_loaded", lane)
 
-    def lane_tool_loaded_gears(self, lane: Any) -> None:
+    def lane_tool_loaded_gears(self, lane: Any, *, gcmd: Any) -> None:
         """
         :param lane: the lane
         """
         self._led("lane_tool_loaded_gears", lane)
 
-    def lane_fault(self, lane: Any) -> None:
+    def lane_fault(self, lane: Any, *, gcmd: Any) -> None:
         """
         :param lane: the lane
         """
@@ -703,7 +707,7 @@ class FakeLane:
             self.sensor = self.sensor_readings.pop(0)
         return self.sensor
 
-    def set_tool_unloaded(self, normal_toolchange: bool = False) -> None:
+    def set_tool_unloaded(self, normal_toolchange: bool = False, *, gcmd: Any) -> None:
         """
         As AFCLane.set_tool_unloaded.
 
@@ -714,7 +718,7 @@ class FakeLane:
         self.extruder_obj.lane_loaded = None
         self.status = AFCLaneState.NONE
 
-    def set_tool_loaded(self, normal_toolchange: bool = False) -> None:
+    def set_tool_loaded(self, normal_toolchange: bool = False, *, gcmd: Any) -> None:
         """
         As AFCLane.set_tool_loaded.
 
@@ -743,7 +747,7 @@ class FakeLane:
         """
         self.events.append(("lane.enable_fault_detection", self.name))
 
-    def sync_to_extruder(self, update_current: bool = True) -> None:
+    def sync_to_extruder(self, update_current: bool = True, *, gcmd: Any) -> None:
         """
         :param update_current: whether the print current is set
         """
@@ -768,13 +772,13 @@ class FakeLane:
             self.trailing = self.trailing_readings.pop(0)
         return self.trailing
 
-    def unsync_to_extruder(self) -> None:
+    def unsync_to_extruder(self, *, gcmd: Any) -> None:
         """
         Record the call.
         """
         self.events.append(("lane.unsync_to_extruder", self.name))
 
-    def select_lane(self) -> None:
+    def select_lane(self, *, gcmd: Any) -> None:
         """
         Record the call.
         """
@@ -786,7 +790,7 @@ class FakeLane:
         """
         self.events.append(("lane.do_enable", self.name, enable))
 
-    def move_advanced(self, distance: float, speed_mode: Any) -> None:
+    def move_advanced(self, distance: float, speed_mode: Any, *, gcmd: Any) -> None:
         """
         :param distance: mm
         :param speed_mode: AFC speed mode
@@ -799,7 +803,7 @@ class FakeLane:
         """
         self.events.append(("lane.get_td1_data_load", self.name))
 
-    def tool_swap(self) -> None:
+    def tool_swap(self, *, gcmd: Any) -> None:
         """
         Record the pick and let the rig pick the head up.
         """
@@ -880,7 +884,7 @@ class FakeFunction:
         """
         return macro_name in self.commands
 
-    def check_homed(self) -> bool:
+    def check_homed(self, *, gcmd: Any) -> bool:
         """
         :return bool: whether the printer is homed
         """
@@ -899,7 +903,7 @@ class FakeFunction:
         """
         self.events.append(("function.log_toolhead_pos", move_pre))
 
-    def handle_activate_extruder(self) -> None:
+    def handle_activate_extruder(self, eventtime: float, gcmd: Any) -> None:
         """
         Record the call.
         """
@@ -918,7 +922,8 @@ class FakeError:
         self.lane_failures: List[Tuple[str, str, bool]] = []
         self.afc_errors: List[Tuple[str, bool]] = []
 
-    def handle_lane_failure(self, cur_lane: Any, message: str, pause: bool = True) -> None:
+    def handle_lane_failure(self, cur_lane: Any, message: str, pause: bool = True,
+                            *, gcmd: Any) -> None:
         """
         As afcError.handle_lane_failure: the lane goes to Error.
 
@@ -930,7 +935,7 @@ class FakeError:
         self.lane_failures.append((cur_lane.name, message, pause))
         cur_lane.status = AFCLaneState.ERROR
 
-    def AFC_error(self, msg: str, pause: bool = True) -> None:
+    def AFC_error(self, msg: str, pause: bool = True, *, gcmd: Any) -> None:
         """
         As afcError.AFC_error: a pause puts AFC in its error state.
 
@@ -1210,7 +1215,7 @@ class FakeAFC:
         purge = sorted(lane.name for lane in self.lanes.values() if lane.need_purge)
         self.events.append(("afc.save_vars", loaded, status, purge))
 
-    def _set_display_status(self, variable: str, value: bool) -> None:
+    def _set_display_status(self, variable: str, value: bool, *, gcmd: Any) -> None:
         """
         :param variable: display variable
         :param value: its value
@@ -1237,15 +1242,15 @@ class FakeAFC:
         """
         self.events.append(("afc.move_e_pos", e_amount, speed, log_string, wait_tool))
 
-    def do_tool_cut_tip_form(self, cur_lane: Any, cur_extruder: Any) -> None:
+    def do_tool_cut_tip_form(self, cur_lane: Any, cur_extruder: Any, *, gcmd: Any) -> None:
         """
         :param cur_lane: the lane
         :param cur_extruder: its extruder
         """
         self.events.append(("afc.do_tool_cut_tip_form", cur_lane.name, cur_extruder.name))
 
-    def do_poop_kick_wipe(self, cur_lane: Any, cur_extruder: Any,
-                          purge_length: Optional[float] = None) -> None:
+    def do_poop_kick_wipe(self, cur_lane: Any, cur_extruder: Any, *,
+                          purge_length: Optional[float] = None, gcmd: Any) -> None:
         """
         As afc.do_poop_kick_wipe: clears need_purge.
 
@@ -1515,7 +1520,7 @@ def released(values: Optional[Dict[str, Any]] = None, rig: Optional[SwapRig] = N
     :return SwapRig: the rig
     """
     rig = make_swap(values, rig)
-    rig.swap.release(rig.new)  # type: ignore[arg-type]
+    rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
     assert rig.job().phase == "pull_back", rig.logger.messages
     rig.clear()
     return rig
@@ -2253,7 +2258,7 @@ class FakeAfcStepper:
         else:
             line.motor_disable(self.write_time())
 
-    def unsync_to_extruder(self, update_current: bool = True) -> None:
+    def unsync_to_extruder(self, update_current: bool = True, *, gcmd: Any) -> None:
         """
         AFC's unsync (AFC_stepper.py:319-328): the queue changes only while synced.
 
@@ -2361,18 +2366,18 @@ class VividLane(FakeLane):
             return 120.0, 50.0
         return 50.0, 400.0
 
-    def move_advanced(self, distance: float, speed_mode: Any) -> None:
+    def move_advanced(self, distance: float, speed_mode: Any, *, gcmd: Any) -> None:
         """
         A stock lane move in the foreground: the tip moves with it.
 
         :param distance: mm
         :param speed_mode: AFC speed mode
         """
-        super().move_advanced(distance, speed_mode)
+        super().move_advanced(distance, speed_mode, gcmd=GCMD)
         self.tip += distance
 
     def move_to(self, distance: float, speed_mode: Any, endstop: Any = None,
-                use_homing: bool = True) -> Tuple[bool, float, Any]:
+                use_homing: bool = True, *, gcmd: Any) -> Tuple[bool, float, Any]:
         """
         A stock lane move or homing move in the foreground, answered from the script.
 
@@ -2462,7 +2467,7 @@ class VividUnit(FakeUnit):
         """
         return self.selector.enable.enabled
 
-    def select_lane(self, lane: Any) -> None:
+    def select_lane(self, lane: Any, *, gcmd: Any) -> None:
         """
         The stock selector homing, in the foreground: the cam ends on the lane.
 
@@ -2472,7 +2477,7 @@ class VividUnit(FakeUnit):
         self.selector.enable.enabled = True
 
     def move_to_hub(self, lane: Any, dist: float, direction: Any, use_homing: bool = True,
-                    speed_mode: Any = None) -> Tuple[bool, float, Any]:
+                    speed_mode: Any = None, *, gcmd: Any) -> Tuple[bool, float, Any]:
         """
         The stock move to the hub, answered from the script.
 
@@ -2489,7 +2494,7 @@ class VividUnit(FakeUnit):
         return True, dist, warn
 
     def load_then_home(self, lane: Any, distance: float, assist_active: Any,
-                       endstop: Any) -> Tuple[bool, float, Any]:
+                       endstop: Any, *, gcmd: Any) -> Tuple[bool, float, Any]:
         """
         The stock load toward the toolhead, answered from the script: each entry is the
         distance really moved and the warning.

@@ -45,6 +45,7 @@ from tests.bmcu_helpers import (
 from tests.conftest import MockAFC, MockConfig
 from tests.test_AFC_parked_swap_template import MODULE_TEMPLATE, _macro, _render
 from tests.parked_swap_helpers import (
+    GCMD,
     Counter, FakeAFC, FakeError, FakeEspooler, FakeExtruder, FakeFunction, FakeGcmd,
     FakeHeaters, FakePrintStats, FakeSpool, FakeTip, MoverToolhead, ScriptGcode, SwapConfig,
     SwapPrinter, add_mover, stepper_moves,
@@ -257,7 +258,11 @@ class WorldFunction(FakeFunction):
         """
         return self.afc.lanes.get(self.get_current_lane())
 
-    def handle_activate_extruder(self) -> None:
+    def handle_activate_extruder_cb(self) -> None:
+        """As afcFunction.handle_activate_extruder_cb, Klipper's activate event."""
+        self.handle_activate_extruder(0, gcmd="sub_command")
+
+    def handle_activate_extruder(self, eventtime: float, gcmd: Any) -> None:
         """Record the call and run the handler, as afcFunction.handle_activate_extruder."""
         self.events.append(("function.handle_activate_extruder",))
         self._handle_activate_extruder(0)
@@ -280,24 +285,24 @@ class WorldFunction(FakeFunction):
                 obj.disable_buffer()
                 if (current is None
                     or obj.unit_obj.name != current.unit_obj.name):
-                    obj.unit_obj.return_to_home()
-                obj.unsync_to_extruder()
+                    obj.unit_obj.return_to_home(gcmd=GCMD)
+                obj.unsync_to_extruder(gcmd=GCMD)
                 if (obj.prep_state
                     and obj.load_state):
                     if obj.tool_loaded:
-                        obj.unit_obj.lane_tool_loaded_idle(obj)
+                        obj.unit_obj.lane_tool_loaded_idle(obj, gcmd=GCMD)
                     else:
-                        obj.unit_obj.lane_loaded(obj)
+                        obj.unit_obj.lane_loaded(obj, gcmd=GCMD)
                 else:
-                    obj.unit_obj.lane_not_ready(obj)
+                    obj.unit_obj.lane_not_ready(obj, gcmd=GCMD)
         if current is None:
             return
         afc.spool.set_active_spool(current.spool_id)
-        current.unit_obj.lane_tool_loaded(current)
+        current.unit_obj.lane_tool_loaded(current, gcmd=GCMD)
         current.do_enable(True)
         current.enable_buffer()
-        current.sync_to_extruder()
-        current.unit_obj.select_lane(current)
+        current.sync_to_extruder(gcmd=GCMD)
+        current.unit_obj.select_lane(current, gcmd=GCMD)
 
 
 class WorldError(FakeError):
@@ -311,7 +316,8 @@ class WorldError(FakeError):
         super().__init__(events)
         self.afc = afc
 
-    def handle_lane_failure(self, cur_lane: Any, message: str, pause: bool = True) -> None:
+    def handle_lane_failure(self, cur_lane: Any, message: str, pause: bool = True,
+                            *, gcmd: Any) -> None:
         """
         As afcError.handle_lane_failure: the lane disabled and in Error, the print paused
         when asked, the unit's fault LED.
@@ -321,11 +327,11 @@ class WorldError(FakeError):
         :param pause: whether the print pauses
         """
         cur_lane.do_enable(False)
-        super().handle_lane_failure(cur_lane, message, pause)
+        super().handle_lane_failure(cur_lane, message, pause, gcmd=GCMD)
         if pause:
             self.afc.error_state = True
             self.events.append(("pause",))
-        cur_lane.unit_obj.lane_fault(cur_lane)
+        cur_lane.unit_obj.lane_fault(cur_lane, gcmd=GCMD)
 
 
 class WorldSpool(FakeSpool):
@@ -519,23 +525,23 @@ class WorldLane:
         """
         return False
 
-    def set_tool_unloaded(self, normal_toolchange: bool = False) -> None:
+    def set_tool_unloaded(self, normal_toolchange: bool = False, *, gcmd: Any) -> None:
         """
         Record the call, then AFCLane.set_tool_unloaded.
 
         :param normal_toolchange: True inside a foreground change
         """
         self.events.append(("lane.set_tool_unloaded", self.name, normal_toolchange))
-        AFCLane.set_tool_unloaded(self, normal_toolchange)  # type: ignore[arg-type]
+        AFCLane.set_tool_unloaded(self, normal_toolchange, gcmd=GCMD)  # type: ignore[arg-type]
 
-    def set_tool_loaded(self, normal_toolchange: bool = False) -> None:
+    def set_tool_loaded(self, normal_toolchange: bool = False, *, gcmd: Any) -> None:
         """
         Record the call, then AFCLane.set_tool_loaded.
 
         :param normal_toolchange: True inside a foreground change
         """
         self.events.append(("lane.set_tool_loaded", self.name, normal_toolchange))
-        AFCLane.set_tool_loaded(self, normal_toolchange)  # type: ignore[arg-type]
+        AFCLane.set_tool_loaded(self, normal_toolchange, gcmd=GCMD)  # type: ignore[arg-type]
 
     def activate_toolhead_extruder(self) -> None:
         """As AFCLane.activate_toolhead_extruder: Klipper's activate event."""
@@ -555,19 +561,19 @@ class WorldLane:
         """Record the call."""
         self.events.append(("lane.enable_fault_detection", self.name))
 
-    def sync_to_extruder(self, update_current: bool = True) -> None:
+    def sync_to_extruder(self, update_current: bool = True, *, gcmd: Any) -> None:
         """
         :param update_current: unused
         """
         self.events.append(("lane.sync_to_extruder", self.name))
 
-    def unsync_to_extruder(self, update_current: bool = True) -> None:
+    def unsync_to_extruder(self, update_current: bool = True, *, gcmd: Any) -> None:
         """
         :param update_current: unused
         """
         self.events.append(("lane.unsync_to_extruder", self.name))
 
-    def select_lane(self) -> None:
+    def select_lane(self, *, gcmd: Any) -> None:
         """Record the call."""
         self.events.append(("lane.select_lane", self.name))
 
@@ -644,7 +650,7 @@ class World:
         self.gcode.hooks["SELECT_TOOL T=2"] = lambda: self._picked(self.extruder)
         # AFC ties its own handler to the event first (AFC.__init__), the module after it.
         self.printer.register_event_handler("extruder:activate_extruder",
-                                            self.afc.function.handle_activate_extruder)
+                                            self.afc.function.handle_activate_extruder_cb)
 
         unit_config = MockConfig(name="AFC_BMCU BMCU_1", printer=self.printer,
                                  values={"serial_port": "/dev/ttyACM0", "hub": "BMCU_1_hub",
@@ -677,7 +683,7 @@ class World:
             if not lane.tool_loaded:
                 self.wire.op_script.append({"state": OP_STATE_DONE, "reason": 1,
                                             "measured_mm": 60.0})
-            self.unit.prep_post_load(lane)  # type: ignore[arg-type]
+            self.unit.prep_post_load(lane, gcmd=GCMD)  # type: ignore[arg-type]
         # AFC's PREP is done (AFC_prep.py sets prep_done): the unit's records are saved.
         self.afc.prep_done = True
         # lane4 loaded the stock way and printing.
@@ -741,7 +747,7 @@ class World:
         afc = self.afc
         extruder = lane.extruder_obj
         if afc.function.get_current_extruder() != extruder.th_extruder_name:
-            lane.tool_swap()
+            lane.tool_swap(gcmd=GCMD)
         if extruder.lane_loaded not in (None, lane.name):
             return f"{extruder.lane_loaded} is loaded, TOOL_LOAD would unload it first"
         if not lane.load_state:
@@ -751,10 +757,10 @@ class World:
             return "Hub not clear when trying to load"
         lane.status = AFCLaneState.TOOL_LOADING
         afc.save_vars()
-        lane.unit_obj.lane_loading(lane)
-        if not lane.unit_obj.unit_load_lane(lane, extruder):
+        lane.unit_obj.lane_loading(lane, gcmd=GCMD)
+        if not lane.unit_obj.unit_load_lane(lane, extruder, gcmd=GCMD):
             return "unit_load_lane failed"
-        lane.set_tool_loaded(normal_toolchange=True)
+        lane.set_tool_loaded(normal_toolchange=True, gcmd=GCMD)
         lane.enable_buffer(disable_fault=True)
         afc.save_vars()
         extruder.lane_loaded = lane.name
@@ -787,7 +793,7 @@ class World:
         self.unit.handle_ready()
         self.run_background()
         for lane in self.lanes.values():
-            self.unit.system_Test(lane, 0.0, False, True)  # type: ignore[arg-type]
+            self.unit.system_Test(lane, 0.0, False, True, gcmd=GCMD)  # type: ignore[arg-type]
         self.afc.prep_done = True
         self.run_background()
 
@@ -1243,7 +1249,7 @@ class TestABmcuStopBeforeTheFinish:
         # The advice: eject it and load its spool again, then the stock load takes lane5
         world.wire.op_script.append({"state": OP_STATE_DONE, "reason": 1,
                                      "measured_mm": 900.0})
-        world.unit.eject_lane(world.new)  # type: ignore[arg-type]
+        world.unit.eject_lane(world.new, gcmd=GCMD)  # type: ignore[arg-type]
         world.run_background()
         assert world.wire.head_channel is None
         assert world.channel(1)[0] == ROUTE_EMPTY
@@ -1256,7 +1262,7 @@ class TestABmcuStopBeforeTheFinish:
         world.new.status = AFCLaneState.LOADED
         world.wire.op_script.append({"state": OP_STATE_DONE, "reason": 1,
                                      "measured_mm": 60.0})
-        world.unit.prep_post_load(world.new)  # type: ignore[arg-type]
+        world.unit.prep_post_load(world.new, gcmd=GCMD)  # type: ignore[arg-type]
         world.run_background()
         assert world.new.load_state is True
         world.clear()
@@ -1982,7 +1988,7 @@ class TestAStepOfTheReleaseRaises:
         # left in the background". A tip forming macro that raises is such a step.
         world = make_world()
 
-        def tip_macro_error(cur_lane: Any, cur_extruder: Any) -> None:
+        def tip_macro_error(cur_lane: Any, cur_extruder: Any, *, gcmd: Any) -> None:
             raise world.printer.command_error("tip forming macro failed")
         world.afc.do_tool_cut_tip_form = tip_macro_error  # type: ignore[method-assign]
         with contextlib.suppress(world.printer.command_error):

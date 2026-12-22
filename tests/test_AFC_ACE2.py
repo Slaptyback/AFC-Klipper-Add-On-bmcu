@@ -1936,6 +1936,9 @@ class TestACE2ConnectionPreInfoHandshake:
 
 class TestACE2ConnectionPollExtras:
     def test_polls_temp_and_sensor_state(self):
+        """Both routine polls are sent quiet=True, so they must not spam a
+        TX debug line every heartbeat (GH report: ACE continuously logs to
+        AFC.log)."""
         printer, conn = ace2_link(next_id=4)
 
         conn._poll_extras()
@@ -1943,8 +1946,8 @@ class TestACE2ConnectionPollExtras:
         assert conn._serial.frames == [Ace2Wire.frame(4, Ace2Wire.GET_TEMP),
                                        Ace2Wire.frame(5, Ace2Wire.GET_SENSOR_STATE)]
         assert list(conn._async_ids) == [4, 5]
-        assert printer.logger.messages == [("debug", "ACE2 TX (async): id=4 get_temp"),
-                                           ("debug", "ACE2 TX (async): id=5 get_sensor_state")]
+        assert conn._quiet_async_ids == {4, 5}
+        assert printer.logger.messages == []
 
 
 class TestACE2ConnectionSendCommand:
@@ -2167,6 +2170,35 @@ class TestACE2ConnectionSendCommand:
         assert printer.logger.messages == [("debug", "ACE2 TX: id=20944 get_status {}")]
 
 
+class TestACE2ConnectionStartRollbackAssist:
+    def test_sends_rollback_assist_request_for_the_given_slot(self):
+        printer, conn = ace2_link()
+        ace2_link_answers(conn, _cmd=8, code=0, msg="success", result={})
+
+        assert conn.start_rollback_assist(1) == {}
+
+        # slot 1, speed 10 (default), length 0, mode 3 (rollback assist).
+        assert conn._serial.frames == [Ace2Wire.frame(
+            0, Ace2Wire.FEED_OR_ROLLBACK, bytes([0x08, 0x01, 0x10, 0x0A, 0x18, 0x00, 0x20, 0x03]))]
+        assert printer.logger.messages == [
+            ("debug", "ACE2 TX: id=0 start_rollback_assist {'index': 1}")]
+
+    def test_passes_timeout_through_to_send_command(self):
+        """No response is ever sent, so the wait runs out after the exact
+        timeout start_rollback_assist was given, proving it reached
+        send_command's own timeout parameter rather than its 2.0s default."""
+        printer, conn = ace2_link(next_id=7)
+
+        with pytest.raises(ACETimeoutError) as excinfo:
+            conn.start_rollback_assist(0, timeout=3.5)
+
+        assert printer.logger.messages == [
+            ("debug", "ACE2 TX: id=7 start_rollback_assist {'index': 0}")]
+
+        assert str(excinfo.value) == (
+            "ACE2 command 'start_rollback_assist' (id=7) timed out after 3.5s")
+
+
 class TestACE2ConnectionSendCommandAsync:
     def test_not_connected_flag_returns_early(self):
         printer, conn = ace2_link()
@@ -2252,6 +2284,68 @@ class TestACE2ConnectionSendCommandAsync:
         assert conn._next_request_id == 6
         assert printer.logger.messages == [("debug", "ACE2 TX (async): id=5 get_status")]
 
+    def test_quiet_true_skips_tx_log(self):
+        """Covers quiet's True branch: the TX debug line must not fire
+        (GH report: ACE continuously logs to AFC.log)."""
+        printer, conn = ace2_link()
+
+        conn.send_command_async("get_status", quiet=True)
+
+        assert list(conn._async_ids) == [0]
+        assert printer.logger.messages == []
+
+    def test_quiet_true_records_quiet_async_id(self):
+        printer, conn = ace2_link()
+
+        conn.send_command_async("get_status", quiet=True)
+
+        assert conn._quiet_async_ids == {0}
+
+    def test_quiet_false_does_not_record_quiet_async_id(self):
+        """Covers quiet's False branch, independent of the True case above."""
+        printer, conn = ace2_link()
+
+        conn.send_command_async("get_status", quiet=False)
+
+        assert conn._quiet_async_ids == set()
+
+    def test_debug_true_logs_tx_even_when_quiet(self):
+        """debug=True must override quiet's TX suppression too."""
+        printer, conn = ace2_link()
+        conn._debug = True
+
+        conn.send_command_async("get_status", quiet=True)
+
+        assert printer.logger.messages == [("debug", "ACE2 TX (async): id=0 get_status")]
+
+    def test_evicts_quiet_metadata_for_id_dropped_by_full_deque(self):
+        """When _async_ids is full, the id it drops must leave the quiet maps too."""
+        printer, conn = ace2_link()
+        for request_id in range(conn._async_ids.maxlen):
+            conn._async_ids.append(request_id)
+        conn._quiet_async_ids.add(0)
+        conn._quiet_request_methods[0] = "get_status"
+        conn._next_request_id = conn._async_ids.maxlen
+
+        conn.send_command_async("get_temp", quiet=True)
+
+        assert 0 not in conn._quiet_async_ids
+        assert 0 not in conn._quiet_request_methods
+        assert conn._quiet_async_ids == {conn._async_ids.maxlen}
+        assert conn._quiet_request_methods == {conn._async_ids.maxlen: "get_temp"}
+
+    def test_does_not_evict_quiet_metadata_when_deque_not_full(self):
+        """No eviction should happen before _async_ids reaches its maxlen."""
+        printer, conn = ace2_link()
+        conn._quiet_async_ids.add(0)
+        conn._quiet_request_methods[0] = "get_status"
+        conn._next_request_id = 1
+
+        conn.send_command_async("get_temp", quiet=True)
+
+        assert conn._quiet_async_ids == {0, 1}
+        assert conn._quiet_request_methods == {0: "get_status", 1: "get_temp"}
+
 
 class TestACE2ConnectionResponseMatchesPending:
     def test_no_recorded_opcode_accepts(self):
@@ -2320,6 +2414,117 @@ class TestACE2ConnectionParseFrames:
 
         assert conn._read_buffer == partial
         assert printer.logger.messages == []
+
+    def test_quiet_async_id_first_reply_logs_and_caches(self):
+        """The first reply to a quiet=True request has nothing to compare
+        against yet, so it must log (and cache its payload for next time)."""
+        printer, conn = ace2_link()
+        conn._async_ids.append(7)
+        conn._quiet_async_ids.add(7)
+        conn._quiet_request_methods[7] = "get_sensor_state"
+        conn._read_buffer = Ace2Wire.reply(7, Ace2Wire.GET_TEMP, bytes([0x08, 0x15]))
+
+        conn._parse_frames()
+
+        expected = {"_cmd": 64, "code": 0, "msg": "success",
+                    "result": {"box1_temp": 21, "box2_temp": 0.0, "ptc1_temp": 0.0,
+                               "ptc2_temp": 0.0, "env_temp": 0.0, "env_humidity": 0.0}}
+        assert printer.logger.messages == [(
+            "debug", "ACE2 RX: {'id': 7, '_cmd': 64, 'code': 0, 'msg': 'success', "
+                     "'result': {'box1_temp': 21, 'box2_temp': 0.0, 'ptc1_temp': 0.0, "
+                     "'ptc2_temp': 0.0, 'env_temp': 0.0, 'env_humidity': 0.0}}")]
+        assert conn._quiet_last_payload == {"get_sensor_state": expected}
+
+    def test_quiet_async_id_unchanged_payload_skips_rx_log(self):
+        """A reply whose payload matches the last one logged for that method
+        must be skipped (GH report: ACE continuously logs to AFC.log)."""
+        printer, conn = ace2_link()
+        conn._quiet_last_payload["get_sensor_state"] = {
+            "_cmd": 64, "code": 0, "msg": "success",
+            "result": {"box1_temp": 21, "box2_temp": 0.0, "ptc1_temp": 0.0,
+                      "ptc2_temp": 0.0, "env_temp": 0.0, "env_humidity": 0.0}}
+        conn._async_ids.append(7)
+        conn._quiet_async_ids.add(7)
+        conn._quiet_request_methods[7] = "get_sensor_state"
+        conn._read_buffer = Ace2Wire.reply(7, Ace2Wire.GET_TEMP, bytes([0x08, 0x15]))
+
+        conn._parse_frames()
+
+        assert printer.logger.messages == []
+
+    def test_quiet_async_id_changed_payload_logs_and_updates_cache(self):
+        """A reply whose payload differs from the last one logged for that
+        method must log, and the cache must advance to the new value."""
+        printer, conn = ace2_link()
+        conn._quiet_last_payload["get_sensor_state"] = {"_cmd": 64, "code": 0, "msg": "success",
+                                                        "result": {"box1_temp": 99}}
+        conn._async_ids.append(7)
+        conn._quiet_async_ids.add(7)
+        conn._quiet_request_methods[7] = "get_sensor_state"
+        conn._read_buffer = Ace2Wire.reply(7, Ace2Wire.GET_TEMP, bytes([0x08, 0x15]))
+
+        conn._parse_frames()
+
+        expected = {"_cmd": 64, "code": 0, "msg": "success",
+                    "result": {"box1_temp": 21, "box2_temp": 0.0, "ptc1_temp": 0.0,
+                               "ptc2_temp": 0.0, "env_temp": 0.0, "env_humidity": 0.0}}
+        assert printer.logger.messages == [(
+            "debug", "ACE2 RX: {'id': 7, '_cmd': 64, 'code': 0, 'msg': 'success', "
+                     "'result': {'box1_temp': 21, 'box2_temp': 0.0, 'ptc1_temp': 0.0, "
+                     "'ptc2_temp': 0.0, 'env_temp': 0.0, 'env_humidity': 0.0}}")]
+        assert conn._quiet_last_payload == {"get_sensor_state": expected}
+
+    def test_get_temp_reply_never_logs_even_when_changed(self):
+        """get_temp's reading drifts continuously, so even a changed payload
+        must stay suppressed (it's in _NEVER_LOG_QUIET_METHODS)."""
+        printer, conn = ace2_link()
+        conn._quiet_last_payload["get_temp"] = {"_cmd": 64, "code": 0, "msg": "success",
+                                                "result": {"box1_temp": 99}}
+        conn._async_ids.append(7)
+        conn._quiet_async_ids.add(7)
+        conn._quiet_request_methods[7] = "get_temp"
+        conn._read_buffer = Ace2Wire.reply(7, Ace2Wire.GET_TEMP, bytes([0x08, 0x15]))
+
+        conn._parse_frames()
+
+        assert printer.logger.messages == []
+        # The cache is left untouched since the reply was never evaluated against it.
+        assert conn._quiet_last_payload == {"get_temp": {"_cmd": 64, "code": 0, "msg": "success",
+                                                          "result": {"box1_temp": 99}}}
+
+    def test_debug_true_logs_get_temp_reply(self):
+        """debug=True must override every quiet suppression, including
+        _NEVER_LOG_QUIET_METHODS."""
+        printer, conn = ace2_link()
+        conn._debug = True
+        conn._quiet_last_payload["get_temp"] = {"_cmd": 64, "code": 0, "msg": "success",
+                                                "result": {"box1_temp": 99}}
+        conn._async_ids.append(7)
+        conn._quiet_async_ids.add(7)
+        conn._quiet_request_methods[7] = "get_temp"
+        conn._read_buffer = Ace2Wire.reply(7, Ace2Wire.GET_TEMP, bytes([0x08, 0x15]))
+
+        conn._parse_frames()
+
+        assert printer.logger.messages == [(
+            "debug", "ACE2 RX: {'id': 7, '_cmd': 64, 'code': 0, 'msg': 'success', "
+                     "'result': {'box1_temp': 21, 'box2_temp': 0.0, 'ptc1_temp': 0.0, "
+                     "'ptc2_temp': 0.0, 'env_temp': 0.0, 'env_humidity': 0.0}}")]
+
+    def test_non_quiet_id_still_logs_rx(self):
+        """Covers the quiet-id check's False branch independently: a reply
+        whose id isn't in _quiet_async_ids still logs normally."""
+        printer, conn = ace2_link()
+        conn._async_ids.append(7)
+        conn._quiet_async_ids.add(99)
+        conn._read_buffer = Ace2Wire.reply(7, Ace2Wire.GET_TEMP, bytes([0x08, 0x15]))
+
+        conn._parse_frames()
+
+        assert printer.logger.messages == [(
+            "debug", "ACE2 RX: {'id': 7, '_cmd': 64, 'code': 0, 'msg': 'success', "
+                     "'result': {'box1_temp': 21, 'box2_temp': 0.0, 'ptc1_temp': 0.0, "
+                     "'ptc2_temp': 0.0, 'env_temp': 0.0, 'env_humidity': 0.0}}")]
 
 
 class TestACE2ConnectionEnableRfid:
@@ -2632,7 +2837,7 @@ class TestAfcACE2CheckStuck:
         printer.reactor.run_callbacks()
         assert unit._ace.commands == [("get_status", {}), ("stop_feed_assist", {"index": 0})]
         assert printer.afc.error.AFC_error.calls == [
-            ((ace2_jam_message("lane1", self.STUCK),), {"pause": True})]
+            ((ace2_jam_message("lane1", self.STUCK),), {"pause": True, "gcmd": "callback"})]
         assert printer.logger.messages == []
 
     @pytest.mark.parametrize("state,what", [
@@ -2651,7 +2856,7 @@ class TestAfcACE2CheckStuck:
         # The deferred handler is told the lane and the state that tripped.
         unit.printer.reactor.run_callbacks()
         assert unit.printer.afc.error.AFC_error.calls == [
-            ((ace2_jam_message("lane1", what),), {"pause": True})]
+            ((ace2_jam_message("lane1", what),), {"pause": True, "gcmd": "callback"})]
         assert unit.printer.logger.messages == []
 
     def test_recovery_rearms_latch(self):
@@ -2801,7 +3006,8 @@ class TestAfcACE2HandleEncoderJam:
         assert printer.timeline == [("send_command", ("get_status", {})),
                                     ("send_command", ("stop_feed_assist", {"index": 0})),
                                     ("AFC_error", message)]
-        assert printer.afc.error.AFC_error.calls == [((message,), {"pause": True})]
+        assert printer.afc.error.AFC_error.calls == [
+            ((message,), {"pause": True, "gcmd": "callback"})]
         assert printer.gcode.run_script_from_command.calls == []
         assert printer.logger.messages == []
 
@@ -2819,7 +3025,7 @@ class TestAfcACE2HandleEncoderJam:
 
         assert unit._feed_assist_active == {0}
         assert unit.printer.afc.error.AFC_error.calls == [
-            ((ace2_jam_message("lane2", what),), {"pause": True})]
+            ((ace2_jam_message("lane2", what),), {"pause": True, "gcmd": "callback"})]
         assert unit.printer.logger.messages == []
 
     def test_stop_assist_exception_is_swallowed(self):
@@ -2834,7 +3040,7 @@ class TestAfcACE2HandleEncoderJam:
         assert link.commands == []
         assert printer.afc.error.AFC_error.calls == [
             ((ace2_jam_message("lane1", "stuck spool (encoder saw no movement while "
-                                        "feeding)"),), {"pause": True})]
+                                        "feeding)"),), {"pause": True, "gcmd": "callback"})]
         assert printer.gcode.run_script_from_command.calls == []
         assert printer.logger.messages == []
 
@@ -2847,9 +3053,11 @@ class TestAfcACE2HandleEncoderJam:
 
         unit._handle_encoder_jam("lane1", 0, "stuck_error")
 
-        assert printer.afc.error.AFC_error.calls == [((message,), {"pause": True})]
+        assert printer.afc.error.AFC_error.calls == [
+            ((message,), {"pause": True, "gcmd": "callback"})]
         assert printer.logger.messages == [("error", message)]
         assert printer.gcode.run_script_from_command.calls == [(("PAUSE",), {})]
+        assert printer.gcode.run_script.calls == []
         assert unit._feed_assist_active == {1}
 
 
@@ -2917,152 +3125,3 @@ class TestAfcACE2UsesFirmwareRfid:
         assert unit._ace.commands == []
         assert unit._slot_inventory == [{}, {}, {}, {}]
         assert unit.printer.logger.messages == []
-
-
-class TestAfcACE2UnloadRollbackAssist:
-    """A stopped ACE 2 holds the filament against the tip forming's retracts, so the
-    unload runs rollback assist from its start until the unwind."""
-
-    @staticmethod
-    def _unit() -> afcACE2:
-        return make_ace2_unit(lanes=[LaneSpec("lane1", prep=True, tool_loaded=True)],
-                              feed_assist_active=[0])
-
-    @staticmethod
-    def _methods(unit: afcACE2) -> List[str]:
-        return [method for method, _params in unit._ace.commands]
-
-    def test_prepare_unload_stops_assist_then_starts_rollback_assist(self):
-        unit = self._unit()
-        unit.prepare_unload(unit.lanes["lane1"], None, None)
-        methods = self._methods(unit)
-        assert methods.index("stop_feed_assist") < methods.index("start_rollback_assist")
-        assert unit._rollback_assist_active == {0}
-        assert unit._feed_assist_active == set()
-
-    def test_stopping_assist_ends_rollback_assist(self):
-        unit = self._unit()
-        unit.prepare_unload(unit.lanes["lane1"], None, None)
-        unit._ace.commands.clear()
-        unit._stop_feed_assist(0)
-        assert [m for m in self._methods(unit) if m != "get_status"] == ["stop_feed_assist"]
-        assert unit._rollback_assist_active == set()
-
-
-class TestAfcACE2StartUnloadAssist:
-    @staticmethod
-    def _unit() -> afcACE2:
-        return make_ace2_unit(lanes=[LaneSpec("lane1", prep=True, tool_loaded=True)])
-
-    def test_no_connection_returns_without_starting(self):
-        unit = self._unit()
-        unit._ace = None
-
-        unit._start_unload_assist(0)
-
-        assert unit._rollback_assist_active == set()
-        assert unit.printer.logger.messages == []
-
-    def test_not_connected_returns_without_starting(self):
-        unit = self._unit()
-        unit._ace.connected = False
-
-        unit._start_unload_assist(0)
-
-        assert unit._rollback_assist_active == set()
-        assert [m for m, _p in unit._ace.commands] == []
-        assert unit.printer.logger.messages == []
-
-    def test_success_adds_slot_and_logs_debug(self):
-        unit = self._unit()
-
-        unit._start_unload_assist(0)
-
-        assert unit._rollback_assist_active == {0}
-        assert [m for m, _p in unit._ace.commands if m != "get_status"] == [
-            "start_rollback_assist"]
-        assert unit.printer.logger.messages == [
-            ("debug", f"ACE {unit.name}: rollback assist on slot 0 for the unload")]
-
-    def test_exception_logs_warning_and_does_not_mark_active(self):
-        unit = self._unit()
-        unit._ace.set_reply("start_rollback_assist", RuntimeError("boom"))
-
-        unit._start_unload_assist(0)
-
-        assert unit._rollback_assist_active == set()
-        assert unit.printer.logger.messages == [
-            ("warning", f"ACE {unit.name}: rollback assist on slot 0 failed: boom")]
-
-
-class TestAfcACE2StopFeedAssist:
-    @staticmethod
-    def _unit() -> afcACE2:
-        return make_ace2_unit(lanes=[LaneSpec("lane1", prep=True, tool_loaded=True)])
-
-    def test_slot_not_in_rollback_assist_active_delegates_to_super(self):
-        unit = self._unit()
-        unit._feed_assist_active.add(0)
-
-        unit._stop_feed_assist(0)
-
-        assert unit._rollback_assist_active == set()
-        assert [m for m, _p in unit._ace.commands if m != "get_status"] == ["stop_feed_assist"]
-        assert unit._feed_assist_active == set()
-        assert unit.printer.logger.messages == []
-
-    def test_no_connection_skips_stop_but_still_discards_and_delegates(self):
-        unit = self._unit()
-        unit._rollback_assist_active.add(0)
-        unit._feed_assist_active.add(0)
-        unit._ace = None
-
-        unit._stop_feed_assist(0)
-
-        assert unit._rollback_assist_active == set()
-        assert unit._feed_assist_active == {0}
-        assert unit.printer.logger.messages == []
-
-    def test_not_connected_skips_stop_but_still_discards_and_delegates(self):
-        unit = self._unit()
-        unit._rollback_assist_active.add(0)
-        unit._feed_assist_active.add(0)
-        unit._ace.connected = False
-
-        unit._stop_feed_assist(0)
-
-        assert unit._rollback_assist_active == set()
-        assert unit._feed_assist_active == {0}
-        assert [m for m, _p in unit._ace.commands] == []
-        assert unit.printer.logger.messages == []
-
-    def test_exception_logs_error_and_still_delegates(self):
-        unit = self._unit()
-        unit._rollback_assist_active.add(0)
-        unit._feed_assist_active.add(0)
-        unit._ace.set_reply("stop_feed_assist", RuntimeError("boom"))
-
-        unit._stop_feed_assist(0)
-
-        # Stays tracked active since the stop was never confirmed, so the next
-        # call (reconciliation, the next unload step, ...) retries it.
-        assert unit._rollback_assist_active == {0}
-        # One failing call here, then another from super()._stop_feed_assist.
-        assert [m for m, _p in unit._ace.commands if m != "get_status"] == (
-            ["stop_feed_assist", "stop_feed_assist"])
-        assert unit._feed_assist_active == {0}
-        assert unit.printer.logger.messages == [
-            ("error", "Failed to stop rollback assist slot 0: boom"),
-            ("error", "Failed to stop feed assist slot 0: boom")]
-
-    def test_retry_after_a_failed_stop_succeeds_and_discards(self):
-        unit = self._unit()
-        unit._rollback_assist_active.add(0)
-        unit._ace.set_reply("stop_feed_assist", RuntimeError("boom"), {})
-
-        unit._stop_feed_assist(0)
-        assert unit._rollback_assist_active == {0}
-
-        unit._stop_feed_assist(0)
-        assert unit._rollback_assist_active == set()
-

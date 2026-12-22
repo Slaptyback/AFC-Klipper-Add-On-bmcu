@@ -35,7 +35,7 @@ from extras.AFC_ACE import (
 import extras.AFC_ACE as afc_ace_module
 from extras.AFC_ACE2 import ACE2Connection, Cmd, pb_uint32, v2_response_to_v1
 import extras.AFC_ACE2 as afc_ace2_module
-from extras.AFC_lane import AFCLaneState
+from extras.AFC_lane import AFCLane, AFCLaneState
 from tests.ace_helpers import (
     ace_error,
     ace_status,
@@ -514,7 +514,7 @@ def _exec_afc_ace_with_blocked_dependency(blocked_module_name: str) -> None:
 
 
 class TestModuleImportGuards:
-    """Covers the three module-level `try/except: raise error(...)` guards in
+    """Covers the module-level `try/except: raise error(...)` guards in
     AFC_ACE.py, one per dependency import."""
 
     def test_afc_utils_error_str_import_failure_raises_configparser_error(self):
@@ -537,6 +537,12 @@ class TestModuleImportGuards:
         assert str(exc_info.value).startswith(
             "Error trying to import AFC_unit, please rerun install-afc.sh")
 
+    def test_afc_respond_import_failure_raises_configparser_error(self):
+        with pytest.raises(configparser.Error) as exc_info:
+            _exec_afc_ace_with_blocked_dependency("extras.AFC_respond")
+        assert str(exc_info.value).startswith(
+            "Error trying to import AFC_respond, please rerun install-afc.sh")
+
 
 class TestAfcACEInit:
     def test_invalid_mode_raises_configparser_error(self):
@@ -555,6 +561,12 @@ class TestAfcACEInit:
         assert [r.getMessage() for r in caplog.records] == [
             "AFC_ACE: temperature_ace factory not registered (heaters boom); "
             "use [temperature_ace <name>] config sections instead"]
+
+    def test_load_gear_push_defaults_to_20mm(self):
+        assert ace_p1_unit("lane0").load_gear_push == 20.0
+
+    def test_load_gear_push_is_read_from_config(self):
+        assert ace_p1_unit("lane0", values={"load_gear_push": 0}).load_gear_push == 0.0
 
 
 class TestAmsBoxLogo:
@@ -868,6 +880,34 @@ class TestAfcACEReconcileFeedAssist:
         assert unit._ace.commands == []
         assert unit._feed_assist_active == {0}
         assert unit.logger.messages == []
+
+
+class TestAfcACEHandleConnect:
+    def test_lanes_seed_load_state_false(self):
+        unit = ace_p1_unit("lane0", "lane1", connect=False)
+        for lane in unit.lanes.values():
+            lane._load_state = True
+
+        unit.handle_connect()
+
+        assert [lane._load_state for lane in unit.lanes.values()] == [False, False]
+
+
+class TestAfcACELaneLoadStateFollowsStaging:
+    def test_lane_load_state_follows_staging(self):
+        unit = ace_p1_unit("lane0")
+
+        assert unit.lane_load_state_follows_staging(unit.lanes["lane0"]) is True
+
+    def test_staged_lane_on_real_hub_reads_loaded(self):
+        unit = ace_p1_unit("lane0")
+        lane = unit.lanes["lane0"]
+        lane.hub_obj = unit.printer.add_hub("real_hub", switch_pin="PA1")
+        lane.loaded_to_hub = True
+
+        # No load pin and a real hub switch: load_state follows the staged flag.
+        assert lane._load_state is False
+        assert lane.load_state is True
 
 
 class TestAfcACEHandleReady:
@@ -1257,6 +1297,17 @@ class TestAfcACEOnAceReconnect:
         unit.afc.reactor.pending[1].callback(unit.afc.reactor.monotonic())
 
         assert ("afc_ace:connected", (unit, True)) in unit.printer.events
+
+    def test_clears_unconfirmed_inserts(self):
+        """Regression test: a lane staged just before the reset, still pending
+        its settle poll in _unconfirmed_inserts, must not survive the reconnect
+        to read as a confirmed-then-removed insert on the post-reset false empty."""
+        unit = ace_p1_unit("lane1")
+        unit._unconfirmed_inserts.add("lane1")
+
+        unit._on_ace_reconnect()
+
+        assert unit._unconfirmed_inserts == set()
 
 
 class TestAfcACEResyncAssistAfterReconnect:
@@ -1832,7 +1883,7 @@ class TestAfcACESyncSlotStates:
         unit, lane, runout = self._unit(prev_ready=True)
 
         unit._sync_slot_states({"status": "ready", "slots": [
-            {"status": "ready"}, {"status": "empty"}, "garbage"]})
+            {"status": "ready"}, {"status": "empty"}, "garbage"]}, gcmd="callback")
 
         assert unit._slot_inventory[0] == {"status": "ready"}
         assert unit._slot_inventory[1] == {"status": "empty"}
@@ -1843,7 +1894,7 @@ class TestAfcACESyncSlotStates:
     def test_lane_beyond_reported_slots_skipped(self):
         unit, lane, runout = self._unit(prev_ready=True)
 
-        unit._sync_slot_states({"status": "ready", "slots": []})
+        unit._sync_slot_states({"status": "ready", "slots": []}, gcmd="callback")
 
         assert lane.prep_state is True
         assert unit._prev_slot_states == {"lane0": True}
@@ -1853,7 +1904,7 @@ class TestAfcACESyncSlotStates:
     def test_malformed_slot_entry_skipped(self):
         unit, lane, runout = self._unit(prev_ready=True)
 
-        unit._sync_slot_states({"status": "ready", "slots": ["garbage"]})
+        unit._sync_slot_states({"status": "ready", "slots": ["garbage"]}, gcmd="callback")
 
         assert lane.prep_state is True
         assert unit._prev_slot_states == {"lane0": True}
@@ -1864,7 +1915,7 @@ class TestAfcACESyncSlotStates:
         unit, lane, runout = self._unit(prev_ready=True, tool_loaded=True, current="lane0")
         lane._load_state = False
 
-        unit._sync_slot_states(self._hw("ready"))
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
 
         assert lane._load_state is True
         assert runout.calls == []
@@ -1875,7 +1926,7 @@ class TestAfcACESyncSlotStates:
         lane.hub_obj = unit.printer.add_hub("real_hub", switch_pin="PA1")
         lane._load_state = False
 
-        unit._sync_slot_states(self._hw("ready"))
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
 
         assert lane._load_state is False
         assert unit.logger.messages == []
@@ -1884,7 +1935,7 @@ class TestAfcACESyncSlotStates:
         unit, lane, runout = self._unit(prev_ready=True)
 
         for status in ("shifting", "feeding", "unwinding"):
-            unit._sync_slot_states(self._hw(status))
+            unit._sync_slot_states(self._hw(status), gcmd="callback")
             assert lane.prep_state is True
             assert lane.loaded_to_hub is True
             assert unit._prev_slot_states == {"lane0": True}
@@ -1898,7 +1949,7 @@ class TestAfcACESyncSlotStates:
         unit._hub_load_suppressed = {"lane0"}
         unit.printer.reactor.now = 150.0
 
-        unit._sync_slot_states(self._hw("empty"))
+        unit._sync_slot_states(self._hw("empty"), gcmd="callback")
 
         assert lane.prep_state is False
         assert lane.loaded_to_hub is False
@@ -1912,7 +1963,7 @@ class TestAfcACESyncSlotStates:
         unit, lane, runout = self._unit(prev_ready=True)
         unit._hub_load_suppressed = {"lane0"}
 
-        unit._sync_slot_states(self._hw("empty", unit_status="busy"))
+        unit._sync_slot_states(self._hw("empty", unit_status="busy"), gcmd="callback")
 
         assert runout.calls == []
         assert lane.loaded_to_hub is True
@@ -1924,7 +1975,7 @@ class TestAfcACESyncSlotStates:
     def test_stale_prev_states_resync_without_events(self):
         unit, lane, runout = self._unit(prev_ready=True, stale=True)
 
-        unit._sync_slot_states(self._hw("empty"))
+        unit._sync_slot_states(self._hw("empty"), gcmd="callback")
 
         assert runout.calls == []
         assert unit._prev_slot_states == {"lane0": False}
@@ -1936,7 +1987,7 @@ class TestAfcACESyncSlotStates:
         unit, lane, runout = self._unit(prev_ready=False)
         unit._hub_load_suppressed = {"lane0"}
 
-        unit._sync_slot_states(self._hw("empty"))
+        unit._sync_slot_states(self._hw("empty"), gcmd="callback")
 
         assert runout.calls == []
         assert unit._hub_load_suppressed == set()
@@ -1946,7 +1997,7 @@ class TestAfcACESyncSlotStates:
     def test_fresh_insert_v1_preloads_to_hub(self):
         unit, lane, runout = self._unit(prev_ready=False, status=AFCLaneState.LOADED)
 
-        unit._sync_slot_states(self._hw("ready"))
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
 
         assert lane.prep_state is True
         assert lane.loaded_to_hub is True
@@ -1959,7 +2010,7 @@ class TestAfcACESyncSlotStates:
         unit, lane, runout = self._unit(prev_ready=False, status=AFCLaneState.LOADED)
         lane.load_to_hub = False
 
-        unit._sync_slot_states(self._hw("ready"))
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
 
         assert lane.prep_state is True
         assert lane.loaded_to_hub is False
@@ -1970,7 +2021,7 @@ class TestAfcACESyncSlotStates:
         # The ACE 2 stages through prep_post_load instead of its own preload.
         unit._preloads_to_hub_on_insert = False
 
-        unit._sync_slot_states(self._hw("ready"))
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
 
         assert lane.prep_state is True
         assert lane.loaded_to_hub is False
@@ -1980,7 +2031,7 @@ class TestAfcACESyncSlotStates:
         unit, lane, runout = self._unit(prev_ready=False, status=AFCLaneState.LOADED,
                                         stale=True)
 
-        unit._sync_slot_states(self._hw("ready"))
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
 
         assert lane.prep_state is True
         assert lane.loaded_to_hub is False
@@ -1990,7 +2041,7 @@ class TestAfcACESyncSlotStates:
         unit, lane, runout = self._unit(prev_ready=False, tool_loaded=True, current="lane0")
         lane.loaded_to_hub = False
 
-        unit._sync_slot_states(self._hw("ready"))
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
 
         assert lane.loaded_to_hub is False
         assert lane.prep_state is True
@@ -2000,7 +2051,7 @@ class TestAfcACESyncSlotStates:
         unit, lane, runout = self._unit(prev_ready=True, status=AFCLaneState.NONE)
         unit.printer.reactor.now = 150.0
 
-        unit._sync_slot_states(self._hw("ready"))
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
 
         assert runout.calls == [((150.0, True), {})]
         assert lane._load_suppressed is False
@@ -2011,7 +2062,7 @@ class TestAfcACESyncSlotStates:
         unit._hub_load_suppressed = {"lane0"}
         unit.printer.reactor.now = 150.0
 
-        unit._sync_slot_states(self._hw("ready"))
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
 
         assert lane._load_suppressed is True
         assert runout.calls == [((150.0, True), {})]
@@ -2021,7 +2072,7 @@ class TestAfcACESyncSlotStates:
         unit, lane, runout = self._unit(prev_ready=True, status=AFCLaneState.NONE)
         lane._afc_prep_done = False
 
-        unit._sync_slot_states(self._hw("ready"))
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
 
         assert runout.calls == []
         assert unit.logger.messages == []
@@ -2034,9 +2085,9 @@ class TestAfcACESyncSlotStates:
         lane.sync_to_extruder = Hook(lane.sync_to_extruder)
         lane.enable_buffer = Hook(lane.enable_buffer)
 
-        unit._sync_slot_states(self._hw("ready"))
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
 
-        assert lane.sync_to_extruder.calls == [((), {})]
+        assert lane.sync_to_extruder.calls == [((), {"gcmd": "callback"})]
         assert lane.enable_buffer.calls == [((), {})]
         assert lane.loaded_to_hub is True
         assert lane.status == AFCLaneState.TOOLED
@@ -2056,9 +2107,9 @@ class TestAfcACESyncSlotStates:
         lane.sync_to_extruder = Hook(lane.sync_to_extruder)
         lane.enable_buffer = Hook(lane.enable_buffer)
 
-        unit._sync_slot_states(self._hw("ready"))
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
 
-        assert lane.sync_to_extruder.calls == [((), {})]
+        assert lane.sync_to_extruder.calls == [((), {"gcmd": "callback"})]
         assert lane.enable_buffer.calls == [((), {})]
         assert lane.current_led_state == "tool_loaded_idle"
         assert unit.afc.spool.set_active_spool.calls == []
@@ -2072,12 +2123,295 @@ class TestAfcACESyncSlotStates:
         unit, lane, runout = self._unit(prev_ready=True, tool_loaded=True, current="lane0")
         lane.loaded_to_hub = False
 
-        unit._sync_slot_states(self._hw("ready"))
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
 
         assert lane.loaded_to_hub is False
         assert lane.current_led_state == ""
         assert unit.afc.spool.set_active_spool.calls == []
         assert unit.logger.messages == []
+
+    @staticmethod
+    def _stage_on_insert(unit: afcACE, lane: Any, polls_while_staging: Tuple[dict, ...] = (),
+                         tool_load: bool = False) -> List[bool]:
+        """
+        Give lane0 a load/runout handler that acts like AFC's: an insert marks the
+        lane Loaded and stages it inside an ACE operation, during which each of
+        polls_while_staging arrives as a heartbeat; a removal runs the real handler.
+
+        :param unit: the unit
+        :param lane: lane0
+        :param polls_while_staging: heartbeats that arrive while the insert stages
+        :param tool_load: the insert also loads the lane into the toolhead
+        :return list: each load_state the handler was called with, in order
+        """
+        calls: List[bool] = []
+
+        def handler(eventtime: float, load_state: bool) -> None:
+            calls.append(load_state)
+            if load_state:
+                lane.status = AFCLaneState.LOADED
+                lane.tool_loaded = tool_load
+                with unit._operation():
+                    for hw in polls_while_staging:
+                        unit._on_hw_status_callback(hw)
+            else:
+                AFCLane.handle_load_runout(lane, eventtime, load_state)
+
+        lane.handle_load_runout = handler
+        return calls
+
+    def test_spool_pulled_while_insert_stages_is_unloaded(self):
+        """Regression test: an insert that never settled before the spool left
+        again must be cleared quietly, not through handle_load_runout(False),
+        which checks global print state and could pause an unrelated print."""
+        unit, lane, _ = self._unit(prev_ready=False, status=AFCLaneState.NONE)
+        calls = self._stage_on_insert(unit, lane, polls_while_staging=(self._hw("empty"),))
+
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
+        # The first poll after staging re-baselines, then the unit settles empty.
+        unit._sync_slot_states(self._hw("empty"), gcmd="callback")
+        unit._sync_slot_states(self._hw("empty"), gcmd="callback")
+        unit._sync_slot_states(self._hw("empty"), gcmd="callback")
+
+        assert calls == [True]
+        assert lane.status == AFCLaneState.NONE
+        assert lane.prep_state is False
+        assert lane.loaded_to_hub is False
+
+    def test_spool_pulled_while_unit_busy_after_insert_is_unloaded(self):
+        unit, lane, _ = self._unit(prev_ready=False, status=AFCLaneState.NONE)
+        calls = self._stage_on_insert(unit, lane)
+
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
+        unit._sync_slot_states(self._hw("empty", unit_status="busy"), gcmd="callback")
+        # The busy poll alone must not dispatch removal: if the busy guard
+        # regressed, this would already show calls == [True, False] and the
+        # lane reset to NONE here, with the later idle polls just repeating
+        # a no-op and masking the regression.
+        assert calls == [True]
+        assert lane.status == AFCLaneState.LOADED
+        unit._sync_slot_states(self._hw("empty"), gcmd="callback")
+        unit._sync_slot_states(self._hw("empty"), gcmd="callback")
+
+        assert calls == [True]
+        assert lane.status == AFCLaneState.NONE
+
+    def test_insert_confirmed_ready_then_staging_resync_is_not_a_removal(self):
+        unit, lane, _ = self._unit(prev_ready=False, status=AFCLaneState.NONE)
+        calls = self._stage_on_insert(unit, lane)
+
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
+        # An operation on the confirmed lane, then the slot reads empty, as it does
+        # for a few polls after the unit resets.
+        with unit._operation():
+            pass
+        for _ in range(4):
+            unit._sync_slot_states(self._hw("empty"), gcmd="callback")
+
+        assert calls == [True]
+        assert lane.status == AFCLaneState.LOADED
+
+    def test_restored_loaded_lane_kept_through_power_up_empty_reads(self):
+        unit, lane, runout = self._unit(prev_ready=None, status=AFCLaneState.LOADED, stale=True)
+        lane._afc_prep_done = False
+
+        for _ in range(3):
+            unit._sync_slot_states(self._hw("empty"), gcmd="callback")
+        lane._afc_prep_done = True
+        for _ in range(3):
+            unit._sync_slot_states(self._hw("empty"), gcmd="callback")
+
+        assert runout.calls == []
+        assert lane.status == AFCLaneState.LOADED
+
+    def test_loaded_lane_kept_through_reconnect_empty_reads(self):
+        unit, lane, runout = self._unit(prev_ready=True, status=AFCLaneState.LOADED)
+        lane.loaded_to_hub = False
+
+        unit._on_ace_reconnect()
+        for _ in range(4):
+            unit._sync_slot_states(self._hw("empty"), gcmd="callback")
+
+        assert runout.calls == []
+        assert lane.status == AFCLaneState.LOADED
+
+    def test_staged_lane_kept_through_empty_read_after_operation(self):
+        unit, lane, runout = self._unit(prev_ready=True, status=AFCLaneState.LOADED)
+
+        with unit._operation():
+            pass
+        unit._sync_slot_states(self._hw("empty"), gcmd="callback")
+        unit._sync_slot_states(self._hw("empty"), gcmd="callback")
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
+
+        assert runout.calls == []
+        assert lane.loaded_to_hub is True
+        assert lane.status == AFCLaneState.LOADED
+
+    def test_tool_loaded_insert_not_unloaded_by_empty_reads_after_staging(self):
+        unit, lane, _ = self._unit(prev_ready=False, status=AFCLaneState.NONE)
+        calls = self._stage_on_insert(unit, lane, tool_load=True)
+
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
+        unit._sync_slot_states(self._hw("empty"), gcmd="callback")
+        unit._sync_slot_states(self._hw("empty"), gcmd="callback")
+
+        assert calls == [True]
+        assert lane.tool_loaded is True
+        assert lane.status == AFCLaneState.LOADED
+
+
+    def _lost_removal(self, **kwargs: Any) -> Tuple[afcACE, Any, Recorder]:
+        """
+        lane0 Loaded and unstaged over a ready slot, then an operation whose
+        re-baselining poll reads the slot empty, so the removal edge is gone.
+
+        :param kwargs: _unit keywords
+        :return tuple: the unit, lane0 and a Recorder on its handle_load_runout
+        """
+        unit, lane, runout = self._unit(prev_ready=True, status=AFCLaneState.LOADED, **kwargs)
+        lane.loaded_to_hub = False
+        unit.printer.reactor.now = 100.0
+        with unit._operation():
+            pass
+        unit._sync_slot_states(self._hw("empty"), gcmd="callback")
+        return unit, lane, runout
+
+    def _empty_polls_at(self, unit: afcACE, *times: float, unit_status: str = "ready") -> None:
+        """
+        :param unit: the unit
+        :param times: reactor time of each empty-slot poll, in order
+        :param unit_status: the unit's status on each poll
+        """
+        for t in times:
+            unit.printer.reactor.now = t
+            unit._sync_slot_states(self._hw("empty", unit_status=unit_status), gcmd="callback")
+
+    def test_loaded_lane_over_a_settled_empty_slot_is_unloaded_after_the_window(self):
+        unit, lane, runout = self._lost_removal()
+
+        self._empty_polls_at(unit, 102.0, 120.0, 131.9)
+        assert lane.status == AFCLaneState.LOADED
+        self._empty_polls_at(unit, 132.0, 134.0)
+
+        assert lane.status == AFCLaneState.NONE
+        assert lane.prep_state is False
+        # A state correction, not a runout: no pause or infinite-spool handling.
+        assert runout.calls == []
+        assert unit.logger.messages == [
+            ("info", "ACE: lane0 slot has read empty for 30s, unloading the lane")]
+
+    def test_a_ready_read_restarts_the_window(self):
+        unit, lane, runout = self._lost_removal()
+
+        self._empty_polls_at(unit, 102.0, 120.0)
+        # The slot reads ready, then its removal is lost to a re-baseline again.
+        with unit._operation():
+            pass
+        unit.printer.reactor.now = 122.0
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
+        with unit._operation():
+            pass
+        self._empty_polls_at(unit, 124.0, 126.0, 140.0)
+
+        assert lane.status == AFCLaneState.LOADED
+        assert runout.calls == []
+
+    def test_busy_polls_never_unload(self):
+        unit, lane, runout = self._lost_removal()
+
+        self._empty_polls_at(unit, 102.0, 140.0, 200.0, unit_status="busy")
+
+        assert lane.status == AFCLaneState.LOADED
+
+    def test_a_reconnect_restarts_the_window(self):
+        unit, lane, runout = self._lost_removal()
+
+        self._empty_polls_at(unit, 102.0, 120.0)
+        unit._on_ace_reconnect()
+        self._empty_polls_at(unit, 122.0, 124.0, 140.0)
+
+        assert lane.status == AFCLaneState.LOADED
+        assert runout.calls == []
+
+    def test_before_prep_is_done_the_lane_is_kept(self):
+        unit, lane, runout = self._lost_removal()
+        lane._afc_prep_done = False
+
+        self._empty_polls_at(unit, 102.0, 140.0, 200.0)
+
+        assert lane.status == AFCLaneState.LOADED
+
+    def test_staged_lane_is_kept(self):
+        unit, lane, runout = self._lost_removal()
+        lane.loaded_to_hub = True
+
+        self._empty_polls_at(unit, 102.0, 140.0, 200.0)
+
+        assert lane.status == AFCLaneState.LOADED
+        assert lane.loaded_to_hub is True
+
+    def test_tool_loaded_lane_is_kept(self):
+        unit, lane, runout = self._lost_removal(tool_loaded=True)
+
+        self._empty_polls_at(unit, 102.0, 140.0, 200.0)
+
+        assert lane.status == AFCLaneState.LOADED
+        assert lane.tool_loaded is True
+
+
+class TestAfcACEOperation:
+    def test_clears_the_stale_loaded_empty_timer_on_entry(self):
+        """Regression test: a genuine `ready` reading during an operation is
+        dropped by the heartbeat gate and can never restart the timer, so the
+        timer is cleared up front instead, when the operation starts."""
+        unit = ace_p1_unit("lane0")
+        unit._empty_since = {"lane0": 100.0, "lane1": 50.0}
+
+        with unit._operation():
+            assert unit._empty_since == {}
+
+        assert unit._empty_since == {}
+
+    def test_restores_previous_operation_active_for_nesting(self):
+        unit = ace_p1_unit("lane0")
+        unit._operation_active = True
+
+        with unit._operation():
+            assert unit._operation_active is True
+
+        assert unit._operation_active is True
+
+    def test_sets_operation_active_false_when_not_nested(self):
+        unit = ace_p1_unit("lane0")
+
+        with unit._operation():
+            assert unit._operation_active is True
+
+        assert unit._operation_active is False
+
+    def test_marks_prev_states_stale_on_exit(self):
+        unit = ace_p1_unit("lane0")
+        unit._prev_states_stale = False
+
+        with unit._operation():
+            pass
+
+        assert unit._prev_states_stale is True
+
+    def test_marks_prev_states_stale_even_on_exception(self):
+        unit = ace_p1_unit("lane0")
+        unit._prev_states_stale = False
+
+        with pytest.raises(RuntimeError, match="boom"):
+            with unit._operation():
+                raise RuntimeError("boom")
+
+        assert unit._operation_active is False
+        assert unit._prev_states_stale is True
 
 
 class TestAfcACEDispatchLoadRunout:
@@ -2109,7 +2443,7 @@ class TestAfcACEDispatchLoadRunout:
     def test_insert_reaches_the_lane_handler(self):
         unit, lane = self._unit()
 
-        unit._dispatch_load_runout(lane, 12.0, True)
+        unit._dispatch_load_runout(lane, 12.0, True, gcmd="callback")
 
         assert lane.handle_load_runout.calls == [((12.0, True), {})]
         assert unit.afc.error.AFC_error.calls == []
@@ -2118,7 +2452,7 @@ class TestAfcACEDispatchLoadRunout:
     def test_runout_reaches_the_lane_handler(self):
         unit, lane = self._unit()
 
-        unit._dispatch_load_runout(lane, 12.0, False)
+        unit._dispatch_load_runout(lane, 12.0, False, gcmd="callback")
 
         assert lane.handle_load_runout.calls == [((12.0, False), {})]
         assert unit.afc.error.AFC_error.calls == []
@@ -2128,7 +2462,7 @@ class TestAfcACEDispatchLoadRunout:
         unit, lane = self._unit(raises=RuntimeError("Must home X axis first"))
         unit.afc.function.in_print_flag = True
 
-        unit._dispatch_load_runout(lane, 12.0, False)
+        unit._dispatch_load_runout(lane, 12.0, False, gcmd="callback")
 
         assert self._error_call(unit) == (
             "error", "lane0: runout handling failed: Must home X axis first",
@@ -2136,25 +2470,25 @@ class TestAfcACEDispatchLoadRunout:
         assert unit.afc.error.AFC_error.calls == [(
             ("Lane lane0 runout handling failed: Must home X axis first\n"
              "Filament may still be loaded in the toolhead, check the toolhead "
-             "before resuming.",), {"pause": True})]
+             "before resuming.",), {"pause": True, "gcmd": "callback"})]
 
     def test_insert_failure_is_reported_as_a_load_not_a_runout(self):
         unit, lane = self._unit(raises=RuntimeError("boom"))
 
-        unit._dispatch_load_runout(lane, 12.0, True)
+        unit._dispatch_load_runout(lane, 12.0, True, gcmd="callback")
 
         assert self._error_call(unit) == (
             "error", "lane0: load handling failed: boom", {"stack_name": ""})
         assert unit.afc.error.AFC_error.calls == [(
             ("Lane lane0 load handling failed: boom\n"
              "Filament may still be loaded in the toolhead, check the toolhead "
-             "before resuming.",), {"pause": False})]
+             "before resuming.",), {"pause": False, "gcmd": "callback"})]
 
     def test_handler_exception_does_not_escape_to_the_transport(self):
         unit, lane = self._unit(raises=RuntimeError("boom"))
         unit.afc.error.AFC_error = Recorder(raises=RuntimeError("no error obj"))
 
-        unit._dispatch_load_runout(lane, 12.0, False)
+        unit._dispatch_load_runout(lane, 12.0, False, gcmd="callback")
 
         assert unit.logger.messages == [
             ("error", "lane0: runout handling failed: boom"),
@@ -2357,7 +2691,7 @@ class TestAfcACEPrepLoad:
     def test_is_noop(self):
         unit = ace_p1_unit("lane0")
 
-        assert unit.prep_load(unit.lanes["lane0"]) is None
+        assert unit.prep_load(unit.lanes["lane0"], gcmd="callback") is None
         assert unit._ace.commands == []
         assert unit.printer.timeline == []
         assert unit.logger.messages == []
@@ -2388,13 +2722,13 @@ class TestAfcACEOnFilamentInsert:
         lane.spool_id = 5
         lane.remember_spool = True
         # AFC's clear_values drops the lane's spool id.
-        unit.afc.spool.clear_values = Hook(lambda cleared: setattr(cleared, "spool_id", None))
+        unit.afc.spool.clear_values = Hook(lambda cleared, **_: setattr(cleared, "spool_id", None))
         wire = AceP1Wire(unit)
 
-        unit.on_filament_insert(lane)
+        unit.on_filament_insert(lane, gcmd="callback")
 
-        assert unit.afc.spool.clear_values.calls == [((lane,), {})]
-        assert unit.afc.spool.set_spoolID.calls == [((lane, 5), {})]
+        assert unit.afc.spool.clear_values.calls == [((lane,), {"cancel_lookups": False})]
+        assert unit.afc.spool.set_spoolID.calls == [((lane, 5), {"gcmd": "callback"})]
         # The restore branch fired, so the no-identity default-values branch must not.
         assert unit.afc.spool._set_values.calls == []
         assert unit._slot_inventory[0]["raw"] == {}
@@ -2416,14 +2750,14 @@ class TestAfcACEOnFilamentInsert:
         lane = unit.lanes["lane0"]
         lane.spool_id = 5
         lane.remember_spool = False
-        unit.afc.spool.clear_values = Hook(lambda cleared: setattr(cleared, "spool_id", None))
+        unit.afc.spool.clear_values = Hook(lambda cleared, **_: setattr(cleared, "spool_id", None))
         # _set_values only fires for V1 alongside applying RFID tag defaults.
         monkeypatch.setattr(afc_ace_module, "apply_filament_defaults", Recorder())
 
-        unit.on_filament_insert(lane)
+        unit.on_filament_insert(lane, gcmd="callback")
 
         assert unit.afc.spool.set_spoolID.calls == []
-        assert unit.afc.spool._set_values.calls == [((lane,), {})]
+        assert unit.afc.spool._set_values.calls == [((lane,), {"gcmd": "callback"})]
         assert lane._afc_staged_spool_id is None
         assert unit.logger.messages == [("debug", "ACE Ace_1: slot 0 get_filament_info -> {}")]
 
@@ -2433,11 +2767,11 @@ class TestAfcACEOnFilamentInsert:
         lane.spool_id = 5
         lane.remember_spool = False
         lane._afc_staged_spool_id = 5
-        unit.afc.spool.clear_values = Hook(lambda cleared: setattr(cleared, "spool_id", None))
+        unit.afc.spool.clear_values = Hook(lambda cleared, **_: setattr(cleared, "spool_id", None))
 
-        unit.on_filament_insert(lane)
+        unit.on_filament_insert(lane, gcmd="callback")
 
-        assert unit.afc.spool.set_spoolID.calls == [((lane, 5), {})]
+        assert unit.afc.spool.set_spoolID.calls == [((lane, 5), {"gcmd": "callback"})]
         # The restore branch fired, so the no-identity default-values branch must not.
         assert unit.afc.spool._set_values.calls == []
         assert lane._afc_staged_spool_id is None
@@ -2452,10 +2786,10 @@ class TestAfcACEOnFilamentInsert:
         # _set_values only fires for V1 alongside applying RFID tag defaults.
         monkeypatch.setattr(afc_ace_module, "apply_filament_defaults", Recorder())
 
-        unit.on_filament_insert(lane)
+        unit.on_filament_insert(lane, gcmd="callback")
 
         assert unit.afc.spool.set_spoolID.calls == []
-        assert unit.afc.spool._set_values.calls == [((lane,), {})]
+        assert unit.afc.spool._set_values.calls == [((lane,), {"gcmd": "callback"})]
         assert lane._afc_staged_spool_id is None
         assert unit.logger.messages == [("debug", "ACE Ace_1: slot 0 get_filament_info -> {}")]
 
@@ -2468,12 +2802,12 @@ class TestAfcACEOnFilamentInsert:
         # _set_values only fires for V1 alongside applying RFID tag defaults.
         monkeypatch.setattr(afc_ace_module, "apply_filament_defaults", Recorder())
 
-        unit.on_filament_insert(lane)
+        unit.on_filament_insert(lane, gcmd="callback")
 
         # The default clear_values leaves spool_id set.
-        assert unit.afc.spool.clear_values.calls == [((lane,), {})]
+        assert unit.afc.spool.clear_values.calls == [((lane,), {"cancel_lookups": False})]
         assert unit.afc.spool.set_spoolID.calls == []
-        assert unit.afc.spool._set_values.calls == [((lane,), {})]
+        assert unit.afc.spool._set_values.calls == [((lane,), {"gcmd": "callback"})]
         assert lane.spool_id == 5
         assert unit.logger.messages == [("debug", "ACE Ace_1: slot 0 get_filament_info -> {}")]
 
@@ -2484,7 +2818,7 @@ class TestAfcACEOnFilamentInsert:
         lane = unit.lanes["lane0"]
         unit._ace.set_reply("get_filament_info", {"type": "PETG", "rfid": 2})
 
-        unit.on_filament_insert(lane)
+        unit.on_filament_insert(lane, gcmd="callback")
 
         # The tag is still cached; only applying it to the lane needs AFC_RFID.
         assert unit._slot_inventory[0]["material"] == "PETG"
@@ -2500,7 +2834,7 @@ class TestAfcACEOnFilamentInsert:
         unit._ace = AceP1BrokenLink("stage boom")
         lane = unit.lanes["lane0"]
 
-        unit.on_filament_insert(lane)
+        unit.on_filament_insert(lane, gcmd="callback")
 
         assert unit._slot_inventory[0] == {}
         assert unit.printer.events == [("afc_ace:post_insert", (lane,)),
@@ -2514,7 +2848,7 @@ class TestAfcACEOnFilamentInsert:
         unit.printer.register_event_handler(
             "afc_ace:post_insert", Recorder(raises=RuntimeError("reader down")))
 
-        unit.on_filament_insert(lane)
+        unit.on_filament_insert(lane, gcmd="callback")
 
         assert unit.printer.events == [("afc_ace:post_insert", (lane,)),
                                        ("afc:lane_inserted", (lane,))]
@@ -2528,7 +2862,7 @@ class TestAfcACEOnFilamentInsert:
         # Force an out-of-range slot (a correctly configured unit never does this).
         unit._slot_map["lane0"] = 99
 
-        unit.on_filament_insert(lane)
+        unit.on_filament_insert(lane, gcmd="callback")
 
         assert unit.afc.spool.clear_values.calls == []
         assert unit.printer.events == []
@@ -2542,12 +2876,55 @@ class TestAfcACEOnFilamentInsert:
         apply_defaults = Recorder()
         monkeypatch.setattr(afc_ace_module, "apply_filament_defaults", apply_defaults)
 
-        unit.on_filament_insert(lane)
+        unit.on_filament_insert(lane, gcmd="callback")
 
         assert apply_defaults.calls == [((lane, unit._slot_inventory[0]), {
             "color_converter": None,
             "afc_defaults": {"default_material_type": None, "default_color": None}})]
         assert unit.logger.messages == [("debug", "ACE Ace_1: slot 0 get_filament_info -> {}")]
+
+
+class TestAfcACEUnloadLaneWithEmptySlot:
+    """Direct coverage of _unload_lane_with_empty_slot, independent of the
+    slot-sync and eject callers that already reach it: specifically the
+    remember_spool distinction those callers' own tests don't check."""
+    def test_clears_the_spool_assignment_when_remember_spool_is_off(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True))
+        lane = unit.lanes["lane0"]
+        lane.remember_spool = False
+        lane.spool_id = 5
+
+        unit._unload_lane_with_empty_slot(lane, gcmd="callback")
+
+        assert unit.afc.spool.clear_values.calls == [((lane,), {})]
+        assert lane.status == AFCLaneState.NONE
+        assert lane.prep_state is False
+        assert lane.loaded_to_hub is False
+
+    def test_keeps_the_spool_assignment_when_remember_spool_is_on(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True))
+        lane = unit.lanes["lane0"]
+        lane.remember_spool = True
+        lane.spool_id = 5
+
+        unit._unload_lane_with_empty_slot(lane, gcmd="callback")
+
+        assert unit.afc.spool.clear_values.calls == []
+        assert lane.spool_id == 5
+        assert lane.status == AFCLaneState.NONE
+        assert lane.prep_state is False
+
+    def test_pops_prev_slot_state_and_empty_since_and_saves(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True))
+        lane = unit.lanes["lane0"]
+        unit._prev_slot_states["lane0"] = True
+        unit._empty_since["lane0"] = 100.0
+
+        unit._unload_lane_with_empty_slot(lane, gcmd="callback")
+
+        assert unit._prev_slot_states["lane0"] is False
+        assert "lane0" not in unit._empty_since
+        assert unit.afc.save_vars.call_count == 1
 
 
 class TestAfcACEOnFilamentRemove:
@@ -2558,7 +2935,7 @@ class TestAfcACEOnFilamentRemove:
         lane._load_state = True
         unit._hub_load_suppressed = {"lane0"}
 
-        unit.on_filament_remove(lane)
+        unit.on_filament_remove(lane, gcmd="callback")
 
         assert unit._slot_inventory[1] == {"material": "", "color": [0, 0, 0]}
         assert lane.loaded_to_hub is False
@@ -2573,7 +2950,7 @@ class TestAfcACEOnFilamentRemove:
         # Force an out-of-range slot (a correctly configured unit never does this).
         unit._slot_map["lane0"] = 99
 
-        unit.on_filament_remove(lane)
+        unit.on_filament_remove(lane, gcmd="callback")
 
         assert unit._slot_inventory[1] == {"material": "PLA"}
         assert lane.loaded_to_hub is False
@@ -2587,7 +2964,7 @@ class TestAfcACECalibrateTd1:
         unit.afc.function.check_for_td1_id = Hook(
             lambda device: (seen.append(unit._operation_active), (False, "bad td1"))[1])
 
-        result = unit.calibrate_td1(unit.lanes["lane0"], 50.0, 1.0)
+        result = unit.calibrate_td1(unit.lanes["lane0"], 50.0, 1.0, gcmd=make_gcmd())
 
         assert result == (False, "bad td1", 0)
         assert seen == [True]
@@ -2612,17 +2989,17 @@ class TestAfcACEPrepCaptureTd1:
     def test_returns_handled_when_when_loaded_and_staged(self):
         unit, lane = self._lane(True, True)
 
-        assert unit.prep_capture_td1(lane) == (True, "TD-1 capture handled by prep_post_load")
+        assert unit.prep_capture_td1(lane, gcmd="callback") == (True, "TD-1 capture handled by prep_post_load")
 
     def test_returns_none_when_not_staged(self):
         unit, lane = self._lane(True, False)
 
-        assert unit.prep_capture_td1(lane) is None
+        assert unit.prep_capture_td1(lane, gcmd="callback") is None
 
     def test_returns_none_when_not_when_loaded(self):
         unit, lane = self._lane(False, True)
 
-        assert unit.prep_capture_td1(lane) is None
+        assert unit.prep_capture_td1(lane, gcmd="callback") is None
 
 
 class TestAfcACECaptureTd1Data:
@@ -2639,7 +3016,7 @@ class TestAfcACECaptureTd1Data:
         unit, lane = self._unit(td1_device_id="td1", td1_bowden_length=300)
         unit._ace.connected = False
 
-        assert unit.capture_td1_data(lane) == (False, "ACE not connected")
+        assert unit.capture_td1_data(lane, gcmd="callback") == (False, "ACE not connected")
         assert unit.afc.function.check_for_td1_id.calls == []
         assert unit.logger.messages == []
 
@@ -2647,14 +3024,14 @@ class TestAfcACECaptureTd1Data:
         unit, lane = self._unit()
         lane.td1_device_id = None
 
-        assert unit.capture_td1_data(lane) == (False, "td1_device_id not set for lane")
+        assert unit.capture_td1_data(lane, gcmd="callback") == (False, "td1_device_id not set for lane")
         assert unit.logger.messages == []
 
     def test_missing_bowden_length(self):
         unit, lane = self._unit(td1_device_id="td1")
         lane.td1_bowden_length = None
 
-        assert unit.capture_td1_data(lane) == (
+        assert unit.capture_td1_data(lane, gcmd="callback") == (
             False, "td1_bowden_length not set, run TD-1 calibration first")
         assert unit.logger.messages == []
 
@@ -2662,7 +3039,7 @@ class TestAfcACECaptureTd1Data:
         unit, lane = self._unit(td1_device_id="td1", td1_bowden_length=300)
         unit.afc.function.check_for_td1_id = Recorder(result=(False, "bad td1"))
 
-        assert unit.capture_td1_data(lane) == (False, "bad td1")
+        assert unit.capture_td1_data(lane, gcmd="callback") == (False, "bad td1")
         assert unit.afc.function.check_for_td1_id.calls == [(("td1",), {})]
         assert unit._ace.commands == []
         assert unit._operation_active is False
@@ -2672,13 +3049,13 @@ class TestAfcACECaptureTd1Data:
         unit, lane = self._unit(td1_device_id="td1", td1_bowden_length=300)
         seen: List[bool] = []
         unit._capture_td1_data_inner = Hook(
-            lambda cur_lane, slot: (seen.append(unit._operation_active),
+            lambda cur_lane, slot, gcmd=None: (seen.append(unit._operation_active),
                                     (True, "captured"))[1])
 
-        result = unit.capture_td1_data(lane)
+        result = unit.capture_td1_data(lane, gcmd="callback")
 
         assert result == (True, "captured")
-        assert unit._capture_td1_data_inner.calls == [((lane, 0), {})]
+        assert unit._capture_td1_data_inner.calls == [((lane, 0), {"gcmd": "callback"})]
         assert seen == [True]
         assert unit._operation_active is False
         assert unit.logger.messages == []
@@ -2691,7 +3068,8 @@ class TestAfcACECaptureTd1DataInner:
         lane = unit.lanes["lane0"]
         unit._ace = None
 
-        ok, msg = unit._capture_td1_data_inner(lane, 0)
+        gcmd = make_gcmd()
+        ok, msg = unit._capture_td1_data_inner(lane, 0, gcmd=gcmd)
 
         assert (ok, msg) == (False, "ACE not connected")
         assert unit.logger.messages == []
@@ -2702,7 +3080,8 @@ class TestAfcACECaptureTd1DataInner:
         lane.td1_bowden_length = None
         wire = AceP1Wire(unit)
 
-        ok, msg = unit._capture_td1_data_inner(lane, 0)
+        gcmd = make_gcmd()
+        ok, msg = unit._capture_td1_data_inner(lane, 0, gcmd=gcmd)
 
         assert (ok, msg) == (False, "td1_bowden_length not set for lane0")
         assert wire.moves() == []
@@ -2713,7 +3092,8 @@ class TestAfcACECaptureTd1DataInner:
                                             td1_bowden_length=300)
         wire = AceP1Wire(unit)
 
-        ok, msg = unit._capture_td1_data_inner(lane, 0)
+        gcmd = make_gcmd()
+        ok, msg = unit._capture_td1_data_inner(lane, 0, gcmd=gcmd)
 
         assert (ok, msg) == (True, "TD-1 data captured for lane0")
         assert fetch.call_count == 1
@@ -2735,7 +3115,8 @@ class TestAfcACECaptureTd1DataInner:
                                             td1_bowden_length=300)
         wire = AceP1Wire(unit)
 
-        ok, msg = unit._capture_td1_data_inner(lane, 0)
+        gcmd = make_gcmd()
+        ok, msg = unit._capture_td1_data_inner(lane, 0, gcmd=gcmd)
 
         assert (ok, msg) == (True, "TD-1 data captured for lane0")
         assert wire.moves() == [
@@ -2759,15 +3140,16 @@ class TestAfcACECaptureTd1DataInner:
         attempts: List[int] = []
         real_apply = unit._apply_td1_data
 
-        def flaky_apply(cur_lane, compare_time, td1_data, ignore_time=False):
+        def flaky_apply(cur_lane, compare_time, td1_data, ignore_time=False, *, gcmd=None):
             """First call reports no detection yet; later calls behave normally."""
             attempts.append(1)
             if len(attempts) == 1:
                 return False
-            return real_apply(cur_lane, compare_time, td1_data, ignore_time)
+            return real_apply(cur_lane, compare_time, td1_data, ignore_time, gcmd=gcmd)
         unit._apply_td1_data = flaky_apply
 
-        ok, msg = unit._capture_td1_data_inner(lane, 0)
+        gcmd = make_gcmd()
+        ok, msg = unit._capture_td1_data_inner(lane, 0, gcmd=gcmd)
 
         assert (ok, msg) == (True, "TD-1 data captured for lane0")
         assert fetch.call_count == 2
@@ -2779,7 +3161,8 @@ class TestAfcACECaptureTd1DataInner:
         AceP1Wire(unit)
         unit._ace.unwind_filament = Recorder(raises=RuntimeError("unwind boom"))
 
-        ok, msg = unit._capture_td1_data_inner(lane, 0)
+        gcmd = make_gcmd()
+        ok, msg = unit._capture_td1_data_inner(lane, 0, gcmd=gcmd)
 
         assert (ok, msg) == (True, "TD-1 data captured for lane0")
         assert unit.logger.messages == [
@@ -2796,7 +3179,8 @@ class TestAfcACECaptureTd1DataInner:
         AceP1Wire(unit)
         unit._apply_td1_data = Recorder(result=False)
 
-        ok, msg = unit._capture_td1_data_inner(lane, 0)
+        gcmd = make_gcmd()
+        ok, msg = unit._capture_td1_data_inner(lane, 0, gcmd=gcmd)
 
         assert (ok, msg) == (False, "TD-1 data not captured (unload completed)")
         assert unit.logger.messages == [
@@ -2811,7 +3195,8 @@ class TestAfcACECalibrateTd1Inner:
         lane.td1_bowden_length = None
         AceP1Wire(unit)
 
-        ok, msg, dist = unit._calibrate_td1_inner(lane, 50.0, 1.0)
+        gcmd = make_gcmd()
+        ok, msg, dist = unit._calibrate_td1_inner(lane, 50.0, 1.0, gcmd=gcmd)
 
         assert (ok, dist) == (True, 0.0)
         assert msg == ("ACE TD-1 calibration: filament detected at 0.0mm.\n"
@@ -2827,7 +3212,8 @@ class TestAfcACECalibrateTd1Inner:
         lane = unit.lanes["lane0"]
         unit._ace.connected = False
 
-        result = unit._calibrate_td1_inner(lane, 50.0, 1.0)
+        gcmd = make_gcmd()
+        result = unit._calibrate_td1_inner(lane, 50.0, 1.0, gcmd=gcmd)
 
         assert result == (False, "ACE not connected", 0)
         assert unit.logger.messages == []
@@ -2837,7 +3223,8 @@ class TestAfcACECalibrateTd1Inner:
         lane = unit.lanes["lane0"]
         lane.td1_device_id = None
 
-        result = unit._calibrate_td1_inner(lane, 50.0, 1.0)
+        gcmd = make_gcmd()
+        result = unit._calibrate_td1_inner(lane, 50.0, 1.0, gcmd=gcmd)
 
         assert result == (False,
             "Cannot calibrate TD-1 for lane0, td1_device_id is a required "
@@ -2848,7 +3235,8 @@ class TestAfcACECalibrateTd1Inner:
         unit, lane, fetch = ace_p1_td1_unit(monkeypatch, loaded_to_hub=False)
         wire = AceP1Wire(unit)
 
-        ok, msg, dist = unit._calibrate_td1_inner(lane, 50.0, 1.0)
+        gcmd = make_gcmd()
+        ok, msg, dist = unit._calibrate_td1_inner(lane, 50.0, 1.0, gcmd=gcmd)
 
         assert (ok, dist) == (True, 0.0)
         # Not staged at hub: retract_dist = bow_pos (0.0) + dist_hub (60).
@@ -2870,7 +3258,8 @@ class TestAfcACECalibrateTd1Inner:
                                             dist_hub=0)
         wire = AceP1Wire(unit)
 
-        ok, msg, dist = unit._calibrate_td1_inner(lane, 50.0, 1.0)
+        gcmd = make_gcmd()
+        ok, msg, dist = unit._calibrate_td1_inner(lane, 50.0, 1.0, gcmd=gcmd)
 
         assert (ok, dist) == (True, 0.0)
         assert wire.moves() == [
@@ -2884,7 +3273,8 @@ class TestAfcACECalibrateTd1Inner:
         hub.state = True
         wire = AceP1Wire(unit)
 
-        ok, msg, dist = unit._calibrate_td1_inner(lane, 50.0, 1.0)
+        gcmd = make_gcmd()
+        ok, msg, dist = unit._calibrate_td1_inner(lane, 50.0, 1.0, gcmd=gcmd)
 
         assert (ok, dist) == (True, 0.0)
         # Real hub, filament not yet staged: feed dist_hub + 200 then detect at hub.
@@ -2906,7 +3296,8 @@ class TestAfcACECalibrateTd1Inner:
         hub.state = False
         AceP1Wire(unit)
 
-        ok, msg, dist = unit._calibrate_td1_inner(lane, 50.0, 1.0)
+        gcmd = make_gcmd()
+        ok, msg, dist = unit._calibrate_td1_inner(lane, 50.0, 1.0, gcmd=gcmd)
 
         assert (ok, dist) == (False, 0)
         assert msg == "Hub sensor did not trigger for lane0"
@@ -2918,15 +3309,16 @@ class TestAfcACECalibrateTd1Inner:
         attempts: List[int] = []
         real_apply = unit._apply_td1_data
 
-        def flaky_apply(cur_lane, compare_time, td1_data, ignore_time=False):
+        def flaky_apply(cur_lane, compare_time, td1_data, ignore_time=False, *, gcmd=None):
             """First call reports no detection yet; the retry behaves normally."""
             attempts.append(1)
             if len(attempts) == 1:
                 return False
-            return real_apply(cur_lane, compare_time, td1_data, ignore_time)
+            return real_apply(cur_lane, compare_time, td1_data, ignore_time, gcmd=gcmd)
         unit._apply_td1_data = flaky_apply
 
-        ok, msg, dist = unit._calibrate_td1_inner(lane, 50.0, 1.0)
+        gcmd = make_gcmd()
+        ok, msg, dist = unit._calibrate_td1_inner(lane, 50.0, 1.0, gcmd=gcmd)
 
         assert ok is True
         assert dist == 50.0
@@ -2939,7 +3331,8 @@ class TestAfcACECalibrateTd1Inner:
         unit._apply_td1_data = Recorder(result=False)
 
         # One 7000mm step clears the 6000mm cap, so the very next pass aborts.
-        ok, msg, dist = unit._calibrate_td1_inner(lane, 7000.0, 1.0)
+        gcmd = make_gcmd()
+        ok, msg, dist = unit._calibrate_td1_inner(lane, 7000.0, 1.0, gcmd=gcmd)
 
         assert ok is False
         assert dist == 7000.0
@@ -2951,7 +3344,8 @@ class TestAfcACECalibrateTd1Inner:
         AceP1Wire(unit)
         unit._ace.unwind_filament = Recorder(raises=RuntimeError("unwind boom"))
 
-        ok, msg, dist = unit._calibrate_td1_inner(lane, 50.0, 1.0)
+        gcmd = make_gcmd()
+        ok, msg, dist = unit._calibrate_td1_inner(lane, 50.0, 1.0, gcmd=gcmd)
 
         assert ok is True
         assert unit.logger.messages == [
@@ -3140,7 +3534,7 @@ class TestAfcACEPrepPostLoad:
             "afc_ace:stage_probe_begin", lambda staged, ctx: ctx.update(initial=100.0))
         wire = AceP1Wire(unit)
 
-        unit.prep_post_load(lane)
+        unit.prep_post_load(lane, gcmd="callback")
 
         # The listener's initial load ran although dist_hub is 0.
         assert wire.moves() == [("feed_filament", {"index": 3, "length": 100.0,
@@ -3158,15 +3552,26 @@ class TestAfcACEPrepPostLoad:
         lane.load_to_hub = False  # a per-lane False is overridden by the unit setting.
         AceP1Wire(unit)
 
-        unit.prep_post_load(lane)
+        unit.prep_post_load(lane, gcmd="callback")
 
         assert lane.loaded_to_hub is True
+
+    def test_suspended_by_hub_calibration_wizard_returns_early(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True))
+        lane = unit.lanes["lane0"]
+        unit._hub_calibration_saved_lane_load_to_hub = {"lane0": True}
+
+        unit.prep_post_load(lane, gcmd="callback")
+
+        assert lane.loaded_to_hub is False
+        assert unit._ace.commands == []
+        assert unit.logger.messages == []
 
     def test_not_prepped_returns_early(self):
         unit = ace_p1_unit(LaneSpec("lane0"))
         lane = unit.lanes["lane0"]
 
-        unit.prep_post_load(lane)
+        unit.prep_post_load(lane, gcmd="callback")
 
         assert lane.loaded_to_hub is False
         assert unit._ace.commands == []
@@ -3177,7 +3582,7 @@ class TestAfcACEPrepPostLoad:
         lane = unit.lanes["lane0"]
         unit._ace.connected = False
 
-        unit.prep_post_load(lane)
+        unit.prep_post_load(lane, gcmd="callback")
 
         assert lane.loaded_to_hub is False
         assert unit.logger.messages == []
@@ -3187,7 +3592,7 @@ class TestAfcACEPrepPostLoad:
         lane = unit.lanes["lane0"]
         unit._feed_to_hub_probing = Recorder(result=False)
 
-        unit.prep_post_load(lane)
+        unit.prep_post_load(lane, gcmd="callback")
 
         assert lane.loaded_to_hub is False
         # prep_state started True (LaneSpec prep=True); the abort path clears it.
@@ -3203,9 +3608,9 @@ class TestAfcACEPrepPostLoad:
         unit.capture_td1_data = Recorder(result=(True, "captured"))
         AceP1Wire(unit)
 
-        unit.prep_post_load(lane)
+        unit.prep_post_load(lane, gcmd="callback")
 
-        assert unit.capture_td1_data.calls == [((lane,), {})]
+        assert unit.capture_td1_data.calls == [((lane,), {"gcmd": "callback"})]
         assert lane.loaded_to_hub is True
         assert unit.logger.messages == [
             ("info", "ACE prep_post_load: lane0 staged at hub (dist_hub=60mm)"),
@@ -3216,7 +3621,7 @@ class TestAfcACEPrepPostLoad:
         lane = unit.lanes["lane0"]
         unit._feed_to_hub_probing = Recorder(raises=RuntimeError("stage boom"))
 
-        unit.prep_post_load(lane)
+        unit.prep_post_load(lane, gcmd="callback")
 
         assert lane.loaded_to_hub is False
         assert unit.logger.messages == [
@@ -3252,7 +3657,7 @@ class TestAfcACEEjectLane:
         unit, lane, wire = self._unit()
         unit._ace.connected = False
 
-        unit.eject_lane(lane)
+        unit.eject_lane(lane, gcmd=make_gcmd())
 
         assert lane.loaded_to_hub is True
         assert unit._ace.commands == []
@@ -3261,7 +3666,7 @@ class TestAfcACEEjectLane:
     def test_success_clears_staging_and_suppresses(self):
         unit, lane, wire = self._unit()
 
-        unit.eject_lane(lane)
+        unit.eject_lane(lane, gcmd=make_gcmd())
 
         assert wire.moves() == [self.UNWIND]
         assert lane.loaded_to_hub is False
@@ -3272,7 +3677,7 @@ class TestAfcACEEjectLane:
         unit, lane, wire = self._unit()
         wire.fail("unwind_filament", RuntimeError("bad"))
 
-        unit.eject_lane(lane)
+        unit.eject_lane(lane, gcmd=make_gcmd())
 
         assert lane.loaded_to_hub is True
         assert unit._hub_load_suppressed == set()
@@ -3282,7 +3687,7 @@ class TestAfcACEEjectLane:
     def test_eject_suppresses_auto_reload(self):
         unit, lane, wire = self._unit()
 
-        unit.eject_lane(lane)
+        unit.eject_lane(lane, gcmd=make_gcmd())
 
         assert unit._hub_load_suppressed == {"lane3"}
         assert unit.logger.messages == [self.UNWIND_LOG]
@@ -3291,7 +3696,7 @@ class TestAfcACEEjectLane:
         unit, lane, wire = self._unit()
         lane._load_state = True
 
-        unit.eject_lane(lane)
+        unit.eject_lane(lane, gcmd=make_gcmd())
 
         assert lane.loaded_to_hub is False
         assert lane._load_state is False
@@ -3300,7 +3705,7 @@ class TestAfcACEEjectLane:
     def test_eject_retracts_hub_stage_distance(self):
         unit, lane, wire = self._unit()
 
-        unit.eject_lane(lane)
+        unit.eject_lane(lane, gcmd=make_gcmd())
 
         assert wire.moves() == [self.UNWIND]
         assert unit.logger.messages == [self.UNWIND_LOG]
@@ -3308,7 +3713,7 @@ class TestAfcACEEjectLane:
     def test_eject_stops_the_lanes_assist_first(self):
         unit, lane, wire = self._unit(feed_assist_active=[3])
 
-        unit.eject_lane(lane)
+        unit.eject_lane(lane, gcmd=make_gcmd())
 
         # Each get_status is a ready check: the stop's, the eject's, then the
         # polls until the unwind is done.
@@ -3322,7 +3727,7 @@ class TestAfcACEEjectLane:
         unit, lane, wire = self._unit()
         unit._ace.connected = False
 
-        unit.eject_lane(lane)
+        unit.eject_lane(lane, gcmd=make_gcmd())
 
         assert unit._hub_load_suppressed == set()
         assert wire.moves() == []
@@ -3333,7 +3738,7 @@ class TestAfcACEEjectLane:
         unit, lane, wire = self._unit(operation_active=True)
         unit._prev_states_stale = False
 
-        unit.eject_lane(lane)
+        unit.eject_lane(lane, gcmd=make_gcmd())
 
         assert unit._operation_active is False
         assert unit._prev_states_stale is True
@@ -3343,7 +3748,7 @@ class TestAfcACEEjectLane:
         unit, lane, wire = self._unit(operation_active=True)
         unit._ace.connected = False
 
-        unit.eject_lane(lane)
+        unit.eject_lane(lane, gcmd=make_gcmd())
 
         assert unit._operation_active is False
         assert unit.logger.messages == []
@@ -3352,7 +3757,7 @@ class TestAfcACEEjectLane:
         unit, lane, wire = self._unit(operation_active=True)
         wire.fail("unwind_filament", RuntimeError("unwind refused"))
 
-        unit.eject_lane(lane)
+        unit.eject_lane(lane, gcmd=make_gcmd())
 
         assert unit._operation_active is False
         assert unit.logger.messages == [
@@ -3363,11 +3768,168 @@ class TestAfcACEEjectLane:
 
         unit.prepare_unload(lane, None, None)
         assert unit._operation_active is True
-        unit.eject_lane(lane)
+        unit.eject_lane(lane, gcmd=make_gcmd())
 
         assert unit._operation_active is False
         assert unit._prev_states_stale is True
         assert unit.logger.messages == [self.UNWIND_LOG]
+
+
+    @staticmethod
+    def _unstaged_unit(slot_status: str, tool_loaded: bool = False,
+                       staged: bool = False) -> Tuple[afcACE, Any, AceP1Wire]:
+        """
+        A unit with lane3 Loaded in slot 3, inside the unload prepare_unload began.
+
+        :param slot_status: slot 3's idle status
+        :param tool_loaded: lane3 is loaded into the toolhead
+        :param staged: lane3 is staged at the hub
+        :return tuple: the unit, lane3 and its wire
+        """
+        unit = ace_p1_unit(LaneSpec("lane3", slot=3, prep=slot_status == "ready", load=staged,
+                                    tool_loaded=tool_loaded, status=AFCLaneState.LOADED,
+                                    values={"dist_hub": 100}),
+                           values={"retract_speed": 50}, operation_active=True)
+        wire = AceP1Wire(unit, slots=("ready", "ready", "ready", slot_status))
+        return unit, unit.lanes["lane3"], wire
+
+    def test_empty_slot_unloads_the_lane_without_unwinding(self):
+        unit, lane, wire = self._unstaged_unit("empty")
+        unit._prev_states_stale = False
+
+        unit.eject_lane(lane, gcmd=make_gcmd())
+
+        assert wire.moves() == []
+        assert lane.status == AFCLaneState.NONE
+        assert lane.prep_state is False
+        assert lane.loaded_to_hub is False
+        assert unit._prev_slot_states["lane3"] is False
+        assert unit._operation_active is False
+        assert unit._prev_states_stale is True
+        assert unit.logger.messages == [
+            ("info", "ACE eject lane3: slot is empty, nothing to unwind")]
+
+    def test_empty_slot_check_reports_success(self):
+        unit, lane, wire = self._unstaged_unit("empty")
+
+        assert unit._eject_lane_checked(lane) is True
+        assert lane.status == AFCLaneState.NONE
+
+    def test_unstaged_lane_over_a_ready_slot_still_unwinds(self):
+        unit, lane, wire = self._unstaged_unit("ready")
+
+        unit.eject_lane(lane, gcmd=make_gcmd())
+
+        assert wire.moves() == [self.UNWIND]
+        assert lane.status == AFCLaneState.LOADED
+
+    def test_staged_lane_over_an_empty_slot_still_unwinds(self):
+        unit, lane, wire = self._unstaged_unit("empty", staged=True)
+
+        unit.eject_lane(lane, gcmd=make_gcmd())
+
+        assert wire.moves() == [self.UNWIND]
+        assert lane.status == AFCLaneState.LOADED
+
+    def test_tool_loaded_lane_over_an_empty_slot_still_unwinds(self):
+        unit, lane, wire = self._unstaged_unit("empty", tool_loaded=True)
+
+        unit.eject_lane(lane, gcmd=make_gcmd())
+
+        assert [m[0] for m in wire.moves()] == ["unwind_filament"]
+        assert lane.tool_loaded is True
+
+
+class TestAfcACEEjectLaneInner:
+    """_eject_lane_inner is _eject_lane_checked's and eject_lane's shared body.
+    Its return value is what both callers surface, so each branch is verified
+    here directly rather than only through 100% line coverage via a caller."""
+    _unit = staticmethod(TestAfcACEEjectLane._unit)
+    UNWIND = TestAfcACEEjectLane.UNWIND
+    UNWIND_LOG = TestAfcACEEjectLane.UNWIND_LOG
+
+    def test_returns_true_on_success(self):
+        unit, lane, wire = self._unit()
+
+        assert unit._eject_lane_inner(lane, gcmd=make_gcmd()) is True
+
+        assert wire.moves() == [self.UNWIND]
+        assert lane.loaded_to_hub is False
+        assert unit.logger.messages == [self.UNWIND_LOG]
+
+    def test_returns_false_when_not_connected(self):
+        unit, lane, wire = self._unit()
+        unit._ace.connected = False
+
+        assert unit._eject_lane_inner(lane, gcmd=make_gcmd()) is False
+
+        assert wire.moves() == []
+        assert lane.loaded_to_hub is True
+        assert unit.logger.messages == []
+
+    def test_returns_false_on_exception(self):
+        unit, lane, wire = self._unit()
+        wire.fail("unwind_filament", RuntimeError("bad"))
+
+        assert unit._eject_lane_inner(lane, gcmd=make_gcmd()) is False
+
+        assert lane.loaded_to_hub is True
+        assert unit.logger.messages == [
+            self.UNWIND_LOG, ("error", "ACE eject failed for lane3: bad")]
+
+    def test_returns_false_when_retract_does_not_complete(self):
+        unit, lane, wire = self._unit()
+        unit._wait_for_feed_complete = Recorder(result=False)
+
+        assert unit._eject_lane_inner(lane, gcmd=make_gcmd()) is False
+
+        assert lane.loaded_to_hub is True
+        assert unit.logger.messages == [
+            self.UNWIND_LOG, ("error", "ACE eject failed for lane3: retract did not complete")]
+
+    def test_leaves_a_flag_another_operation_holds(self):
+        unit, lane, wire = self._unit(operation_active=True)
+
+        assert unit._eject_lane_inner(lane, gcmd=make_gcmd()) is True
+
+        assert wire.moves() == [self.UNWIND]
+        assert unit._operation_active is True
+        assert unit.logger.messages == [self.UNWIND_LOG]
+
+
+class TestAfcACEEjectLaneChecked:
+    """_eject_lane_checked wraps _eject_lane_inner, covered independently above,
+    with the operation-flag cleanup eject_lane and the hub calibration wizard
+    both need. This covers that wrapping on its own, independent of either
+    caller's own tests."""
+    _unit = staticmethod(TestAfcACEEjectLane._unit)
+    UNWIND = TestAfcACEEjectLane.UNWIND
+    UNWIND_LOG = TestAfcACEEjectLane.UNWIND_LOG
+
+    def test_returns_true_on_success(self):
+        unit, lane, wire = self._unit()
+
+        assert unit._eject_lane_checked(lane, gcmd=make_gcmd()) is True
+
+        assert wire.moves() == [self.UNWIND]
+
+    def test_returns_false_on_failure(self):
+        unit, lane, wire = self._unit()
+        wire.fail("unwind_filament", RuntimeError("bad"))
+
+        assert unit._eject_lane_checked(lane, gcmd=make_gcmd()) is False
+
+    def test_clears_a_flag_this_operation_holds_unlike_inner(self):
+        """Independent coverage distinguishing this from _eject_lane_inner:
+        unlike inner, checked's finally unconditionally clears the operation
+        flag even though nothing here actually held it for a prior step."""
+        unit, lane, wire = self._unit(operation_active=True)
+        unit._prev_states_stale = False
+
+        assert unit._eject_lane_checked(lane, gcmd=make_gcmd()) is True
+
+        assert unit._operation_active is False
+        assert unit._prev_states_stale is True
 
 
 class TestAfcACELaneMove:
@@ -3420,6 +3982,85 @@ class TestAfcACELaneMove:
 
         assert unit._operation_active is False
         assert unit.logger.messages == [("error", "ACE lane_move failed: x")]
+
+    @staticmethod
+    def _assisting(*lanes: Any) -> Tuple[afcACE, Any, AceP1Wire]:
+        """
+        :param lanes: LaneSpecs; the first is lane0 on slot 0
+        :return tuple: a unit tracking assist on slot 0, lane0 and its wire
+        """
+        unit = ace_p1_unit(*lanes, feed_assist_active=[0])
+        lane = unit.lanes["lane0"]
+        lane.extruder_obj.tool_start_state = True
+        return unit, lane, AceP1Wire(unit)
+
+    def test_move_without_assist_leaves_assist_alone(self):
+        unit, lane, wire = self._unit()
+        lane.tool_loaded = True
+        lane.extruder_obj.tool_start_state = True
+
+        unit.lane_move(lane, 50.0, None)
+
+        assert unit._ace.commands == [
+            ("get_status", {}), ("feed_filament", {"index": 0, "length": 50.0, "speed": 100.0}),
+            ("get_status", {}), ("get_status", {}), ("get_status", {})]
+        assert unit._feed_assist_active == set()
+        assert unit._operation_active is False
+        assert unit._prev_states_stale is True
+        assert unit.logger.messages == []
+
+    def test_feed_on_the_active_lane_restarts_its_assist(self):
+        unit, lane, wire = self._assisting(LaneSpec("lane0", prep=True, tool_loaded=True))
+
+        unit.lane_move(lane, 50.0, None)
+
+        names = [m for m, _ in unit._ace.commands]
+        assert names.index("stop_feed_assist") < names.index("feed_filament")
+        assert unit._ace.commands[-2:] == [("get_status", {}), ("start_feed_assist", {"index": 0})]
+        assert [m for m, _ in unit._ace.commands].count("start_feed_assist") == 1
+        assert unit._feed_assist_active == {0}
+        assert unit._operation_active is False
+        assert unit._prev_states_stale is True
+        assert unit.logger.messages == []
+
+    def test_unwind_on_the_active_lane_restarts_its_assist(self):
+        unit, lane, wire = self._assisting(LaneSpec("lane0", prep=True, tool_loaded=True))
+
+        unit.lane_move(lane, -20.0, None)
+
+        assert wire.moves() == [("unwind_filament", {"index": 0, "length": 20.0,
+                                                     "speed": 100.0, "mode": "normal"})]
+        assert unit._ace.commands[-1] == ("start_feed_assist", {"index": 0})
+        assert unit._feed_assist_active == {0}
+        assert unit._operation_active is False
+        assert unit._prev_states_stale is True
+        assert unit.logger.messages == []
+
+    def test_move_on_a_lane_not_in_the_tool_drops_its_assist(self):
+        unit, lane, wire = self._assisting(LaneSpec("lane0", prep=True))
+
+        unit.lane_move(lane, 50.0, None)
+
+        assert "start_feed_assist" not in [m for m, _ in unit._ace.commands]
+        assert ("stop_feed_assist", {"index": 0}) in unit._ace.commands
+        assert unit._feed_assist_active == set()
+        assert unit._operation_active is False
+        assert unit._prev_states_stale is True
+        assert unit.logger.messages == []
+
+    def test_failed_stop_still_restarts_assist_on_the_active_lane(self):
+        # The unit applies the stop on its side regardless of whether the ack
+        # times out, so tracking must not get stuck believing assist is still on.
+        unit, lane, wire = self._assisting(LaneSpec("lane0", prep=True, tool_loaded=True))
+        unit._ace.set_reply("stop_feed_assist", TIMEOUT)
+
+        unit.lane_move(lane, 50.0, None)
+
+        # Reconciliation must still attempt (and succeed at) the restart, not
+        # skip it believing the never-discarded slot was already correct.
+        assert ("start_feed_assist", {"index": 0}) in unit._ace.commands
+        assert unit._feed_assist_active == {0}
+        assert unit._operation_active is False
 
 
 class TestAfcACELaneUnload:
@@ -3522,7 +4163,8 @@ class TestAfcACESystemTest:
         unit._ace.connected = False
         lane = unit.lanes["lane0"]
 
-        ok = unit.system_Test(lane, 0.0, True, False)
+        gcmd = make_gcmd()
+        ok = unit.system_Test(lane, 0.0, True, False, gcmd=gcmd)
 
         assert ok is False
         assert lane.current_led_state == ""
@@ -3536,7 +4178,8 @@ class TestAfcACESystemTest:
         lane = unit.lanes["lane0"]
         unit._ace.set_reply("get_status", ace_status("empty"))
 
-        ok = unit.system_Test(lane, 0.0, False, False)
+        gcmd = make_gcmd()
+        ok = unit.system_Test(lane, 0.0, False, False, gcmd=gcmd)
 
         assert ok is True
         assert lane.prep_state is False
@@ -3552,7 +4195,8 @@ class TestAfcACESystemTest:
         unit = ace_p1_unit(LaneSpec("lane0", prep=True))
         lane = unit.lanes["lane0"]
 
-        ok = unit.system_Test(lane, 0.0, False, False)
+        gcmd = make_gcmd()
+        ok = unit.system_Test(lane, 0.0, False, False, gcmd=gcmd)
 
         assert ok is True
         assert lane.prep_state is True
@@ -3570,7 +4214,8 @@ class TestAfcACESystemTest:
         lane = unit.lanes["lane0"]
         lane.load_to_hub = False
 
-        ok = unit.system_Test(lane, 0.0, False, False)
+        gcmd = make_gcmd()
+        ok = unit.system_Test(lane, 0.0, False, False, gcmd=gcmd)
 
         assert ok is True
         assert lane.status == AFCLaneState.LOADED
@@ -3580,12 +4225,37 @@ class TestAfcACESystemTest:
             ("info", "lane0 tool cmd: T0  <span class=success--text>LOCKED</span>"
                      "<span class=success--text> AND LOADED</span>")]
 
+    def test_present_spool_on_an_ace2_is_not_assumed_staged(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True))
+        # The ACE 2 stages through prep_post_load, so a ready slot is not a staged one.
+        unit._preloads_to_hub_on_insert = False
+        lane = unit.lanes["lane0"]
+
+        ok = unit.system_Test(lane, 0.0, False, False, gcmd=make_gcmd())
+
+        assert ok is True
+        assert lane.status == AFCLaneState.LOADED
+        assert lane.loaded_to_hub is False
+        assert lane.load_state is False
+
+    def test_ace2_lane_saved_as_staged_stays_staged(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True))
+        unit._preloads_to_hub_on_insert = False
+        lane = unit.lanes["lane0"]
+
+        ok = unit.system_Test(lane, 0.0, False, False, gcmd=make_gcmd())
+
+        assert ok is True
+        assert lane.loaded_to_hub is True
+        assert lane.load_state is True
+
     def test_tooled_lane_without_feed_assist_starts_none(self):
         unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True, tool_loaded=True),
                            current="lane0", values={"use_feed_assist": False})
         lane = unit.lanes["lane0"]
 
-        ok = unit.system_Test(lane, 0.0, False, False)
+        gcmd = make_gcmd()
+        ok = unit.system_Test(lane, 0.0, False, False, gcmd=gcmd)
 
         assert ok is True
         assert lane.status == AFCLaneState.TOOLED
@@ -3605,10 +4275,11 @@ class TestAfcACESystemTest:
         lane.sync_to_extruder = Hook(lane.sync_to_extruder)
         lane.enable_buffer = Hook(lane.enable_buffer)
 
-        ok = unit.system_Test(lane, 0.0, False, False)
+        gcmd = make_gcmd()
+        ok = unit.system_Test(lane, 0.0, False, False, gcmd=gcmd)
 
         assert ok is True
-        assert lane.sync_to_extruder.calls == [((), {})]
+        assert lane.sync_to_extruder.calls == [((), {"gcmd": gcmd})]
         assert lane.enable_buffer.calls == [((), {})]
         assert lane.status == AFCLaneState.TOOLED
         assert unit.afc.spool.set_active_spool.calls == [((7,), {})]
@@ -3632,8 +4303,10 @@ class TestAfcACESystemTest:
         assert lane0.extruder_obj is lane1.extruder_obj
         lane0.extruder_obj.tool_start_state = True
 
-        assert unit.system_Test(lane0, 0.0, False, False) is True
-        assert unit.system_Test(lane1, 0.0, False, False) is True
+        gcmd = make_gcmd()
+        assert unit.system_Test(lane0, 0.0, False, False, gcmd=gcmd) is True
+        gcmd = make_gcmd()
+        assert unit.system_Test(lane1, 0.0, False, False, gcmd=gcmd) is True
 
         # Said on the extruder's first lane only.
         assert unit.logger.messages == [
@@ -3645,12 +4318,14 @@ class TestAfcACESystemTest:
         lane = unit.lanes["lane0"]
         lane.extruder_obj.tool_start_state = True
         lane.extruder_obj.lane_loaded = "lane5"
-        assert unit.system_Test(lane, 0.0, False, False) is True
+        gcmd = make_gcmd()
+        assert unit.system_Test(lane, 0.0, False, False, gcmd=gcmd) is True
 
         lane.extruder_obj.lane_loaded = None
         lane.extruder_obj.tool_start = "buffer"
         lane.buffer_obj = types.SimpleNamespace(advance_state=True)
-        assert unit.system_Test(lane, 0.0, False, False) is True
+        gcmd = make_gcmd()
+        assert unit.system_Test(lane, 0.0, False, False, gcmd=gcmd) is True
 
         assert unit.logger.messages == [
             ("info", f"lane0 tool cmd: T0  {self.LOADED_LINE}")] * 2
@@ -3660,7 +4335,8 @@ class TestAfcACESystemTest:
         lane = unit.lanes["lane0"]
         unit._ace.set_reply("get_status", "oops")
 
-        ok = unit.system_Test(lane, 0.0, False, False)
+        gcmd = make_gcmd()
+        ok = unit.system_Test(lane, 0.0, False, False, gcmd=gcmd)
 
         assert ok is True
         assert lane.prep_state is True
@@ -3671,7 +4347,8 @@ class TestAfcACESystemTest:
         lane = unit.lanes["lane0"]
         unit._ace.set_reply("get_status", {"status": "ready", "slots": []})
 
-        ok = unit.system_Test(lane, 0.0, False, False)
+        gcmd = make_gcmd()
+        ok = unit.system_Test(lane, 0.0, False, False, gcmd=gcmd)
 
         assert ok is True
         assert lane.prep_state is True
@@ -3681,7 +4358,8 @@ class TestAfcACESystemTest:
         lane = unit.lanes["lane0"]
         unit._ace.set_reply("get_status", {"status": "ready", "slots": ["garbage"]})
 
-        ok = unit.system_Test(lane, 0.0, False, False)
+        gcmd = make_gcmd()
+        ok = unit.system_Test(lane, 0.0, False, False, gcmd=gcmd)
 
         assert ok is True
         assert lane.prep_state is True
@@ -3691,12 +4369,117 @@ class TestAfcACESystemTest:
         lane = unit.lanes["lane0"]
         unit._ace.set_reply("get_status", RuntimeError("status boom"))
 
-        ok = unit.system_Test(lane, 0.0, False, False)
+        gcmd = make_gcmd()
+        ok = unit.system_Test(lane, 0.0, False, False, gcmd=gcmd)
 
         assert ok is True
         assert lane.prep_state is True
         assert unit.logger.messages[0] == (
             "debug", "ACE get_status failed during PREP: status boom")
+
+    def test_timed_out_status_read_is_retried(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True))
+        lane = unit.lanes["lane0"]
+        unit._ace.set_reply("get_status", TIMEOUT, ace_status("empty"))
+
+        gcmd = make_gcmd()
+        ok = unit.system_Test(lane, 0.0, False, False, gcmd=gcmd)
+
+        assert ok is True
+        assert unit._ace.commands == [("get_status", {})] * 2
+        assert lane.prep_state is False
+        assert lane.loaded_to_hub is False
+        assert lane.current_led_state == "not_ready"
+        assert unit.logger.messages == [
+            ("debug", "ACE get_status failed during PREP (attempt 1/3): ACE command "
+                      "'get_status' (id=0) timed out after 2.0s"),
+            ("info", "lane0 tool cmd: T0  <span class=success--text>EMPTY READY FOR "
+                     "SPOOL</span>")]
+
+    def test_unanswered_status_keeps_a_staged_lane_loaded(self):
+        unit = make_ace2_unit(lanes=[LaneSpec("lane0", load=True)])
+        lane = unit.lanes["lane0"]
+        unit._ace.set_reply("get_status", TIMEOUT)
+
+        gcmd = make_gcmd()
+        ok = unit.system_Test(lane, 0.0, False, False, gcmd=gcmd)
+
+        assert ok is True
+        assert unit._ace.commands == [("get_status", {})] * 3
+        assert lane.prep_state is True
+        assert lane.loaded_to_hub is True
+        assert lane.status == AFCLaneState.LOADED
+        assert unit.logger.messages == [
+            ("debug", "ACE get_status failed during PREP (attempt 1/3): ACE2 command "
+                      "'get_status' (id=0) timed out after 2.0s"),
+            ("debug", "ACE get_status failed during PREP (attempt 2/3): ACE2 command "
+                      "'get_status' (id=1) timed out after 2.0s"),
+            ("debug", "ACE get_status failed during PREP (attempt 3/3): ACE2 command "
+                      "'get_status' (id=2) timed out after 2.0s"),
+            ("info", "ACE Ace2_1: lane0 slot status unread during PREP, keeping its saved "
+                     "loaded state"),
+            ("info", "lane0 tool cmd: T0  <span class=success--text>LOCKED</span>"
+                     "<span class=success--text> AND LOADED</span>")]
+
+    def test_unanswered_status_leaves_an_unstaged_lane_empty(self):
+        unit = ace_p1_unit("lane0")
+        lane = unit.lanes["lane0"]
+        unit._ace.set_reply("get_status", TIMEOUT)
+
+        gcmd = make_gcmd()
+        ok = unit.system_Test(lane, 0.0, False, False, gcmd=gcmd)
+
+        assert ok is True
+        assert lane.prep_state is False
+        assert lane.current_led_state == "not_ready"
+        assert unit._ace.commands == [("get_status", {})] * 3
+        assert unit.logger.messages == [
+            ("debug", "ACE get_status failed during PREP (attempt 1/3): ACE command "
+                      "'get_status' (id=0) timed out after 2.0s"),
+            ("debug", "ACE get_status failed during PREP (attempt 2/3): ACE command "
+                      "'get_status' (id=1) timed out after 2.0s"),
+            ("debug", "ACE get_status failed during PREP (attempt 3/3): ACE command "
+                      "'get_status' (id=2) timed out after 2.0s"),
+            ("info", "lane0 tool cmd: T0  <span class=success--text>EMPTY READY FOR "
+                     "SPOOL</span>")]
+
+    @staticmethod
+    def _restart(unit: afcACE, prep_reply: Any, connect_reply: Any) -> AFCLane:
+        """
+        PREP lane0, finish the connect, then deliver heartbeats reporting slot 0
+        ready, with the hub staging recorded instead of fed.
+
+        :param unit: ACE unit with a lane0
+        :param prep_reply: get_status reply during PREP
+        :param connect_reply: get_status reply for the connect's seed read
+        :return AFCLane: lane0
+        """
+        lane = unit.lanes["lane0"]
+        unit.prep_post_load = Recorder()
+        unit._ace.set_reply("get_status", prep_reply)
+        unit.system_Test(lane, 0.0, False, False, gcmd=make_gcmd())
+        unit._ace.set_reply("get_status", ace_status("ready"), connect_reply)
+        unit._finish_connect()
+        unit._on_hw_status_callback(ace_status("ready"))
+        unit._on_hw_status_callback(ace_status("ready"))
+        return lane
+
+    def test_staged_lane_is_not_restaged_after_unanswered_status_reads(self):
+        unit = make_ace2_unit(lanes=[LaneSpec("lane0", load=True)])
+
+        lane = self._restart(unit, TIMEOUT, TIMEOUT)
+
+        assert unit.prep_post_load.calls == []
+        assert lane.loaded_to_hub is True
+        assert lane.status == AFCLaneState.LOADED
+
+    def test_spool_inserted_after_an_empty_prep_still_takes_the_insert_path(self):
+        unit = make_ace2_unit(lanes=["lane0"])
+
+        lane = self._restart(unit, ace_status("empty"), ace_status("empty"))
+
+        assert unit.prep_post_load.calls == [((lane,), {"gcmd": "callback"})]
+        assert lane.status == AFCLaneState.LOADED
 
     def test_fault_when_tool_loaded_but_slot_reports_empty(self):
         # tool_loaded drives the virtual hub's raw_load_state True even though
@@ -3705,7 +4488,8 @@ class TestAfcACESystemTest:
         lane = unit.lanes["lane0"]
         unit._ace.set_reply("get_status", ace_status("empty"))
 
-        ok = unit.system_Test(lane, 0.0, False, False)
+        gcmd = make_gcmd()
+        ok = unit.system_Test(lane, 0.0, False, False, gcmd=gcmd)
 
         assert ok is False
         assert lane.prep_state is False
@@ -3720,7 +4504,8 @@ class TestAfcACESystemTest:
         apply_defaults = Recorder()
         monkeypatch.setattr(afc_ace_module, "apply_filament_defaults", apply_defaults)
 
-        ok = unit.system_Test(lane, 0.0, False, False)
+        gcmd = make_gcmd()
+        ok = unit.system_Test(lane, 0.0, False, False, gcmd=gcmd)
 
         assert ok is True
         assert apply_defaults.calls == [((lane, unit._slot_inventory[0]), {
@@ -3731,8 +4516,10 @@ class TestAfcACESystemTest:
         unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True, tool_loaded=True),
                            current="other")
         lane = unit.lanes["lane0"]
+        lane.enable_buffer = Hook(lane.enable_buffer)
 
-        ok = unit.system_Test(lane, 0.0, False, False)
+        gcmd = make_gcmd()
+        ok = unit.system_Test(lane, 0.0, False, False, gcmd=gcmd)
 
         assert ok is True
         # afc.current != "lane0", so the TOOLED status assignment is skipped.
@@ -3740,6 +4527,9 @@ class TestAfcACESystemTest:
         assert lane.current_led_state == "tool_loaded_idle"
         assert unit.afc.spool.set_active_spool.calls == []
         assert unit.printer.events == []
+        # An idle (not actively tooled) lane must not enable its buffer: only
+        # the lane actually active on the shuttle should run buffer correction.
+        assert lane.enable_buffer.calls == []
 
 
 class TestAfcACEFeedUntilSensor:
@@ -3971,17 +4761,46 @@ class TestAfcACECalibrateBowdenInner:
         assert wire.moves() == []
         assert unit.logger.messages == []
 
-    def test_success_writes_config(self):
+    def test_unstaged_lane_subtracts_dist_hub(self):
         unit, lane, wire = self._unit(trigger_at=500.0)
         hub = lane.hub_obj
 
         ok, msg, dist = unit._calibrate_bowden_inner(lane, hub, 0)
 
+        # Measured from the slot: 500 - dist_hub 60 is the hub to toolhead run.
+        assert (ok, dist) == (True, 440.0)
+        assert msg == "afc_bowden_length calibration: 440.0mm (was 900.0mm)"
+        assert hub.afc_bowden_length == 440.0
+        assert hub.afc_unload_bowden_length == 440.0
+        # Ten 50mm steps reach the sensor, then 5mm past it is retracted.
+        assert wire.moves() == [self.STEP] * 10 + [
+            ("unwind_filament", {"index": 0, "length": 505.0, "speed": 100.0,
+                                 "mode": "normal"})]
+        assert unit.afc.function.ConfigRewrite.calls == [
+            (("AFC_hub Ace_1_hub", "afc_bowden_length", 440.0,
+              "\n afc_bowden_length: New: 440.0 Old: 900.0"), {}),
+            (("AFC_hub Ace_1_hub", "afc_unload_bowden_length", 440.0,
+              "\n afc_unload_bowden_length: 440.0"), {})]
+        assert unit.logger.messages == [
+            ("raw", "Calibrating afc_bowden_length for lane0 (max 6000mm in 50.0mm steps)"),
+            ("info", "ACE calibration: sensor triggered at 500.0mm"),
+            ("info", "ACE calibrate: trigger at 500.0mm"),
+            ("info", "ACE calibrate: retracting 505mm"),
+            ("info", "ACE calibrate: lane not staged, subtracting dist_hub=60mm from "
+                     "measured 500.0mm")]
+
+    def test_staged_lane_measures_from_the_park_point(self):
+        unit, lane, wire = self._unit(trigger_at=500.0)
+        hub = lane.hub_obj
+        lane.loaded_to_hub = True
+
+        ok, msg, dist = unit._calibrate_bowden_inner(lane, hub, 0)
+
+        # Staged: the 500 measured already starts at the park point.
         assert (ok, dist) == (True, 500.0)
         assert msg == "afc_bowden_length calibration: 500.0mm (was 900.0mm)"
         assert hub.afc_bowden_length == 500.0
         assert hub.afc_unload_bowden_length == 500.0
-        # Ten 50mm steps reach the sensor, then 5mm past it is retracted.
         assert wire.moves() == [self.STEP] * 10 + [
             ("unwind_filament", {"index": 0, "length": 505.0, "speed": 100.0,
                                  "mode": "normal"})]
@@ -3996,34 +4815,136 @@ class TestAfcACECalibrateBowdenInner:
             ("info", "ACE calibrate: trigger at 500.0mm"),
             ("info", "ACE calibrate: retracting 505mm")]
 
-    def test_staged_lane_adds_dist_hub(self):
-        unit, lane, wire = self._unit(trigger_at=500.0)
+    def test_unstaged_measurement_not_past_dist_hub_fails(self):
+        unit, lane, wire = self._unit(trigger_at=50.0)
         hub = lane.hub_obj
+        lane.dist_hub = 50.0
+
+        ok, msg, dist = unit._calibrate_bowden_inner(lane, hub, 0)
+
+        # 50 measured equals dist_hub 50, so nothing is left past the park point.
+        assert (ok, dist) == (False, 50.0)
+        assert msg == "Measured 50mm does not reach past dist_hub=50mm. Check dist_hub."
+        assert hub.afc_bowden_length == 900.0
+        assert unit.afc.function.ConfigRewrite.calls == []
+        assert wire.moves() == [self.STEP, (
+            "unwind_filament", {"index": 0, "length": 55.0, "speed": 100.0,
+                                "mode": "normal"})]
+        assert unit.logger.messages == [
+            ("raw", "Calibrating afc_bowden_length for lane0 (max 6000mm in 50.0mm steps)"),
+            ("info", "ACE calibration: sensor triggered at 50.0mm"),
+            ("info", "ACE calibrate: trigger at 50.0mm"),
+            ("info", "ACE calibrate: retracting 55mm")]
+
+    def test_unstaged_measurement_just_past_dist_hub_succeeds(self):
+        unit, lane, wire = self._unit(trigger_at=100.0)
+        hub = lane.hub_obj
+        lane.dist_hub = 99.0
+
+        ok, msg, dist = unit._calibrate_bowden_inner(lane, hub, 0)
+
+        assert (ok, dist) == (True, 1.0)
+        assert hub.afc_bowden_length == 1.0
+
+    @staticmethod
+    def _real_hub_unit(tool_at: Optional[float],
+                       step: float = 50.0) -> Tuple[afcACE, Any, Any, AceP1Wire]:
+        """
+        A unit whose lane0 sits behind a real hub switch.
+
+        :param tool_at: mm fed when the toolhead sensor trips, None for never
+        :param step: calibration_step, mm
+        :return tuple: the unit, lane0, its hub and its wire
+        """
+        unit = ace_p1_unit("lane0", values={"calibration_step": step})
+        lane = unit.lanes["lane0"]
+        hub = unit.printer.add_hub("real_hub", switch_pin="PA1")
+        hub.fullname = "AFC_hub real_hub"
+        lane.hub_obj = hub
+        sensor = types.SimpleNamespace(
+            runout_buttun_state=0, runout_helper=types.SimpleNamespace(filament_present=False))
+        lane.extruder_obj.fila_tool_start = sensor
+
+        def on_move(method: str, params: Dict[str, Any]) -> None:
+            """
+            :param method: the move
+            :param params: its params
+            """
+            fed = sum(p["length"] for m, p in wire.moves() if m == "feed_filament")
+            if tool_at is not None and fed >= tool_at:
+                sensor.runout_buttun_state = 1
+        wire = AceP1Wire(unit, on_move=on_move)
+        return unit, lane, hub, wire
+
+    def test_real_hub_staged_lane_measures_from_the_park_point(self):
+        unit, lane, hub, wire = self._real_hub_unit(tool_at=600.0, step=100.0)
         lane.loaded_to_hub = True
 
         ok, msg, dist = unit._calibrate_bowden_inner(lane, hub, 0)
 
-        # 500 measured from the hub + dist_hub 60.
-        assert (ok, dist) == (True, 560.0)
-        assert msg == "afc_bowden_length calibration: 560.0mm (was 900.0mm)"
-        assert hub.afc_bowden_length == 560.0
-        assert hub.afc_unload_bowden_length == 500.0
-        # The retract is the measured 500mm + 5, not the staged total.
+        # Same as a virtual hub: the hub switch is not fed to, and a staged lane's
+        # measurement already starts where loads start.
+        assert (ok, dist) == (True, 600.0)
+        assert msg == "afc_bowden_length calibration: 600.0mm (was 900.0mm)"
+        assert hub.afc_bowden_length == 600.0
+        assert hub.afc_unload_bowden_length == 600.0
+        step = ("feed_filament", {"index": 0, "length": 100.0, "speed": 100.0})
+        assert wire.moves() == [step] * 6 + [
+            ("unwind_filament", {"index": 0, "length": 605.0, "speed": 100.0,
+                                 "mode": "normal"})]
+        assert unit.logger.messages == [
+            ("raw", "Calibrating afc_bowden_length for lane0 (max 6000mm in 100.0mm steps)"),
+            ("info", "ACE calibration: sensor triggered at 600.0mm"),
+            ("info", "ACE calibrate: trigger at 600.0mm"),
+            ("info", "ACE calibrate: retracting 605mm")]
+
+    def test_real_hub_unstaged_lane_subtracts_dist_hub(self):
+        unit, lane, hub, wire = self._real_hub_unit(tool_at=700.0, step=100.0)
+        lane.dist_hub = 100.0
+
+        ok, msg, dist = unit._calibrate_bowden_inner(lane, hub, 0)
+
+        assert lane.loaded_to_hub is False
+        assert (ok, dist) == (True, 600.0)
+        assert hub.afc_bowden_length == 600.0
+        assert unit.logger.messages == [
+            ("raw", "Calibrating afc_bowden_length for lane0 (max 6000mm in 100.0mm steps)"),
+            ("info", "ACE calibration: sensor triggered at 700.0mm"),
+            ("info", "ACE calibrate: trigger at 700.0mm"),
+            ("info", "ACE calibrate: retracting 705mm"),
+            ("info", "ACE calibrate: lane not staged, subtracting dist_hub=100mm from "
+                     "measured 700.0mm")]
+
+    def test_real_hub_already_triggered_bails(self):
+        unit, lane, hub, wire = self._real_hub_unit(tool_at=None)
+        hub.state = True
+
+        result = unit._calibrate_bowden_inner(lane, hub, 0)
+
+        assert result == (False, "Hub sensor already triggered, clear the hub first", 0)
+        assert wire.moves() == []
+        assert hub.afc_bowden_length == 900.0
+        assert unit.logger.messages == []
+
+    def test_virtual_hub_ignores_hub_state(self):
+        unit, lane, wire = self._unit(trigger_at=500.0)
+        hub = lane.hub_obj
+        lane.loaded_to_hub = True
+        hub.state = True
+
+        ok, msg, dist = unit._calibrate_bowden_inner(lane, hub, 0)
+
+        # A virtual hub's state is not a sensor, so it does not block the calibration.
+        assert (ok, dist) == (True, 500.0)
+        assert msg == "afc_bowden_length calibration: 500.0mm (was 900.0mm)"
         assert wire.moves() == [self.STEP] * 10 + [
             ("unwind_filament", {"index": 0, "length": 505.0, "speed": 100.0,
                                  "mode": "normal"})]
-        assert unit.afc.function.ConfigRewrite.calls == [
-            (("AFC_hub Ace_1_hub", "afc_bowden_length", 560.0,
-              "\n afc_bowden_length: New: 560.0 Old: 900.0"), {}),
-            (("AFC_hub Ace_1_hub", "afc_unload_bowden_length", 500.0,
-              "\n afc_unload_bowden_length: 500.0"), {})]
         assert unit.logger.messages == [
             ("raw", "Calibrating afc_bowden_length for lane0 (max 6000mm in 50.0mm steps)"),
             ("info", "ACE calibration: sensor triggered at 500.0mm"),
             ("info", "ACE calibrate: trigger at 500.0mm"),
-            ("info", "ACE calibrate: retracting 505mm"),
-            ("info", "ACE calibrate: filament at hub, adding dist_hub=60mm to measured "
-                     "500.0mm")]
+            ("info", "ACE calibrate: retracting 505mm")]
 
     def test_no_trigger_retracts_and_fails(self):
         unit, lane, wire = self._unit(trigger_at=None, calibration_step=3000)
@@ -4058,14 +4979,21 @@ class TestAfcACECalibrateBowdenInner:
             ("info", "ACE calibrate: retracting 6000mm"),
             ("error", "ACE calibrate: retract failed: unwind boom")]
 
-    def test_success_retract_failure_is_logged(self):
+    RETRACT_FAILED_MSG = ("Retract after the toolhead sensor triggered at 500mm did not "
+                          "complete, filament may still be in the toolhead. "
+                          "afc_bowden_length was not changed.")
+
+    def test_retract_failure_fails_without_saving(self):
         unit, lane, wire = self._unit(trigger_at=500.0)
         hub = lane.hub_obj
         unit._ace.unwind_filament = Recorder(raises=RuntimeError("unwind boom"))
 
         ok, msg, dist = unit._calibrate_bowden_inner(lane, hub, 0)
 
-        assert (ok, dist) == (True, 500.0)
+        assert (ok, msg, dist) == (False, self.RETRACT_FAILED_MSG, 500.0)
+        assert hub.afc_bowden_length == 900.0
+        assert hub.afc_unload_bowden_length == 900.0
+        assert unit.afc.function.ConfigRewrite.calls == []
         assert unit.logger.messages == [
             ("raw", "Calibrating afc_bowden_length for lane0 (max 6000mm in 50.0mm steps)"),
             ("info", "ACE calibration: sensor triggered at 500.0mm"),
@@ -4073,21 +5001,174 @@ class TestAfcACECalibrateBowdenInner:
             ("info", "ACE calibrate: retracting 505mm"),
             ("error", "ACE calibrate: retract failed: unwind boom")]
 
-    def test_staged_lane_with_zero_dist_hub_skips_the_addition(self):
+    def test_retract_that_does_not_complete_fails_without_saving(self):
         unit, lane, wire = self._unit(trigger_at=500.0)
         hub = lane.hub_obj
-        lane.loaded_to_hub = True
+        feed_complete = unit._wait_for_feed_complete
+        # Only the 505mm retract fails to complete; the calibration feeds still do.
+        unit._wait_for_feed_complete = (
+            lambda slot, length, speed, *args, **kwargs:
+            length != 505.0 and feed_complete(slot, length, speed, *args, **kwargs))
+
+        ok, msg, dist = unit._calibrate_bowden_inner(lane, hub, 0)
+
+        assert (ok, msg, dist) == (False, self.RETRACT_FAILED_MSG, 500.0)
+        assert hub.afc_bowden_length == 900.0
+        assert unit.afc.function.ConfigRewrite.calls == []
+        assert unit.logger.messages == [
+            ("raw", "Calibrating afc_bowden_length for lane0 (max 6000mm in 50.0mm steps)"),
+            ("info", "ACE calibration: sensor triggered at 500.0mm"),
+            ("info", "ACE calibrate: trigger at 500.0mm"),
+            ("info", "ACE calibrate: retracting 505mm"),
+            ("debug", "ACE: waiting for ready (status=busy, 0.0s/15s)")]
+
+    def test_retract_with_a_slot_error_fails_without_saving(self):
+        unit, lane, wire = self._unit(trigger_at=500.0)
+        hub = lane.hub_obj
+        feed_complete = unit._wait_for_feed_complete
+
+        def wait(slot: int, length: float, speed: float, *args: Any, **kwargs: Any) -> bool:
+            """The unwind reaches idle but the slot reported an error during it."""
+            done = feed_complete(slot, length, speed, *args, **kwargs)
+            if wire.moves()[-1][0] == "unwind_filament":
+                unit._last_move_error = "rollback_error"
+            return done
+        unit._wait_for_feed_complete = wait
+
+        ok, msg, dist = unit._calibrate_bowden_inner(lane, hub, 0)
+
+        assert (ok, msg, dist) == (False, self.RETRACT_FAILED_MSG, 500.0)
+        assert hub.afc_bowden_length == 900.0
+        assert unit.afc.function.ConfigRewrite.calls == []
+
+    def test_unstaged_lane_with_zero_dist_hub_skips_the_subtraction(self):
+        unit, lane, wire = self._unit(trigger_at=500.0)
+        hub = lane.hub_obj
         lane.dist_hub = 0
 
         ok, msg, dist = unit._calibrate_bowden_inner(lane, hub, 0)
 
-        # dist_hub is 0, so nothing is added to the measured distance.
+        # dist_hub is 0, so nothing is subtracted from the measured distance.
         assert (ok, dist) == (True, 500.0)
         assert unit.logger.messages == [
             ("raw", "Calibrating afc_bowden_length for lane0 (max 6000mm in 50.0mm steps)"),
             ("info", "ACE calibration: sensor triggered at 500.0mm"),
             ("info", "ACE calibrate: trigger at 500.0mm"),
             ("info", "ACE calibrate: retracting 505mm")]
+
+
+class TestAfcACELaneReadyForLaneCalibration:
+    @staticmethod
+    def _real_hub_lane(prep: bool, tool_loaded: bool) -> Tuple[afcACE, Any]:
+        """
+        lane0, prepped/tool-loaded as given, on a hub with a real switch pin.
+
+        :param prep: lane.prep_state
+        :param tool_loaded: lane.tool_loaded
+        :return tuple: the unit and lane0
+        """
+        unit = ace_p1_unit(LaneSpec("lane0", prep=prep))
+        lane = unit.lanes["lane0"]
+        hub = unit.printer.add_hub("real_hub", switch_pin="PA1")
+        lane.hub_obj = hub
+        lane.hub = "real_hub"
+        lane.tool_loaded = tool_loaded
+        return unit, lane
+
+    def test_prepped_untooled_real_hub_lane_is_ready(self):
+        unit, lane = self._real_hub_lane(prep=True, tool_loaded=False)
+
+        assert unit.lane_ready_for_lane_calibration(lane) is True
+
+    def test_unprepped_lane_alone_is_not_ready(self):
+        unit, lane = self._real_hub_lane(prep=False, tool_loaded=False)
+
+        assert unit.lane_ready_for_lane_calibration(lane) is False
+
+    def test_tool_loaded_lane_alone_is_not_ready(self):
+        unit, lane = self._real_hub_lane(prep=True, tool_loaded=True)
+
+        assert unit.lane_ready_for_lane_calibration(lane) is False
+
+    def test_virtual_hub_lane_alone_is_not_ready(self):
+        # ace_p1_unit's default lane sits on the unit's own virtual hub.
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True))
+        lane = unit.lanes["lane0"]
+        lane.tool_loaded = False
+
+        assert lane.hub_obj.is_virtual_pin() is True
+        assert unit.lane_ready_for_lane_calibration(lane) is False
+
+    def test_use_dist_hub_lane_on_a_virtual_hub_is_ready(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True))
+        lane = unit.lanes["lane0"]
+        lane.tool_loaded = False
+        lane.hub_obj.use_dist_hub = True
+
+        assert lane.hub_obj.is_virtual_pin() is True
+        assert unit.lane_ready_for_lane_calibration(lane) is True
+
+    def test_missing_hub_obj_alone_is_not_ready(self):
+        unit, lane = self._real_hub_lane(prep=True, tool_loaded=False)
+        lane.hub_obj = None
+
+        assert unit.lane_ready_for_lane_calibration(lane) is False
+
+    def test_direct_hub_lane_with_no_hub_obj_is_ready(self):
+        unit, lane = self._real_hub_lane(prep=True, tool_loaded=False)
+        lane.hub_obj = None
+        lane.is_direct_hub = lambda: True
+
+        assert unit.lane_ready_for_lane_calibration(lane) is True
+
+    def test_staged_lane_still_counts_as_ready(self):
+        # load_to_hub can stage a lane almost immediately after prep, so a
+        # staged lane must still qualify; ejecting it is handled later.
+        unit, lane = self._real_hub_lane(prep=True, tool_loaded=False)
+        lane.loaded_to_hub = True
+
+        assert unit.lane_ready_for_lane_calibration(lane) is True
+
+
+class TestAfcACELaneCalibrationCommand:
+    def test_real_hub_lane_routes_to_the_wizard(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True))
+        hub = unit.printer.add_hub("real_hub", switch_pin="PA1")
+        lane = unit.lanes["lane0"]
+        lane.hub_obj = hub
+        lane.hub = "real_hub"
+
+        assert (unit.lane_calibration_command(lane)
+                == "AFC_ACE_CALIBRATE_HUB_CONFIRM_EJECT UNIT=Ace_1 LANE=lane0")
+
+    def test_use_dist_hub_lane_keeps_the_base_class_routing(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True))
+        hub = unit.printer.add_hub("real_hub", switch_pin="PA1")
+        hub.use_dist_hub = True
+        lane = unit.lanes["lane0"]
+        lane.hub_obj = hub
+        lane.hub = "real_hub"
+
+        # use_dist_hub keeps the base class routing, which itself sends a
+        # use_dist_hub lane to the bowden route, not the plain LANE= one.
+        assert unit.lane_calibration_command(lane) == "CALIBRATE_AFC BOWDEN=lane0"
+
+    def test_direct_hub_lane_routes_to_the_wizard(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True))
+        lane = unit.lanes["lane0"]
+        lane.hub_obj = None
+        lane.is_direct_hub = lambda: True
+
+        assert (unit.lane_calibration_command(lane)
+                == "AFC_ACE_CALIBRATE_HUB_CONFIRM_EJECT UNIT=Ace_1 LANE=lane0")
+
+
+class TestAfcACELaneCalibrationAllCommand:
+    def test_formats_unit_name(self):
+        unit = ace_p1_unit("lane0")
+
+        assert (unit.lane_calibration_all_command()
+                == "AFC_ACE_CALIBRATE_HUB_CONFIRM_EJECT UNIT=Ace_1 LANE=all")
 
 
 class TestAfcACECalibrateLane:
@@ -4111,6 +5192,8 @@ class TestAfcACECalibrateLane:
 
         result = unit.calibrate_lane(lane, 1.0, make_gcmd())
 
+        # hub_clear_move_dis defaults to 0, so a successful run retracts nothing
+        # and only the one feed move is seen.
         assert result == (True, "dist_hub calibration: 50.0mm (was 60mm)", 50.0)
         assert lane.dist_hub == 50.0
         assert seen == [True]
@@ -4122,6 +5205,616 @@ class TestAfcACECalibrateLane:
             ("raw", "Calibrating dist_hub for lane0 (max 4000mm in 50.0mm steps)"),
             ("info", "ACE hub calibrate: coarse trigger at 50.0mm"),
             ("info", "ACE hub calibrate: trigger at 50.0mm")]
+
+
+class TestAfcACEHubCalibrationEligibleLanes:
+    def test_filters_to_ready_lanes_only(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True), LaneSpec("lane1", prep=True))
+        hub = unit.printer.add_hub("real_hub", switch_pin="PA1")
+        lane0, lane1 = unit.lanes["lane0"], unit.lanes["lane1"]
+        lane0.hub_obj = hub
+        lane0.hub = "real_hub"
+        # lane1 keeps the unit's own default virtual hub, so it is not eligible.
+
+        assert unit._hub_calibration_eligible_lanes() == [lane0]
+
+    def test_no_eligible_lanes_returns_empty_list(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=False))
+
+        assert unit._hub_calibration_eligible_lanes() == []
+
+
+class TestAfcACERestoreHubCalibrationLoadToHub:
+    def test_restores_lane_values_and_clears_state(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True), LaneSpec("lane1", prep=True))
+        lane0, lane1 = unit.lanes["lane0"], unit.lanes["lane1"]
+        lane0.load_to_hub = False
+        lane1.load_to_hub = False
+        unit._hub_calibration_saved_lane_load_to_hub = {"lane0": True, "lane1": False}
+        unit._pending_hub_calibration_lanes = ["lane0", "lane1"]
+
+        unit._restore_hub_calibration_load_to_hub()
+
+        assert lane0.load_to_hub is True
+        assert lane1.load_to_hub is False
+        assert unit._hub_calibration_saved_lane_load_to_hub == {}
+        assert unit._pending_hub_calibration_lanes == []
+
+    def test_unknown_lane_name_in_saved_dict_is_skipped_without_raising(self):
+        unit = ace_p1_unit("lane0")
+        unit._hub_calibration_saved_lane_load_to_hub = {"missing_lane": True}
+        unit._pending_hub_calibration_lanes = ["missing_lane"]
+
+        unit._restore_hub_calibration_load_to_hub()
+
+        assert unit._hub_calibration_saved_lane_load_to_hub == {}
+        assert unit._pending_hub_calibration_lanes == []
+
+    def test_noop_when_nothing_was_saved_still_clears_pending(self):
+        unit = ace_p1_unit("lane0")
+        unit._pending_hub_calibration_lanes = ["lane0"]
+
+        unit._restore_hub_calibration_load_to_hub()
+
+        assert unit._hub_calibration_saved_lane_load_to_hub == {}
+        assert unit._pending_hub_calibration_lanes == []
+
+
+class TestAfcACECmdCalibrateHubConfirmEject:
+    @staticmethod
+    def _unit_with_real_hub_lanes(*lanes: Any) -> afcACE:
+        """
+        :param lanes: LaneSpecs to build
+        :return afcACE: a unit whose lanes all sit on one real-switch hub
+        """
+        unit = ace_p1_unit(*lanes)
+        hub = unit.printer.add_hub("real_hub", switch_pin="PA1")
+        for lane in unit.lanes.values():
+            lane.hub_obj = hub
+            lane.hub = "real_hub"
+        return unit
+
+    @staticmethod
+    def _patched_prompt(monkeypatch: pytest.MonkeyPatch) -> List[Tuple[Any, ...]]:
+        """
+        :param monkeypatch: pytest fixture
+        :return list: each create_custom_p call's positional args, in order
+        """
+        calls: List[Tuple[Any, ...]] = []
+        monkeypatch.setattr(
+            "extras.AFC_ACE.AFCprompt",
+            lambda gcmd, logger: types.SimpleNamespace(
+                create_custom_p=lambda *args: calls.append(args)))
+        return calls
+
+    def test_lane_all_records_every_eligible_lane_and_prompts(self, monkeypatch):
+        unit = self._unit_with_real_hub_lanes(LaneSpec("lane0", prep=True),
+                                              LaneSpec("lane1", prep=True))
+        calls = self._patched_prompt(monkeypatch)
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_CONFIRM_EJECT(make_gcmd(LANE="all"))
+
+        assert unit._pending_hub_calibration_lanes == ["lane0", "lane1"]
+        assert calls == [(
+            "Ace_1 Hub Calibration",
+            "lane0, lane1 will be ejected to begin hub calibration. Continue?",
+            None, False, None,
+            [("Cancel", "AFC_ACE_CALIBRATE_HUB_CANCEL UNIT=Ace_1", "warning"),
+             ("Eject and Continue", "AFC_ACE_CALIBRATE_HUB_EJECT UNIT=Ace_1", "primary")])]
+        assert unit.logger.messages == []
+
+    def test_single_lane_records_just_that_lane(self, monkeypatch):
+        unit = self._unit_with_real_hub_lanes(LaneSpec("lane0", prep=True),
+                                              LaneSpec("lane1", prep=True))
+        calls = self._patched_prompt(monkeypatch)
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_CONFIRM_EJECT(make_gcmd(LANE="lane1"))
+
+        assert unit._pending_hub_calibration_lanes == ["lane1"]
+        assert calls[0][1] == "lane1 will be ejected to begin hub calibration. Continue?"
+        assert unit.logger.messages == []
+
+    def test_ineligible_lane_name_responds_with_no_valid_lane(self, monkeypatch):
+        unit = self._unit_with_real_hub_lanes(LaneSpec("lane0", prep=True))
+        calls = self._patched_prompt(monkeypatch)
+        unit.lanes["lane0"].tool_loaded = True
+        gcmd = make_gcmd(LANE="lane0")
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_CONFIRM_EJECT(gcmd)
+
+        assert unit._pending_hub_calibration_lanes == []
+        assert gcmd.messages == [("info", "No valid lane selected for hub calibration")]
+        assert calls == []
+
+    def test_loaded_toolhead_refuses_before_any_eject_prompt(self, monkeypatch):
+        unit = self._unit_with_real_hub_lanes(LaneSpec("lane0", prep=True),
+                                              LaneSpec("lane1", prep=True))
+        calls: List[str] = []
+        monkeypatch.setattr(
+            "extras.AFC_ACE.AFCprompt",
+            lambda gcmd, logger: types.SimpleNamespace(
+                create_custom_p=lambda *args: calls.append("create_custom_p"),
+                p_end=lambda: calls.append("p_end")))
+        unit.afc.error.AFC_error = Recorder()
+        unit.afc.current = "lane3"
+        gcmd = make_gcmd(LANE="all")
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_CONFIRM_EJECT(gcmd)
+
+        # The calibration menu's prompt closes so the user can unload.
+        assert calls == ["p_end"]
+        assert unit.afc.error.AFC_error.calls == [(
+            ("lane3 is loaded to the toolhead, so hub calibration was canceled. Unload it, "
+             "then start the hub calibration again.",), {"pause": False, "gcmd": gcmd})]
+        assert unit._pending_hub_calibration_lanes == []
+
+    def test_unknown_lane_name_responds_with_no_valid_lane(self):
+        unit = self._unit_with_real_hub_lanes(LaneSpec("lane0", prep=True))
+        gcmd = make_gcmd(LANE="nonexistent")
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_CONFIRM_EJECT(gcmd)
+
+        assert unit._pending_hub_calibration_lanes == []
+        assert gcmd.messages == [("info", "No valid lane selected for hub calibration")]
+        assert unit.logger.messages == []
+
+
+class TestAfcACECmdCalibrateHubEject:
+    @staticmethod
+    def _unit(*, loaded_to_hub: bool = False, tool_loaded: bool = False,
+              is_direct: bool = False, eject_result: bool = True) -> afcACE:
+        """
+        lane0 on a real hub, pending for the wizard, with _eject_lane_inner
+        mocked so the test only observes whether and how it was called.
+
+        :param loaded_to_hub: lane0.loaded_to_hub
+        :param tool_loaded: lane0.tool_loaded
+        :param is_direct: lane0.is_direct_hub() result
+        :param eject_result: _eject_lane_inner's mocked return value
+        :return afcACE: the unit
+        """
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True))
+        hub = unit.printer.add_hub("real_hub", switch_pin="PA1")
+        lane = unit.lanes["lane0"]
+        lane.hub_obj = hub
+        lane.hub = "real_hub"
+        lane.loaded_to_hub = loaded_to_hub
+        lane.tool_loaded = tool_loaded
+        if is_direct:
+            lane.is_direct_hub = lambda: True
+        unit._pending_hub_calibration_lanes = ["lane0"]
+        unit._eject_lane_inner = Recorder(result=eject_result)
+        return unit
+
+    def test_no_pending_lanes_responds_and_skips_eject(self):
+        unit = ace_p1_unit("lane0")
+        unit._eject_lane_inner = Recorder()
+        gcmd = make_gcmd()
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_EJECT(gcmd)
+
+        assert gcmd.messages == [("info", "No lanes selected for hub calibration")]
+        assert unit._eject_lane_inner.calls == []
+
+    def test_loaded_to_hub_lane_alone_is_ejected(self):
+        unit = self._unit(loaded_to_hub=True)
+        lane = unit.lanes["lane0"]
+        lane.load_to_hub = True
+        gcmd = make_gcmd()
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_EJECT(gcmd)
+
+        assert unit._eject_lane_inner.calls == [((lane,), {"gcmd": gcmd})]
+        assert unit._hub_calibration_saved_lane_load_to_hub == {"lane0": True}
+        assert lane.load_to_hub is False
+
+    def test_direct_hub_lane_alone_is_ejected(self):
+        unit = self._unit(is_direct=True)
+        lane = unit.lanes["lane0"]
+        lane.load_to_hub = True
+        gcmd = make_gcmd()
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_EJECT(gcmd)
+
+        assert unit._eject_lane_inner.calls == [((lane,), {"gcmd": gcmd})]
+        assert unit._hub_calibration_saved_lane_load_to_hub == {"lane0": True}
+        assert lane.load_to_hub is False
+
+    def test_lane_with_neither_condition_is_not_ejected(self):
+        unit = self._unit()
+        lane = unit.lanes["lane0"]
+        lane.load_to_hub = True
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_EJECT(make_gcmd())
+
+        assert unit._eject_lane_inner.calls == []
+        # Not ejected, but staging is still suspended for the reinsert step.
+        assert unit._hub_calibration_saved_lane_load_to_hub == {"lane0": True}
+        assert lane.load_to_hub is False
+
+    def test_reentered_wizard_keeps_the_original_saved_value(self):
+        unit = self._unit()
+        lane = unit.lanes["lane0"]
+        # A prior EJECT already suspended things to False; True is the real original.
+        unit._hub_calibration_saved_lane_load_to_hub = {"lane0": True}
+        lane.load_to_hub = False
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_EJECT(make_gcmd())
+
+        # The value was not re-captured from the already-suspended state.
+        assert unit._hub_calibration_saved_lane_load_to_hub == {"lane0": True}
+        assert lane.load_to_hub is False
+
+    def test_tool_loaded_lane_is_refused_not_ejected(self):
+        unit = self._unit(tool_loaded=True)
+        lane = unit.lanes["lane0"]
+        lane.load_to_hub = True
+        gcmd = make_gcmd()
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_EJECT(gcmd)
+
+        assert unit._eject_lane_inner.calls == []
+        assert unit._pending_hub_calibration_lanes == []
+        assert unit._hub_calibration_saved_lane_load_to_hub == {}
+        # Refused before suspension even starts, so the lane's own value is untouched.
+        assert lane.load_to_hub is True
+        assert unit.afc.error.AFC_error.calls == [(
+            ("lane0 was loaded to the toolhead while this prompt was open, "
+             "unload it normally before calibrating its hub.",),
+            {"pause": False, "gcmd": gcmd})]
+
+    def test_tool_loaded_lane_refusal_reports_already_ejected_lanes(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True), LaneSpec("lane1", prep=True))
+        hub = unit.printer.add_hub("real_hub", switch_pin="PA1")
+        lane0, lane1 = unit.lanes["lane0"], unit.lanes["lane1"]
+        for lane in (lane0, lane1):
+            lane.hub_obj = hub
+            lane.hub = "real_hub"
+        lane0.loaded_to_hub = True
+        lane1.tool_loaded = True
+        unit._pending_hub_calibration_lanes = ["lane0", "lane1"]
+        unit._eject_lane_inner = Recorder(result=True)
+        gcmd = make_gcmd()
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_EJECT(gcmd)
+
+        assert unit._eject_lane_inner.calls == [((lane0,), {"gcmd": gcmd})]
+        assert unit._pending_hub_calibration_lanes == []
+        assert unit.afc.error.AFC_error.calls == [(
+            ("lane1 was loaded to the toolhead while this prompt was open, "
+             "unload it normally before calibrating its hub. "
+             "lane0 already ejected and can be recovered without repeating.",),
+            {"pause": False, "gcmd": gcmd})]
+
+    def test_eject_failure_stops_and_reports_without_already_ejected(self):
+        unit = self._unit(loaded_to_hub=True, eject_result=False)
+        gcmd = make_gcmd()
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_EJECT(gcmd)
+
+        assert unit._pending_hub_calibration_lanes == []
+        assert unit._hub_calibration_saved_lane_load_to_hub == {}
+        assert unit.afc.error.AFC_error.calls == [(
+            ("Failed to eject lane0 for hub calibration.",), {"pause": False, "gcmd": gcmd})]
+
+    def test_refused_eject_preserves_another_lanes_operation_guard(self):
+        """Regression test: another lane's own operation already holds
+        _operation_active when the wizard's eject here is refused. That flag
+        must still be True afterward, not cleared out from under it."""
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True))
+        hub = unit.printer.add_hub("real_hub", switch_pin="PA1")
+        lane = unit.lanes["lane0"]
+        lane.hub_obj = hub
+        lane.hub = "real_hub"
+        lane.loaded_to_hub = True
+        unit._pending_hub_calibration_lanes = ["lane0"]
+        AceP1Wire(unit).fail("unwind_filament", RuntimeError("bad"))
+        unit._operation_active = True
+        gcmd = make_gcmd()
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_EJECT(gcmd)
+
+        assert unit._operation_active is True
+        assert unit.afc.error.AFC_error.calls == [(
+            ("Failed to eject lane0 for hub calibration.",), {"pause": False, "gcmd": gcmd})]
+
+    def test_eject_failure_reports_already_ejected_lanes(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True), LaneSpec("lane1", prep=True))
+        hub = unit.printer.add_hub("real_hub", switch_pin="PA1")
+        lane0, lane1 = unit.lanes["lane0"], unit.lanes["lane1"]
+        for lane in (lane0, lane1):
+            lane.hub_obj = hub
+            lane.hub = "real_hub"
+            lane.loaded_to_hub = True
+        unit._pending_hub_calibration_lanes = ["lane0", "lane1"]
+        results = iter([True, False])
+        unit._eject_lane_inner = lambda lane, gcmd: next(results)
+        gcmd = make_gcmd()
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_EJECT(gcmd)
+
+        assert unit._pending_hub_calibration_lanes == []
+        assert unit.afc.error.AFC_error.calls == [(
+            ("Failed to eject lane1 for hub calibration. "
+             "lane0 already ejected and can be recovered without repeating.",),
+            {"pause": False, "gcmd": gcmd})]
+
+    def test_missing_lane_name_is_skipped_without_raising(self):
+        unit = self._unit()
+        unit._pending_hub_calibration_lanes = ["missing_lane"]
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_EJECT(make_gcmd())
+
+        assert unit._eject_lane_inner.calls == []
+        assert unit._hub_calibration_saved_lane_load_to_hub == {}
+
+    def test_prompts_to_reinsert_filament(self, monkeypatch):
+        unit = self._unit()
+        calls: List[Tuple[Any, ...]] = []
+        monkeypatch.setattr(
+            "extras.AFC_ACE.AFCprompt",
+            lambda gcmd, logger: types.SimpleNamespace(
+                create_custom_p=lambda *args: calls.append(args)))
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_EJECT(make_gcmd())
+
+        assert calls == [(
+            "Ace_1 Hub Calibration",
+            "Fully remove, then reinsert filament for lane0 until it stops. "
+            "Press Continue once done.",
+            None, False, None,
+            [("Cancel", "AFC_ACE_CALIBRATE_HUB_CANCEL UNIT=Ace_1", "warning"),
+             ("Continue", "AFC_ACE_CALIBRATE_HUB_RUN UNIT=Ace_1", "primary")])]
+
+
+class TestAfcACECmdCalibrateHubRun:
+    @staticmethod
+    def _unit(lane_names: Tuple[str, ...] = ("lane0",)) -> afcACE:
+        """
+        Lanes on a real hub, pending for the wizard, with calibrate_lane,
+        calibrate_bowden, _afc_cali_fail and _afc_cali_comp mocked so the
+        test only observes dispatch and outcome handling.
+
+        :param lane_names: lanes to build and mark pending
+        :return afcACE: the unit
+        """
+        unit = ace_p1_unit(*[LaneSpec(n, prep=True) for n in lane_names])
+        hub = unit.printer.add_hub("real_hub", switch_pin="PA1")
+        for name in lane_names:
+            lane = unit.lanes[name]
+            lane.hub_obj = hub
+            lane.hub = "real_hub"
+        unit._pending_hub_calibration_lanes = list(lane_names)
+        unit._hub_calibration_saved_lane_load_to_hub = {n: False for n in lane_names}
+        unit.calibrate_lane = Recorder(result=(True, "lane ok", 50.0))
+        unit.calibrate_bowden = Recorder(result=(True, "bowden ok", 900.0))
+        unit.afc.function._afc_cali_fail = Recorder()
+        unit.afc.function._afc_cali_comp = Recorder()
+        return unit
+
+    @staticmethod
+    def _patched_prompt(monkeypatch: pytest.MonkeyPatch) -> List[str]:
+        """
+        :param monkeypatch: pytest fixture
+        :return list: "p_end" appended each time p_end() is called
+        """
+        calls: List[str] = []
+        monkeypatch.setattr(
+            "extras.AFC_ACE.AFCprompt",
+            lambda gcmd, logger: types.SimpleNamespace(p_end=lambda: calls.append("p_end")))
+        return calls
+
+    def test_no_suspended_lanes_still_closes_the_prompt_and_responds(self, monkeypatch):
+        unit = ace_p1_unit("lane0")
+        prompt_calls = self._patched_prompt(monkeypatch)
+        gcmd = make_gcmd()
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_RUN(gcmd)
+
+        assert prompt_calls == ["p_end"]
+        assert gcmd.messages == [
+            ("info", "No lanes have been ejected and reinserted for hub calibration")]
+
+    def test_pending_lanes_without_suspension_is_refused(self, monkeypatch):
+        """A stale _pending_hub_calibration_lanes from a cancelled confirm step,
+        with no eject ever having run, must not start calibration."""
+        unit = ace_p1_unit("lane0")
+        prompt_calls = self._patched_prompt(monkeypatch)
+        unit._pending_hub_calibration_lanes = ["lane0"]
+        unit.calibrate_lane = Recorder(result=(True, "lane ok", 50.0))
+        gcmd = make_gcmd()
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_RUN(gcmd)
+
+        assert prompt_calls == ["p_end"]
+        assert gcmd.messages == [
+            ("info", "No lanes have been ejected and reinserted for hub calibration")]
+        assert unit.calibrate_lane.calls == []
+
+    def test_loaded_toolhead_cancels_the_calibration(self, monkeypatch):
+        unit = self._unit()
+        prompt_calls = self._patched_prompt(monkeypatch)
+        unit._hub_calibration_saved_lane_load_to_hub = {"lane0": True}
+        unit.lanes["lane0"].load_to_hub = False
+        unit.afc.current = "lane3"
+        gcmd = make_gcmd()
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_RUN(gcmd)
+
+        # The prompt closes so the user can unload; the wizard's state is
+        # cleared the same way Cancel clears it.
+        assert prompt_calls == ["p_end"]
+        assert unit.afc.error.AFC_error.calls == [(
+            ("lane3 is loaded to the toolhead, so hub calibration was canceled. Unload it, "
+             "then start the hub calibration again.",), {"pause": False, "gcmd": gcmd})]
+        assert unit.calibrate_lane.calls == []
+        assert unit.calibrate_bowden.calls == []
+        assert unit._pending_hub_calibration_lanes == []
+        assert unit._hub_calibration_saved_lane_load_to_hub == {}
+        assert unit.lanes["lane0"].load_to_hub is True
+
+    def test_direct_hub_lane_alone_dispatches_to_calibrate_bowden(self, monkeypatch):
+        unit = self._unit()
+        self._patched_prompt(monkeypatch)
+        lane = unit.lanes["lane0"]
+        lane.hub_obj = None
+        lane.is_direct_hub = lambda: True
+        gcmd = make_gcmd()
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_RUN(gcmd)
+
+        assert unit.calibrate_bowden.calls == [((lane, unit.calibration_step, 1.0, gcmd), {})]
+        assert unit.calibrate_lane.calls == []
+
+    def test_use_dist_hub_lane_alone_dispatches_to_calibrate_bowden(self, monkeypatch):
+        unit = self._unit()
+        self._patched_prompt(monkeypatch)
+        lane = unit.lanes["lane0"]
+        lane.hub_obj.use_dist_hub = True
+        gcmd = make_gcmd()
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_RUN(gcmd)
+
+        assert unit.calibrate_bowden.calls == [((lane, unit.calibration_step, 1.0, gcmd), {})]
+        assert unit.calibrate_lane.calls == []
+
+    def test_plain_hub_lane_dispatches_to_calibrate_lane(self, monkeypatch):
+        unit = self._unit()
+        self._patched_prompt(monkeypatch)
+        lane = unit.lanes["lane0"]
+        gcmd = make_gcmd()
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_RUN(gcmd)
+
+        assert unit.calibrate_lane.calls == [((lane, 1.0, gcmd), {})]
+        assert unit.calibrate_bowden.calls == []
+
+    def test_missing_lane_name_is_skipped_and_still_completes(self, monkeypatch):
+        unit = self._unit()
+        self._patched_prompt(monkeypatch)
+        unit._pending_hub_calibration_lanes = ["missing_lane"]
+        unit._hub_calibration_saved_lane_load_to_hub = {"missing_lane": False}
+        gcmd = make_gcmd()
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_RUN(gcmd)
+
+        assert unit.calibrate_lane.calls == []
+        assert unit.calibrate_bowden.calls == []
+        assert unit.afc.function._afc_cali_comp.calls == [
+            (("", "Hub Calibration", ""), {"gcmd": gcmd})]
+        assert unit._pending_hub_calibration_lanes == []
+        assert unit._hub_calibration_saved_lane_load_to_hub == {}
+
+    def test_failure_stops_processing_clears_wizard_state_and_reports(self, monkeypatch):
+        unit = self._unit(("lane0", "lane1"))
+        self._patched_prompt(monkeypatch)
+        lane0 = unit.lanes["lane0"]
+        unit.calibrate_lane = Recorder(result=(False, "boom", 12.5))
+        lane0.hub_obj.state = True
+        gcmd = make_gcmd()
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_RUN(gcmd)
+
+        # lane1 is never reached after lane0 fails.
+        assert unit.calibrate_lane.calls == [((lane0, 1.0, gcmd), {})]
+        assert unit._pending_hub_calibration_lanes == []
+        assert unit._hub_calibration_saved_lane_load_to_hub == {}
+        assert unit.afc.function._afc_cali_fail.calls == [
+            ((), {"cali": "lane0", "dis": 12.5, "reset_lane": True,
+                  "title": "Hub Calibration Failed", "fail_message": "boom", "gcmd": gcmd})]
+        assert unit.afc.function._afc_cali_comp.calls == []
+
+    def test_unexpected_raise_still_clears_wizard_state(self, monkeypatch):
+        """A try/finally around the loop clears state even on a raise, not just
+        the two `if not success` paths."""
+        unit = self._unit()
+        self._patched_prompt(monkeypatch)
+        unit.calibrate_lane = Recorder(raises=RuntimeError("boom"))
+
+        with pytest.raises(RuntimeError):
+            unit.cmd_AFC_ACE_CALIBRATE_HUB_RUN(make_gcmd())
+
+        assert unit._pending_hub_calibration_lanes == []
+        assert unit._hub_calibration_saved_lane_load_to_hub == {}
+
+    def test_reset_lane_true_when_hub_triggered_and_distance_nonzero(self, monkeypatch):
+        unit = self._unit()
+        self._patched_prompt(monkeypatch)
+        unit.lanes["lane0"].hub_obj.state = True
+        unit.calibrate_lane = Recorder(result=(False, "boom", 12.5))
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_RUN(make_gcmd())
+
+        assert unit.afc.function._afc_cali_fail.calls[0][1]["reset_lane"] is True
+
+    def test_reset_lane_false_when_distance_is_zero(self, monkeypatch):
+        unit = self._unit()
+        self._patched_prompt(monkeypatch)
+        unit.lanes["lane0"].hub_obj.state = True
+        unit.calibrate_lane = Recorder(result=(False, "boom", 0.0))
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_RUN(make_gcmd())
+
+        assert unit.afc.function._afc_cali_fail.calls[0][1]["reset_lane"] is False
+
+    def test_reset_lane_false_when_hub_obj_is_none(self, monkeypatch):
+        unit = self._unit()
+        self._patched_prompt(monkeypatch)
+        lane = unit.lanes["lane0"]
+        lane.hub_obj = None
+        lane.is_direct_hub = lambda: True
+        unit.calibrate_bowden = Recorder(result=(False, "boom", 12.5))
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_RUN(make_gcmd())
+
+        assert unit.afc.function._afc_cali_fail.calls[0][1]["reset_lane"] is False
+
+    def test_success_for_all_lanes_clears_wizard_state_and_reports_completion(self, monkeypatch):
+        unit = self._unit(("lane0", "lane1"))
+        self._patched_prompt(monkeypatch)
+        lane0, lane1 = unit.lanes["lane0"], unit.lanes["lane1"]
+        gcmd = make_gcmd()
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_RUN(gcmd)
+
+        assert unit.calibrate_lane.calls == [((lane0, 1.0, gcmd), {}),
+                                             ((lane1, 1.0, gcmd), {})]
+        assert unit._pending_hub_calibration_lanes == []
+        assert unit._hub_calibration_saved_lane_load_to_hub == {}
+        assert unit.afc.function._afc_cali_comp.calls == [
+            (("lane0, lane1", "Hub Calibration", ""), {"gcmd": gcmd})]
+        assert unit.afc.function._afc_cali_fail.calls == []
+
+
+class TestAfcACECmdCalibrateHubCancel:
+    def test_restores_load_to_hub_and_closes_the_prompt(self, monkeypatch):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True))
+        lane = unit.lanes["lane0"]
+        unit._hub_calibration_saved_lane_load_to_hub = {"lane0": True}
+        unit._pending_hub_calibration_lanes = ["lane0"]
+        lane.load_to_hub = False
+        calls: List[str] = []
+        monkeypatch.setattr(
+            "extras.AFC_ACE.AFCprompt",
+            lambda gcmd, logger: types.SimpleNamespace(p_end=lambda: calls.append("p_end")))
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_CANCEL(make_gcmd())
+
+        assert lane.load_to_hub is True
+        assert unit._hub_calibration_saved_lane_load_to_hub == {}
+        assert unit._pending_hub_calibration_lanes == []
+        assert calls == ["p_end"]
+
+    def test_noop_clear_still_closes_the_prompt(self, monkeypatch):
+        unit = ace_p1_unit("lane0")
+        calls: List[str] = []
+        monkeypatch.setattr(
+            "extras.AFC_ACE.AFCprompt",
+            lambda gcmd, logger: types.SimpleNamespace(p_end=lambda: calls.append("p_end")))
+
+        unit.cmd_AFC_ACE_CALIBRATE_HUB_CANCEL(make_gcmd())
+
+        assert calls == ["p_end"]
 
 
 class TestAfcACELogDelta:
@@ -4172,12 +5865,13 @@ class TestAfcACEUnitLoadLane:
         status = lane.status
         unit._ace.connected = False
 
-        assert unit.unit_load_lane(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit.unit_load_lane(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         assert lane.status == status
         assert unit.afc.save_vars.calls == []
         assert unit.afc.error.handle_lane_failure.calls == [
-            ((lane, "ACE not connected (/dev/ttyACM0)"), {"pause": False})]
+            ((lane, "ACE not connected (/dev/ttyACM0)"), {"pause": False, "gcmd": gcmd})]
         assert unit.logger.messages == []
         assert unit.afc.afcDeltaTime.messages == []
 
@@ -4187,7 +5881,8 @@ class TestAfcACEUnitLoadLane:
         AceP1Wire(unit, on_move=lambda method, params: setattr(
             lane.extruder_obj, "tool_start_state", True))
 
-        assert unit.unit_load_lane(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit.unit_load_lane(lane, lane.extruder_obj, gcmd=gcmd) is True
 
         assert lane.status == AFCLaneState.TOOL_LOADED
         assert unit.afc.save_vars.call_count == 1
@@ -4197,6 +5892,21 @@ class TestAfcACEUnitLoadLane:
             ("info", "ACE load: advancing tool_stn 72mm to nozzle for lane0")]
         assert unit.afc.afcDeltaTime.messages == [
             ("debug", "ACE load: tool_stn to nozzle"), ("debug", "ACE load transport complete")]
+
+
+    def test_load_to_gears_is_passed_through_and_skips_tool_stn(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True))
+        lane = unit.lanes["lane0"]
+        AceP1Wire(unit, on_move=lambda method, params: setattr(
+            lane.extruder_obj, "tool_start_state", True))
+
+        gcmd = make_gcmd()
+        assert unit.unit_load_lane(lane, lane.extruder_obj, load_to_gears=True, gcmd=gcmd) is True
+
+        assert lane.status == AFCLaneState.TOOL_LOADED
+        assert unit.afc.move_e_pos.calls == []
+        assert unit.logger.messages == [
+            ("debug", "ACE Ace_1: feed on slot 0 stopped at the toolhead sensor")]
 
 
 class TestAfcACEUnitUnloadLane:
@@ -4230,10 +5940,11 @@ class TestAfcACEUnitUnloadLane:
         extruder = lane.extruder_obj
         assert lane._load_state is True
 
-        assert unit.unit_unload_lane(lane, extruder) is True
+        gcmd = make_gcmd()
+        assert unit.unit_unload_lane(lane, extruder, gcmd=gcmd) is True
 
         assert unit.afc.move_e_pos.calls == self.MOVES
-        assert unit.afc.do_tool_cut_tip_form.calls == [((lane, extruder, None), {})]
+        assert unit.afc.do_tool_cut_tip_form.calls == [((lane, extruder), {"gcmd": gcmd})]
         assert wire.moves() == [self.UNWIND]
         assert lane.status == AFCLaneState.NONE
         assert lane.tool_loaded is False
@@ -4256,7 +5967,8 @@ class TestAfcACEUnitUnloadLane:
         unit, lane, wire = self._unit()
         unit.afc.post_unload_macro = "POST_UNLOAD"
 
-        assert unit.unit_unload_lane(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, gcmd=gcmd) is True
 
         assert unit.afc.gcode.run_script_from_command.calls == [(("POST_UNLOAD",), {})]
         assert unit.afc.afcDeltaTime.messages == self.RETRACT_DELTAS + [self.UNWOUND_DELTA]
@@ -4267,13 +5979,14 @@ class TestAfcACEUnitUnloadLane:
         unit, lane, wire = self._unit()
         wire.fail("unwind_filament", RuntimeError("jam"))
 
-        assert unit.unit_unload_lane(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         assert lane.status == AFCLaneState.TOOL_UNLOADING
         assert lane.tool_loaded is True
         assert unit.afc.spool.set_active_spool.calls == []
         assert unit.afc.error.handle_lane_failure.calls == [
-            ((lane, "ACE unwind failed for lane0: jam"), {"pause": False})]
+            ((lane, "ACE unwind failed for lane0: jam"), {"pause": False, "gcmd": gcmd})]
         # Only the lane's disable_buffer saved.
         assert unit.afc.save_vars.call_count == 1
         assert unit._operation_active is False
@@ -4287,7 +6000,8 @@ class TestAfcACEUnitUnloadLane:
         unit.afc.do_tool_cut_tip_form = Recorder(raises=RuntimeError("cut boom"))
 
         with pytest.raises(RuntimeError, match="cut boom"):
-            unit.unit_unload_lane(lane, lane.extruder_obj)
+            gcmd = make_gcmd()
+            unit.unit_unload_lane(lane, lane.extruder_obj, gcmd=gcmd)
 
         assert unit.afc.move_e_pos.calls == self.MOVES[:1]
         assert wire.moves() == []
@@ -4297,6 +6011,360 @@ class TestAfcACEUnitUnloadLane:
         assert unit.afc.afcDeltaTime.messages == []
         assert unit.logger.messages == []
         assert unit.afc.error.handle_lane_failure.calls == []
+        # The reactive assist started for the macro must still be torn down.
+        assert unit._reactive_assist_timer is None
+        assert unit._reactive_assist_state is None
+
+    def test_reactive_unwind_pulse_during_cut_tip_form_does_not_shorten_the_final_unwind(self):
+        """The reactive pulse mechanism itself still fires during tip forming,
+        but its net retract is no longer subtracted from the final unwind:
+        the hub's afc_unload_bowden_length is retracted in full regardless,
+        since factoring the reactive assist in there proved unreliable."""
+        unit, lane, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+
+        def fake_cut_tip_form(cur_lane, cur_extruder, gcmd):
+            # Simulate the macro retracting 30mm, with a poll firing partway
+            # through it, as the real reactor timer would while the macro's
+            # gcode moves take real wall-clock time to run.
+            unit.afc.function.get_extruder_pos.result = 70.0
+            unit._reactive_assist_poll(unit.afc.reactor.monotonic())
+        unit.afc.do_tool_cut_tip_form = Hook(fake_cut_tip_form)
+
+        gcmd = make_gcmd()
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, gcmd=gcmd) is True
+
+        # The reactive pulse during tip forming, then the final unwind for the
+        # hub's full afc_unload_bowden_length 900, unaffected by the pulse.
+        assert wire.moves() == [
+            ("unwind_filament", {"index": 0, "length": 30.0, "speed": 100.0, "mode": "normal"}),
+            ("unwind_filament", {"index": 0, "length": 900.0, "speed": 100.0, "mode": "normal"})]
+        assert unit.logger.messages == [
+            ("debug", f"ACE {unit.name}: reactive unwind pulse on slot 0: 30.0mm"),
+            # The reactive pulse's move is still reported busy when
+            # _ace_unload_inner waits for ready before its own unwind.
+            ("debug", "ACE: waiting for ready (status=busy, 0.0s/30s)")]
+
+    def test_reactive_feed_pulse_during_cut_tip_form_does_not_lengthen_the_final_unwind(self):
+        """Same as above for a net feed pulse: the final unwind still only
+        covers the hub's fixed distance, not lengthened to catch up."""
+        unit, lane, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+
+        def fake_cut_tip_form(cur_lane, cur_extruder, gcmd):
+            unit.afc.function.get_extruder_pos.result = 130.0
+            unit._reactive_assist_poll(unit.afc.reactor.monotonic())
+        unit.afc.do_tool_cut_tip_form = Hook(fake_cut_tip_form)
+
+        gcmd = make_gcmd()
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, gcmd=gcmd) is True
+
+        # hub's full afc_unload_bowden_length 900, unaffected by the 30mm fed out.
+        assert wire.moves() == [
+            ("feed_filament", {"index": 0, "length": 30.0, "speed": 100.0}),
+            ("unwind_filament", {"index": 0, "length": 900.0, "speed": 100.0, "mode": "normal"})]
+        assert unit.logger.messages == [
+            ("debug", f"ACE {unit.name}: reactive feed pulse on slot 0: 30.0mm"),
+            # Same busy-status race as the unwind-pulse test above: the feed
+            # pulse's move is still reported busy when _ace_unload_inner waits
+            # for ready before its own unwind.
+            ("debug", "ACE: waiting for ready (status=busy, 0.0s/30s)")]
+
+
+class TestAfcACEStartReactiveAssist:
+    def test_initializes_state_and_registers_timer(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True))
+        unit.afc.function.get_extruder_pos.result = 42.0
+
+        unit._start_reactive_assist(0)
+
+        assert unit._reactive_assist_state == {"slot": 0, "baseline": 42.0, "net_retract": 0.0}
+        assert unit._reactive_assist_timer is not None
+        assert unit._reactive_assist_timer.waketime == (
+            unit.afc.reactor.monotonic() + unit.reactive_unwind_poll_interval)
+        assert unit._reactive_assist_timer.callback == unit._reactive_assist_poll
+
+
+class TestAfcACEStopReactiveAssist:
+    def test_nothing_started_is_a_no_op(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True))
+
+        result = unit._stop_reactive_assist()
+
+        assert result == 0.0
+        assert unit._reactive_assist_timer is None
+        assert unit._reactive_assist_state is None
+
+    def test_unregisters_timer_and_clears_state(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True))
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        timer = unit._reactive_assist_timer
+        now = unit.afc.reactor.monotonic()
+        # Net 5mm retract pulse, so the returned total isn't just the 0.0 default.
+        unit.afc.function.get_extruder_pos.result = 95.0
+        unit._reactive_assist_poll(now)
+        assert unit.logger.messages == [
+            ("debug", f"ACE {unit.name}: reactive unwind pulse on slot 0: 5.0mm")]
+
+        result = unit._stop_reactive_assist()
+
+        assert result == 5.0
+        assert unit._reactive_assist_timer is None
+        assert unit._reactive_assist_state is None
+        assert timer not in unit.afc.reactor.timers
+
+
+class TestAfcACEReactiveAssistPoll:
+    @staticmethod
+    def _unit() -> Tuple[afcACE, AceP1Wire]:
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True))
+        wire = AceP1Wire(unit)
+        return unit, wire
+
+    def test_no_state_returns_never(self):
+        unit, wire = self._unit()
+
+        result = unit._reactive_assist_poll(unit.afc.reactor.monotonic())
+
+        assert result == unit.afc.reactor.NEVER
+        assert wire.moves() == []
+
+    def test_disconnected_ace_skips_poll_without_raising(self):
+        """Independent coverage of the `self._ace` operand of the connection
+        guard: a torn-down _ace must not reach the self._ace.unwind_filament/
+        feed_filament references below it, which would raise AttributeError."""
+        unit, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        now = unit.afc.reactor.monotonic()
+        # Past the unwind threshold, so a connected poll would move here.
+        unit.afc.function.get_extruder_pos.result = 90.0
+        unit._ace = None
+
+        result = unit._reactive_assist_poll(now)
+
+        assert result == now + unit.reactive_unwind_poll_interval
+        assert wire.moves() == []
+        assert unit._reactive_assist_state == {"slot": 0, "baseline": 100.0, "net_retract": 0.0}
+
+    def test_ace_not_connected_skips_poll(self):
+        """Independent coverage of the `self._ace.connected` operand: _ace
+        itself still exists here, unlike the test above."""
+        unit, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        now = unit.afc.reactor.monotonic()
+        unit.afc.function.get_extruder_pos.result = 90.0
+        unit._ace.connected = False
+
+        result = unit._reactive_assist_poll(now)
+
+        assert result == now + unit.reactive_unwind_poll_interval
+        assert wire.moves() == []
+        assert unit._reactive_assist_state == {"slot": 0, "baseline": 100.0, "net_retract": 0.0}
+
+    def test_within_both_thresholds_does_nothing_and_reschedules(self):
+        unit, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        now = unit.afc.reactor.monotonic()
+        # 4mm retract, under the default 5mm unwind threshold.
+        unit.afc.function.get_extruder_pos.result = 96.0
+
+        result = unit._reactive_assist_poll(now)
+
+        assert result == now + unit.reactive_unwind_poll_interval
+        assert wire.moves() == []
+        assert unit._reactive_assist_state == {"slot": 0, "baseline": 100.0, "net_retract": 0.0}
+
+    def test_net_retract_at_threshold_unwinds_and_rebases(self):
+        unit, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        now = unit.afc.reactor.monotonic()
+        # Exactly the default 5mm unwind threshold.
+        unit.afc.function.get_extruder_pos.result = 95.0
+
+        unit._reactive_assist_poll(now)
+
+        assert wire.moves() == [("unwind_filament",
+                                 {"index": 0, "length": 5.0, "speed": unit.retract_speed,
+                                  "mode": "normal"})]
+        assert unit._reactive_assist_state == {"slot": 0, "baseline": 95.0, "net_retract": 5.0}
+        assert unit.logger.messages == [
+            ("debug", f"ACE {unit.name}: reactive unwind pulse on slot 0: 5.0mm")]
+
+    def test_net_push_at_threshold_feeds_and_rebases(self):
+        unit, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        now = unit.afc.reactor.monotonic()
+        # Exactly the default 5mm feed threshold.
+        unit.afc.function.get_extruder_pos.result = 105.0
+
+        unit._reactive_assist_poll(now)
+
+        assert wire.moves() == [("feed_filament",
+                                 {"index": 0, "length": 5.0, "speed": unit.feed_speed})]
+        assert unit._reactive_assist_state == {"slot": 0, "baseline": 105.0, "net_retract": -5.0}
+        assert unit.logger.messages == [
+            ("debug", f"ACE {unit.name}: reactive feed pulse on slot 0: 5.0mm")]
+
+    def test_repeated_retract_pulses_each_rebase_from_the_last(self):
+        unit, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        now = unit.afc.reactor.monotonic()
+
+        unit.afc.function.get_extruder_pos.result = 93.0
+        unit._reactive_assist_poll(now)
+        unit.afc.function.get_extruder_pos.result = 85.0
+        unit._reactive_assist_poll(now)
+
+        assert unit._reactive_assist_state == {"slot": 0, "baseline": 85.0, "net_retract": 15.0}
+        assert [params["length"] for _m, params in wire.moves()] == [7.0, 8.0]
+        assert unit.logger.messages == [
+            ("debug", f"ACE {unit.name}: reactive unwind pulse on slot 0: 7.0mm"),
+            # The first pulse's move is still reported busy on the second
+            # poll's first status check, so it waits one retry before sending.
+            ("debug", "ACE: waiting for ready (status=busy, 0.0s/1s)"),
+            ("debug", f"ACE {unit.name}: reactive unwind pulse on slot 0: 8.0mm")]
+
+    def test_not_connected_skips_pulse_and_keeps_baseline_for_retry(self):
+        unit, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        now = unit.afc.reactor.monotonic()
+        unit._ace.connected = False
+        unit.afc.function.get_extruder_pos.result = 90.0
+
+        unit._reactive_assist_poll(now)
+
+        assert wire.moves() == []
+        assert unit._reactive_assist_state == {"slot": 0, "baseline": 100.0, "net_retract": 0.0}
+
+    def test_unwind_exception_logs_warning_and_keeps_baseline_for_retry(self):
+        unit, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        now = unit.afc.reactor.monotonic()
+        wire.fail("unwind_filament", RuntimeError("boom"))
+        unit.afc.function.get_extruder_pos.result = 90.0
+
+        unit._reactive_assist_poll(now)
+
+        assert unit._reactive_assist_state == {"slot": 0, "baseline": 100.0, "net_retract": 0.0}
+        assert unit.logger.messages == [
+            ("warning", f"ACE {unit.name}: reactive unwind pulse on slot 0 failed: boom")]
+
+    def test_feed_exception_logs_warning_and_keeps_baseline_for_retry(self):
+        unit, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        now = unit.afc.reactor.monotonic()
+        wire.fail("feed_filament", RuntimeError("boom"))
+        unit.afc.function.get_extruder_pos.result = 110.0
+
+        unit._reactive_assist_poll(now)
+
+        assert unit._reactive_assist_state == {"slot": 0, "baseline": 100.0, "net_retract": 0.0}
+        assert unit.logger.messages == [
+            ("warning", f"ACE {unit.name}: reactive feed pulse on slot 0 failed: boom")]
+
+
+class TestAfcACEReactivePulse:
+    @staticmethod
+    def _unit() -> Tuple[afcACE, AceP1Wire]:
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True))
+        wire = AceP1Wire(unit)
+        return unit, wire
+
+    def test_ace_never_ready_skips_the_move(self):
+        """Independent coverage of the `self._wait_for_ace_ready(...)` operand:
+        self._ace and self._ace.connected are both true here, unlike the
+        disconnected cases covered elsewhere, but the unit never reports ready
+        within the 1.0s pulse timeout."""
+        unit, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        state = unit._reactive_assist_state
+        unit._ace.set_reply("get_status", {"status": "busy"})
+
+        unit._reactive_pulse(0, 5.0, unit._ace.unwind_filament, unit.retract_speed,
+                             "unwind", state, 95.0, -5.0)
+
+        assert wire.moves() == []
+        assert state == {"slot": 0, "baseline": 100.0, "net_retract": 0.0}
+        assert unit.logger.messages == [
+            ("debug", "ACE: waiting for ready (status=busy, 0.0s/1s)"),
+            ("debug", "ACE: waiting for ready (status=busy, 0.5s/1s)"),
+            ("warning", "ACE: did not become ready within 1s, proceeding anyway")]
+
+    def test_missing_ace_skips_the_move(self):
+        """Independent coverage of the `self._ace` operand on its own."""
+        unit, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        state = unit._reactive_assist_state
+        move = unit._ace.unwind_filament
+        unit._ace = None
+
+        unit._reactive_pulse(0, 5.0, move, unit.retract_speed,
+                             "unwind", state, 95.0, -5.0)
+
+        assert wire.moves() == []
+        assert state == {"slot": 0, "baseline": 100.0, "net_retract": 0.0}
+        assert unit.logger.messages == []
+
+    def test_disconnected_ace_skips_the_move(self):
+        """Independent coverage of the `self._ace.connected` operand on its
+        own: `self._ace` itself is still set here."""
+        unit, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        state = unit._reactive_assist_state
+        unit._ace.connected = False
+
+        unit._reactive_pulse(0, 5.0, unit._ace.unwind_filament, unit.retract_speed,
+                             "unwind", state, 95.0, -5.0)
+
+        assert wire.moves() == []
+        assert state == {"slot": 0, "baseline": 100.0, "net_retract": 0.0}
+        assert unit.logger.messages == []
+
+    def test_stopped_assist_during_wait_skips_the_move(self):
+        unit, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        state = unit._reactive_assist_state
+        # The cut/tip-form macro this pulse belongs to already returned and
+        # stopped the assist while _wait_for_ace_ready was yielding; the
+        # pulse resumes with its own (now orphaned) state reference.
+        unit._stop_reactive_assist()
+
+        unit._reactive_pulse(0, 5.0, unit._ace.unwind_filament, unit.retract_speed,
+                             "unwind", state, 95.0, -5.0)
+
+        assert wire.moves() == []
+        assert unit.logger.messages == []
+        assert unit._reactive_assist_state is None
+
+    def test_current_assist_state_allows_the_move(self):
+        unit, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        state = unit._reactive_assist_state
+
+        unit._reactive_pulse(0, 5.0, unit._ace.unwind_filament, unit.retract_speed,
+                             "unwind", state, 95.0, -5.0)
+
+        assert wire.moves() == [("unwind_filament",
+                                 {"index": 0, "length": 5.0, "speed": unit.retract_speed,
+                                  "mode": "normal"})]
+        assert state == {"slot": 0, "baseline": 95.0, "net_retract": 5.0}
+        assert unit.logger.messages == [
+            ("debug", f"ACE {unit.name}: reactive unwind pulse on slot 0: 5.0mm")]
 
 
 class TestAfcACEAceLoadSequence:
@@ -4317,9 +6385,11 @@ class TestAfcACEAceLoadSequence:
             lane.extruder_obj.tool_start_state = True
         AceP1Wire(unit, on_move=on_move)
 
-        assert unit._ace_load_sequence(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit._ace_load_sequence(lane, lane.extruder_obj, gcmd=gcmd) is True
 
-        assert seen == [True]
+        # The load feed and the gear push.
+        assert seen == [True, True]
         assert unit._operation_active is False
         assert unit._prev_states_stale is True
         assert unit.logger.messages == [
@@ -4329,18 +6399,32 @@ class TestAfcACEAceLoadSequence:
             ("debug", "ACE load: tool_stn to nozzle"), ("debug", "ACE load transport complete")]
         assert unit.afc.error.handle_lane_failure.calls == []
 
+    def test_load_to_gears_is_passed_through_and_skips_tool_stn(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True))
+        lane = unit.lanes["lane0"]
+        AceP1Wire(unit, on_move=lambda method, params: setattr(
+            lane.extruder_obj, "tool_start_state", True))
+
+        gcmd = make_gcmd()
+        assert unit._ace_load_sequence(
+            lane, lane.extruder_obj, load_to_gears=True, gcmd=gcmd) is True
+
+        assert unit.afc.move_e_pos.calls == []
+        assert unit.afc.afcDeltaTime.messages == [("debug", "ACE load transport complete")]
+
     def test_a_failed_load_still_clears_flag(self):
         unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True), operation_active=True)
         lane = unit.lanes["lane0"]
         unit._prev_states_stale = False
         unit._ace.connected = False
 
-        assert unit._ace_load_sequence(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_load_sequence(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         assert unit._operation_active is False
         assert unit._prev_states_stale is True
         assert unit.afc.error.handle_lane_failure.calls == [
-            ((lane, "ACE not connected (/dev/ttyACM0)"), {"pause": False})]
+            ((lane, "ACE not connected (/dev/ttyACM0)"), {"pause": False, "gcmd": gcmd})]
         assert unit.logger.messages == []
         assert unit.afc.afcDeltaTime.messages == []
 
@@ -4365,6 +6449,8 @@ class TestAfcACEAceLoadInner:
     #: The timing lines of a load that reached the toolhead and moved on to the nozzle.
     DELTAS = [("debug", "ACE load: tool_stn to nozzle"),
               ("debug", "ACE load transport complete")]
+    #: The 20mm default load_gear_push into the gears, at the 25mm/s tool_load_speed.
+    PUSH = ("feed_filament", {"index": 3, "length": 20.0, "speed": 25.0})
 
     @staticmethod
     def _staged(**values: Any) -> Tuple[afcACE, Any]:
@@ -4419,12 +6505,13 @@ class TestAfcACEAceLoadInner:
         # Bail at the pre-feed check, right after the stop.
         lane.extruder_obj.tool_start_state = True
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         assert unit._ace.commands == [("get_status", {}), ("stop_feed_assist", {"index": 2})]
         assert unit._feed_assist_active == set()
         assert unit.afc.error.handle_lane_failure.calls == [
-            ((lane, self.PRE_FEED), {"pause": False})]
+            ((lane, self.PRE_FEED), {"pause": False, "gcmd": gcmd})]
         assert unit.logger.messages == []
         assert unit.afc.afcDeltaTime.messages == []
 
@@ -4433,12 +6520,13 @@ class TestAfcACEAceLoadInner:
         lane = unit.lanes["lane0"]
         lane.extruder_obj.tool_start_state = True
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         assert unit._ace.commands == []
         assert unit._feed_assist_active == {0}
         assert unit.afc.error.handle_lane_failure.calls == [
-            ((lane, self.PRE_FEED), {"pause": False})]
+            ((lane, self.PRE_FEED), {"pause": False, "gcmd": gcmd})]
         assert unit.logger.messages == []
         assert unit.afc.afcDeltaTime.messages == []
 
@@ -4446,11 +6534,12 @@ class TestAfcACEAceLoadInner:
         unit, lane = self._staged()
         unit._ace.connected = False
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         assert unit._ace.commands == []
         assert unit.afc.error.handle_lane_failure.calls == [
-            ((lane, "ACE not connected (/dev/ttyACM0)"), {"pause": False})]
+            ((lane, "ACE not connected (/dev/ttyACM0)"), {"pause": False, "gcmd": gcmd})]
         assert unit.logger.messages == []
         assert unit.afc.afcDeltaTime.messages == []
 
@@ -4460,14 +6549,15 @@ class TestAfcACEAceLoadInner:
         unit._hub_load_suppressed.add("lane0")
         lane.extruder_obj.tool_start_state = True
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         assert unit._ace.commands == []
         # The load already lifted the auto-reload hold before the check.
         assert unit._hub_load_suppressed == set()
         assert unit.afc.error.handle_lane_failure.calls == [
             ((lane, f"{self.PRE_FEED}\nOnce cleared, click resume to continue printing"),
-             {"pause": True})]
+             {"pause": True, "gcmd": gcmd})]
         assert unit.logger.messages == []
         assert unit.afc.afcDeltaTime.messages == []
 
@@ -4477,11 +6567,12 @@ class TestAfcACEAceLoadInner:
         lane.buffer_obj = types.SimpleNamespace(enable_advance_latch=Recorder())
         lane.extruder_obj.tool_start_state = True
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         assert lane.buffer_obj.enable_advance_latch.calls == [((), {})]
         assert unit.afc.error.handle_lane_failure.calls == [
-            ((lane, self.PRE_FEED), {"pause": False})]
+            ((lane, self.PRE_FEED), {"pause": False, "gcmd": gcmd})]
         assert unit.logger.messages == []
         assert unit.afc.afcDeltaTime.messages == []
 
@@ -4490,13 +6581,17 @@ class TestAfcACEAceLoadInner:
         lane = unit.lanes["lane0"]
         self._wire(unit, lane, sensor_on=1)
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
 
         # Unstaged: dist_hub 60 + bowden 900, less the 30mm slow approach,
         # which the sensor makes unnecessary; the feed stops at the sensor.
+        # Then the gear push alongside the extruder, and assist only after it.
         assert unit._ace.commands == [
             ("get_status", {}), self._feed(930.0, 100.0, slot=0),
             ("stop_feed_filament", {"index": 0}), ("get_status", {}),
+            ("get_status", {}), self._feed(20.0, 25.0, slot=0), ("get_status", {}),
+            ("get_status", {}), ("get_status", {}),
             ("get_status", {}), ("start_feed_assist", {"index": 0})]
         assert lane.loaded_to_hub is True
         assert unit._feed_assist_active == {0}
@@ -4513,7 +6608,8 @@ class TestAfcACEAceLoadInner:
         lane.extruder_obj.tool_stn = 0
         self._wire(unit, lane, sensor_on=1)
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
 
         # No start_feed_assist (nor its ready check) after the feed stopped at the sensor.
         assert unit._ace.commands == [
@@ -4527,17 +6623,34 @@ class TestAfcACEAceLoadInner:
             ("debug", "ACE Ace_1: feed on slot 0 stopped at the toolhead sensor")]
         assert unit.afc.error.handle_lane_failure.calls == []
 
+    def test_load_to_gears_skips_tool_stn_even_when_positive(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True))
+        lane = unit.lanes["lane0"]
+        self._wire(unit, lane, sensor_on=1)
+
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(
+            lane, lane.extruder_obj, load_to_gears=True, gcmd=gcmd) is True
+
+        assert unit.afc.move_e_pos.calls == []
+        assert unit.afc.afcDeltaTime.messages == [("debug", "ACE load transport complete")]
+        # No tool_stn advance line, even though tool_stn is positive.
+        assert unit.logger.messages == [
+            ("debug", "ACE Ace_1: feed on slot 0 stopped at the toolhead sensor")]
+        assert unit.afc.error.handle_lane_failure.calls == []
+
     def test_refused_feed_is_reported(self):
         unit = ace_p1_unit(LaneSpec("lane0", prep=True))
         lane = unit.lanes["lane0"]
         wire = AceP1Wire(unit)
         wire.fail("feed_filament", RuntimeError("FORBIDDEN"))
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         assert lane.loaded_to_hub is False
         assert unit.afc.error.handle_lane_failure.calls == [
-            ((lane, "ACE load feed error: FORBIDDEN"), {"pause": False})]
+            ((lane, "ACE load feed error: FORBIDDEN"), {"pause": False, "gcmd": gcmd})]
         assert unit.afc.afcDeltaTime.messages == []
         assert unit.logger.messages == []
 
@@ -4551,14 +6664,15 @@ class TestAfcACEAceLoadInner:
         lane = unit.lanes["lane0"]
         no_start = self.NO_START
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         feeds = [(m, p) for m, p in unit._ace.commands if m == "feed_filament"]
         # dist_hub 60 + bowden 900, sent once and resent three times.
         assert feeds == [self._feed(960.0, 100.0, slot=0)] * 4
         assert lane.loaded_to_hub is False
         assert unit.afc.error.handle_lane_failure.calls == [
-            ((lane, "ACE feed failed for lane0"), {"pause": False})]
+            ((lane, "ACE feed failed for lane0"), {"pause": False, "gcmd": gcmd})]
         assert unit.logger.messages == [
             no_start,
             ("info", "Feed retry 1/3 for lane0 (960mm)"), no_start,
@@ -4573,12 +6687,13 @@ class TestAfcACEAceLoadInner:
         lane = unit.lanes["lane0"]
         no_start = self.NO_START
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         feeds = [(m, p) for m, p in unit._ace.commands if m == "feed_filament"]
         assert feeds == [self._feed(930.0, 100.0, slot=0)] + [self._feed(960.0, 100.0, slot=0)] * 3
         assert unit.afc.error.handle_lane_failure.calls == [
-            ((lane, "ACE feed failed for lane0"), {"pause": False})]
+            ((lane, "ACE feed failed for lane0"), {"pause": False, "gcmd": gcmd})]
         assert unit.logger.messages == [
             no_start,
             ("info", "Feed retry 1/3 for lane0 (960mm)"), no_start,
@@ -4591,12 +6706,13 @@ class TestAfcACEAceLoadInner:
         wire = self._wire(unit, lane, sensor_on=None)
         wire.stall(*[True] * 4)
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         # The full 3900mm and its two resends, then the 100mm retry pulse.
         assert wire.moves() == [self._feed(3900.0, 80.0)] * 3 + [self._feed(100.0, 50.0)]
         assert unit.afc.error.handle_lane_failure.calls == [
-            ((lane, self.NO_SENSOR + self.STALL_HINT), {"pause": False})]
+            ((lane, self.NO_SENSOR + self.STALL_HINT), {"pause": False, "gcmd": gcmd})]
         resend = ("info", "ACE load: lane3 hit a feed error, feeding the remaining 3900mm again")
         assert unit.logger.messages == [
             self.STALL_LOG, resend, self.STALL_LOG, resend, self.STALL_LOG,
@@ -4607,11 +6723,12 @@ class TestAfcACEAceLoadInner:
         unit, lane = self._staged(load_approach_length=0)
         wire = self._wire(unit, lane, sensor_on=None)
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         assert wire.moves() == [self._feed(3900.0, 80.0), self._feed(100.0, 50.0)]
         assert unit.afc.error.handle_lane_failure.calls == [
-            ((lane, self.NO_SENSOR + self.BOWDEN_HINT), {"pause": False})]
+            ((lane, self.NO_SENSOR + self.BOWDEN_HINT), {"pause": False, "gcmd": gcmd})]
         assert unit.logger.messages == [self.PULSE_LOG]
         assert unit.afc.afcDeltaTime.messages == []
 
@@ -4619,9 +6736,10 @@ class TestAfcACEAceLoadInner:
         unit, lane = self._staged(load_approach_length=150, load_approach_speed=25)
         wire = self._wire(unit, lane, sensor_on=2)
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
 
-        assert wire.moves() == [self._feed(3750.0, 80.0), self._feed(150.0, 25.0)]
+        assert wire.moves() == [self._feed(3750.0, 80.0), self._feed(150.0, 25.0), self.PUSH]
         assert unit.logger.messages == [self.AT_SENSOR, self.TO_NOZZLE]
         assert unit.afc.afcDeltaTime.messages == self.DELTAS
         assert unit.afc.error.handle_lane_failure.calls == []
@@ -4630,9 +6748,10 @@ class TestAfcACEAceLoadInner:
         unit, lane = self._staged(load_approach_length=150, load_approach_speed=25)
         wire = self._wire(unit, lane, sensor_on=1)
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
 
-        assert wire.moves() == [self._feed(3750.0, 80.0)]
+        assert wire.moves() == [self._feed(3750.0, 80.0), self.PUSH]
         assert unit.logger.messages == [self.AT_SENSOR, self.TO_NOZZLE]
         assert unit.afc.afcDeltaTime.messages == self.DELTAS
         assert unit.afc.error.handle_lane_failure.calls == []
@@ -4643,10 +6762,11 @@ class TestAfcACEAceLoadInner:
         wire.stall(True, False)
         unit._ace.set_reply("get_feed_info", {"feed_info": [{}, {}, {}, {"length": 300.0}]})
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
 
         assert wire.moves() == [self._feed(3750.0, 80.0), self._feed(3450.0, 80.0),
-                                self._feed(150.0, 25.0)]
+                                self._feed(150.0, 25.0), self.PUSH]
         assert unit.logger.messages == [
             self.STALL_LOG,
             ("info", "ACE load: lane3 hit a feed error after 300mm, feeding the remaining "
@@ -4660,9 +6780,10 @@ class TestAfcACEAceLoadInner:
         wire = self._wire(unit, lane, sensor_on=2)
         wire.stall(True, False)
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
 
-        assert wire.moves() == [self._feed(3750.0, 80.0)] * 2
+        assert wire.moves() == [self._feed(3750.0, 80.0)] * 2 + [self.PUSH]
         assert unit.logger.messages == [
             self.STALL_LOG,
             ("info", "ACE load: lane3 hit a feed error, feeding the remaining 3750mm again"),
@@ -4676,14 +6797,15 @@ class TestAfcACEAceLoadInner:
         wire.stall(*[True] * 5)
         unit._ace.set_reply("get_feed_info", {"feed_info": [{}, {}, {}, {"length": 100.0}]})
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         # Two resends, each 100mm shorter, then the approach and one retry pulse.
         assert wire.moves() == [self._feed(3750.0, 80.0), self._feed(3650.0, 80.0),
                                 self._feed(3550.0, 80.0), self._feed(150.0, 25.0),
                                 self._feed(100.0, 25.0)]
         assert unit.afc.error.handle_lane_failure.calls == [
-            ((lane, self.NO_SENSOR + self.STALL_HINT), {"pause": False})]
+            ((lane, self.NO_SENSOR + self.STALL_HINT), {"pause": False, "gcmd": gcmd})]
         assert unit.logger.messages == [
             self.STALL_LOG,
             ("info", "ACE load: lane3 hit a feed error after 100mm, feeding the remaining "
@@ -4702,7 +6824,8 @@ class TestAfcACEAceLoadInner:
         wire.stall(True)
         unit._ace.set_reply("get_feed_info", {"feed_info": [{"length": 959.6}]})
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         feeds = [(m, p) for m, p in unit._ace.commands if m == "feed_filament"]
         # dist_hub 60 + bowden 900 = 960mm; the near-complete fed length (959.6mm)
@@ -4716,9 +6839,10 @@ class TestAfcACEAceLoadInner:
         unit, lane = self._staged(load_approach_length=0, load_retry_timeout=5.0)
         wire = self._wire(unit, lane, sensor_on=2)
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
 
-        assert wire.moves() == [self._feed(3900.0, 80.0), self._feed(100.0, 50.0)]
+        assert wire.moves() == [self._feed(3900.0, 80.0), self._feed(100.0, 50.0), self.PUSH]
         assert unit.logger.messages == [
             self.PULSE_LOG,
             self.AT_SENSOR,
@@ -4738,12 +6862,16 @@ class TestAfcACEAceLoadInner:
             return False
         unit._wait_for_feed_complete = fake_wait
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
 
+        # The stubbed wait never sees the unit go idle, so the gear push reports it too.
+        busy = ("debug", "ACE: waiting for ready (status=busy, 0.0s/30s)")
         assert unit.logger.messages == [
             ("info", "Feed error but sensor triggered, continuing"),
-            ("debug", "ACE: waiting for ready (status=busy, 0.0s/30s)"),
-            ("info", "ACE load: advancing tool_stn 72mm to nozzle for lane0")]
+            ("info", "ACE load: advancing tool_stn 72mm to nozzle for lane0"), busy,
+            ("warning", "ACE load: push into the extruder gears did not complete for lane0"),
+            busy]
         assert unit.afc.error.handle_lane_failure.calls == []
 
     def test_smart_load_retry_recovers_then_continues(self):
@@ -4758,7 +6886,8 @@ class TestAfcACEAceLoadInner:
             return True
         unit._smart_load_retry = fake_retry
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
 
         assert unit.afc.error.handle_lane_failure.calls == []
 
@@ -4776,11 +6905,141 @@ class TestAfcACEAceLoadInner:
             return original_feed(*args, **kwargs)
         unit._ace.feed_filament = wrapped
 
-        assert unit._ace_load_inner(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
 
-        assert len(calls) == 3
-        assert wire.moves() == [self._feed(3900.0, 80.0), self._feed(100.0, 50.0)]
+        # The main feed, the failed pulse, the pulse that reaches the sensor, the gear push.
+        assert len(calls) == 4
+        assert wire.moves() == [self._feed(3900.0, 80.0), self._feed(100.0, 50.0), self.PUSH]
+        assert unit.logger.messages == [
+            self.PULSE_LOG,
+            ("info", "Sensor not triggered after feed for lane3, retry pulse 2 (100mm)"),
+            self.AT_SENSOR,
+            ("info", "Sensor triggered on retry pulse 2 for lane3"),
+            self.TO_NOZZLE]
         assert unit.afc.error.handle_lane_failure.calls == []
+
+
+class TestAfcACEAdvanceToolStn:
+    @staticmethod
+    def _unit(**values: Any) -> Tuple[afcACE, Any, AceP1Wire, List[int]]:
+        """
+        lane3 (slot 3) at the toolhead sensor, with each extruder move noting how many
+        unit commands had been sent when it was queued.
+
+        :param values: [AFC_ACE] options
+        :return tuple: the unit, lane3, its wire and the command counts at each move
+        """
+        unit = ace_p1_unit(LaneSpec("lane3", slot=3, prep=True, load=True), values=values)
+        lane = unit.lanes["lane3"]
+        wire = AceP1Wire(unit)
+        sent_at_move: List[int] = []
+        record = unit.afc.move_e_pos
+
+        def move_e_pos(*args: Any, **kwargs: Any) -> None:
+            """
+            :param args: the move
+            :param kwargs: its keywords
+            """
+            sent_at_move.append(len(unit._ace.commands))
+            record(*args, **kwargs)
+        unit.afc.move_e_pos = move_e_pos
+        return unit, lane, wire, sent_at_move
+
+    def test_unit_pushes_alongside_the_extruder_at_its_speed(self):
+        unit, lane, wire, sent_at_move = self._unit()
+
+        unit._advance_tool_stn(lane, lane.extruder_obj, 3, 72.0)
+
+        assert unit._ace.commands[0] == ("get_status", {})
+        # The extruder move is queued after the ready check and before the feed.
+        assert sent_at_move == [1]
+        assert wire.moves() == [("feed_filament", {"index": 3, "length": 20.0, "speed": 25.0})]
+        assert unit.logger.messages == []
+
+    def test_extruder_moves_the_full_tool_stn(self):
+        unit, lane, _wire, _sent = self._unit()
+        record = Recorder()
+        unit.afc.move_e_pos = record
+
+        unit._advance_tool_stn(lane, lane.extruder_obj, 3, 72.0)
+
+        assert record.calls == [((72.0, 25.0, "tool stn"), {})]
+        assert unit.logger.messages == []
+
+    def test_push_is_capped_at_tool_stn(self):
+        unit, lane, wire, _sent = self._unit(load_gear_push=40)
+
+        unit._advance_tool_stn(lane, lane.extruder_obj, 3, 15.0)
+
+        assert wire.moves() == [("feed_filament", {"index": 3, "length": 15.0, "speed": 25.0})]
+        assert unit.logger.messages == []
+
+    def test_configured_push_length_is_fed(self):
+        unit, lane, wire, _sent = self._unit(load_gear_push=35)
+
+        unit._advance_tool_stn(lane, lane.extruder_obj, 3, 72.0)
+
+        assert wire.moves() == [("feed_filament", {"index": 3, "length": 35.0, "speed": 25.0})]
+        assert unit.logger.messages == []
+
+    def test_push_speed_is_capped_at_max_feed_speed(self):
+        unit, lane, wire, _sent = self._unit(max_feed_speed=60)
+        lane.extruder_obj.tool_load_speed = 90.0
+
+        unit._advance_tool_stn(lane, lane.extruder_obj, 3, 72.0)
+
+        assert wire.moves() == [("feed_filament", {"index": 3, "length": 20.0, "speed": 60.0})]
+        assert unit.logger.messages == []
+
+    def test_zero_push_leaves_tool_stn_to_the_extruder(self):
+        unit, lane, _wire, sent_at_move = self._unit(load_gear_push=0)
+
+        unit._advance_tool_stn(lane, lane.extruder_obj, 3, 72.0)
+
+        # No ready check and no feed: the unit is not spoken to at all.
+        assert unit._ace.commands == []
+        assert sent_at_move == [0]
+        assert unit.logger.messages == []
+
+    def test_push_under_a_millimetre_is_skipped(self):
+        unit, lane, _wire, sent_at_move = self._unit()
+
+        unit._advance_tool_stn(lane, lane.extruder_obj, 3, 0.9)
+
+        assert unit._ace.commands == []
+        assert sent_at_move == [0]
+
+    def test_lost_link_leaves_tool_stn_to_the_extruder(self):
+        unit, lane, _wire, _sent = self._unit()
+        record = Recorder()
+        unit.afc.move_e_pos = record
+        unit._ace = None
+
+        unit._advance_tool_stn(lane, lane.extruder_obj, 3, 72.0)
+
+        assert record.calls == [((72.0, 25.0, "tool stn"), {})]
+        assert unit.logger.messages == []
+
+    def test_failed_feed_is_logged_and_the_extruder_move_stands(self):
+        unit, lane, wire, sent_at_move = self._unit()
+        wire.fail("feed_filament", RuntimeError("serial boom"))
+
+        unit._advance_tool_stn(lane, lane.extruder_obj, 3, 72.0)
+
+        assert sent_at_move == [1]
+        assert unit.logger.messages == [
+            ("warning", "ACE load: push into the extruder gears failed for lane3: serial boom")]
+
+    def test_incomplete_push_is_logged(self):
+        unit, lane, _wire, _sent = self._unit()
+        unit._wait_for_feed_complete = Recorder(result=False)
+
+        unit._advance_tool_stn(lane, lane.extruder_obj, 3, 72.0)
+
+        assert unit._wait_for_feed_complete.calls == [((3, 20.0, 25.0), {})]
+        assert unit.logger.messages == [
+            ("warning", "ACE load: push into the extruder gears did not complete for lane3")]
 
 
 class TestAfcACELaneUnloading:
@@ -4789,7 +7048,8 @@ class TestAfcACELaneUnloading:
                            feed_assist_active=[0])
         lane = unit.lanes["lane0"]
 
-        unit.lane_unloading(lane)
+        gcmd = make_gcmd()
+        unit.lane_unloading(lane, gcmd=gcmd)
 
         assert lane.current_led_state == "unloading"
         assert unit.afc.function.afc_led.calls == [((lane.led_unloading, lane.led_index), {})]
@@ -4804,7 +7064,8 @@ class TestAfcACELaneUnloading:
         lane = unit.lanes["lane0"]
         unit._ace = AceP1BrokenLink("boom")
 
-        unit.lane_unloading(lane)
+        gcmd = make_gcmd()
+        unit.lane_unloading(lane, gcmd=gcmd)
 
         assert lane.current_led_state == "unloading"
         assert unit._operation_active is True
@@ -4847,7 +7108,8 @@ class TestAfcACEAceUnloadSequence:
         seen: List[bool] = []
         AceP1Wire(unit, on_move=lambda method, params: seen.append(unit._operation_active))
 
-        assert unit._ace_unload_sequence(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit._ace_unload_sequence(lane, lane.extruder_obj, gcmd=gcmd) is True
 
         assert seen == [True]
         assert unit._operation_active is False
@@ -4864,13 +7126,14 @@ class TestAfcACEAceUnloadSequence:
         unit._prev_states_stale = False
         AceP1Wire(unit).fail("unwind_filament", RuntimeError("jam"))
 
-        assert unit._ace_unload_sequence(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_unload_sequence(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         assert unit._operation_active is False
         assert unit._prev_states_stale is True
         assert unit.afc.afcDeltaTime.messages == self.RETRACT_DELTAS
         assert unit.afc.error.handle_lane_failure.calls == [
-            ((lane, "ACE unwind failed for lane0: jam"), {"pause": False})]
+            ((lane, "ACE unwind failed for lane0: jam"), {"pause": False, "gcmd": gcmd})]
         assert unit.logger.messages == []
 
 
@@ -4893,12 +7156,13 @@ class TestAfcACEAceUnloadInner:
         unit, lane, wire = self._unit()
         unit._ace.connected = False
 
-        assert unit._ace_unload_inner(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_unload_inner(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         assert unit._ace.commands == []
         assert unit.afc.move_e_pos.calls == []
         assert unit.afc.error.handle_lane_failure.calls == [
-            ((lane, "ACE not connected (/dev/ttyACM0)"), {"pause": False})]
+            ((lane, "ACE not connected (/dev/ttyACM0)"), {"pause": False, "gcmd": gcmd})]
         assert unit.afc.afcDeltaTime.messages == []
         assert unit.logger.messages == []
 
@@ -4907,7 +7171,8 @@ class TestAfcACEAceUnloadInner:
         # Cleared so the restaging is visible.
         lane.loaded_to_hub = False
 
-        assert unit._ace_unload_inner(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit._ace_unload_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
 
         assert wire.moves() == [self.UNWIND]
         assert lane.loaded_to_hub is True
@@ -4921,20 +7186,64 @@ class TestAfcACEAceUnloadInner:
         assert unit.afc.error.handle_lane_failure.calls == []
         assert unit.logger.messages == []
 
+    def test_hub_clear_move_dis_adds_margin_on_a_virtual_hub(self):
+        unit, lane, wire = self._unit()
+        lane.hub_obj.hub_clear_move_dis = 20.0
+        assert lane.hub_obj.is_virtual_pin() is True
+
+        gcmd = make_gcmd()
+        assert unit._ace_unload_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
+
+        assert wire.moves() == [
+            ("unwind_filament", {"index": 3, "length": 920.0, "speed": 100.0, "mode": "normal"})]
+        assert unit.logger.messages == []
+        assert unit.afc.afcDeltaTime.messages == [
+            ("debug", "ACE unload: retracting tool_stn_unload/2 (pre-unwind)"),
+            ("debug", "ACE unload: retracting tool_stn_unload (overlaps unwind)"),
+            ("debug", "ACE unwind complete")]
+
+    def test_hub_clear_move_dis_skipped_on_a_physical_hub(self):
+        """A physical hub's own sensor-triggered hub-clear move already
+        covers this, so adding it again here would overshoot."""
+        unit, lane, wire = self._unit()
+        lane.hub_obj.switch_pin = "PA5"
+        lane.hub_obj.hub_clear_move_dis = 20.0
+
+        gcmd = make_gcmd()
+        assert unit._ace_unload_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
+
+        assert wire.moves() == [self.UNWIND]
+        assert unit.logger.messages == []
+        assert unit.afc.afcDeltaTime.messages == [
+            ("debug", "ACE unload: retracting tool_stn_unload/2 (pre-unwind)"),
+            ("debug", "ACE unload: retracting tool_stn_unload (overlaps unwind)"),
+            ("debug", "ACE unwind complete")]
+
+    def test_no_hub_skips_margin_and_bowden(self):
+        unit, lane, wire = self._unit()
+        lane.hub_obj = None
+
+        gcmd = make_gcmd()
+        assert unit._ace_unload_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
+
+        assert wire.moves() == [
+            ("unwind_filament", {"index": 3, "length": 0.0, "speed": 100.0, "mode": "normal"})]
+
     def test_unwind_failure_returns_false(self):
         unit, lane, wire = self._unit()
         lane.extruder_obj.tool_stn_unload = 0
         lane.loaded_to_hub = False
         wire.fail("unwind_filament", RuntimeError("wind boom"))
 
-        assert unit._ace_unload_inner(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_unload_inner(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         assert lane.loaded_to_hub is False
         assert unit._hub_load_suppressed == set()
         assert unit.afc.move_e_pos.calls == []
         assert unit.afc.function.log_toolhead_pos.calls == []
         assert unit.afc.error.handle_lane_failure.calls == [
-            ((lane, "ACE unwind failed for lane3: wind boom"), {"pause": False})]
+            ((lane, "ACE unwind failed for lane3: wind boom"), {"pause": False, "gcmd": gcmd})]
         # No retract to time, and the unwind never completed.
         assert unit.afc.afcDeltaTime.messages == []
         assert unit.logger.messages == []
@@ -4943,7 +7252,8 @@ class TestAfcACEAceUnloadInner:
         unit, lane, wire = self._unit(feed_assist_active=[3])
         lane.extruder_obj.tool_stn_unload = 60.0
 
-        assert unit._ace_unload_inner(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit._ace_unload_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
 
         # Exactly two retracts: half of tool_stn_unload blocking, then all of it async.
         assert unit.afc.move_e_pos.calls == [
@@ -4985,7 +7295,8 @@ class TestAfcACEAceUnloadInner:
                 lane.extruder_obj.tool_start_state = False
         unit.afc.move_e_pos.func = retract
 
-        assert unit._ace_unload_inner(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit._ace_unload_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
 
         assert unit.afc.move_e_pos.calls == [
             ((-30.0, 25.0, "ACE STN unload"), {"wait_tool": True}),
@@ -5007,7 +7318,8 @@ class TestAfcACEAceUnloadInner:
         lane.extruder_obj.tool_start_state = True
         lane.loaded_to_hub = False
 
-        assert unit._ace_unload_inner(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_unload_inner(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         # The two unload retracts and the unwind, then a retract and an unwind per
         # attempt (tool_max_unload_attempts 4).
@@ -5020,7 +7332,7 @@ class TestAfcACEAceUnloadInner:
         assert unit.afc.error.handle_lane_failure.calls == [
             ((lane, "lane3 is still at extruder's toolhead sensor after the ACE unwind, so it "
                     "never left the toolhead.\nRun TOOL_UNLOAD LANE=lane3 again, or clear the "
-                    "toolhead by hand."), {"pause": False})]
+                    "toolhead by hand."), {"pause": False, "gcmd": gcmd})]
         assert ("debug", "ACE unwind complete") not in unit.afc.afcDeltaTime.messages
 
     def test_sensor_that_never_clears_pauses_during_a_print(self):
@@ -5029,7 +7341,8 @@ class TestAfcACEAceUnloadInner:
         lane.extruder_obj.tool_start_state = True
         lane.loaded_to_hub = False
 
-        assert unit._ace_unload_inner(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_unload_inner(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         assert lane.loaded_to_hub is False
         assert unit._hub_load_suppressed == set()
@@ -5037,7 +7350,7 @@ class TestAfcACEAceUnloadInner:
             ((lane, "lane3 is still at extruder's toolhead sensor after the ACE unwind, so it "
                     "never left the toolhead.\nRun TOOL_UNLOAD LANE=lane3 again, or clear the "
                     "toolhead by hand.\nOnce cleared, click resume to continue printing"),
-             {"pause": True})]
+             {"pause": True, "gcmd": gcmd})]
 
     def test_sensor_retry_without_tool_stn_unload_unwinds_again(self):
         unit, lane, wire = self._unit()
@@ -5050,7 +7363,8 @@ class TestAfcACEAceUnloadInner:
                 lane.extruder_obj.tool_start_state = False
         unit.printer.reactor.on_pause = clear
 
-        assert unit._ace_unload_inner(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit._ace_unload_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
 
         assert unit.afc.move_e_pos.calls == []
         assert wire.moves() == [self.UNWIND, self.UNWIND]
@@ -5068,7 +7382,8 @@ class TestAfcACEAceUnloadInner:
                 lane.buffer_obj.trailing_state = True
         unit.printer.reactor.on_pause = collapse
 
-        assert unit._ace_unload_inner(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit._ace_unload_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
 
         # One short step, then the full unwind; the buffer is never read as a
         # filament sensor after it.
@@ -5086,7 +7401,8 @@ class TestAfcACEAceUnloadInner:
         lane.extruder_obj.tool_stn_unload = 0
         lane.buffer_obj = types.SimpleNamespace(trailing_state=False, advance_state=False)
 
-        assert unit._ace_unload_inner(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_unload_inner(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         assert wire.moves() == [(
             "unwind_filament", {"index": 3, "length": 10.0, "speed": 100.0,
@@ -5096,7 +7412,7 @@ class TestAfcACEAceUnloadInner:
             ((lane, "Buffer did not collapse to trailing after 4 short ACE unwinds, so lane3 "
                     "may not be held by the extruder.\nCheck the toolhead, then run "
                     "TOOL_UNLOAD LANE=lane3 again. Raising tool_max_unload_attempts may "
-                    "help."), {"pause": False})]
+                    "help."), {"pause": False, "gcmd": gcmd})]
 
     def test_buffer_that_never_collapses_pauses_during_a_print(self):
         unit, lane, wire = self._unit(in_print=True)
@@ -5104,20 +7420,22 @@ class TestAfcACEAceUnloadInner:
         lane.extruder_obj.tool_stn_unload = 0
         lane.buffer_obj = types.SimpleNamespace(trailing_state=False, advance_state=False)
 
-        assert unit._ace_unload_inner(lane, lane.extruder_obj) is False
+        gcmd = make_gcmd()
+        assert unit._ace_unload_inner(lane, lane.extruder_obj, gcmd=gcmd) is False
 
         assert unit._hub_load_suppressed == set()
         assert unit.afc.error.handle_lane_failure.calls == [
             ((lane, "Buffer did not collapse to trailing after 4 short ACE unwinds, so lane3 "
                     "may not be held by the extruder.\nCheck the toolhead, then run "
                     "TOOL_UNLOAD LANE=lane3 again. Raising tool_max_unload_attempts may "
-                    "help.\nOnce cleared, click resume to continue printing"), {"pause": True})]
+                    "help.\nOnce cleared, click resume to continue printing"), {"pause": True, "gcmd": gcmd})]
 
     def test_no_retract_move_when_tool_stn_unload_zero_but_still_unwinds(self):
         unit, lane, wire = self._unit()
         lane.extruder_obj.tool_stn_unload = 0
 
-        assert unit._ace_unload_inner(lane, lane.extruder_obj) is True
+        gcmd = make_gcmd()
+        assert unit._ace_unload_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
 
         assert unit.afc.move_e_pos.calls == []
         assert wire.moves() == [self.UNWIND]
@@ -5158,6 +7476,7 @@ class TestAfcACECmdAFCACECalibrate:
             runout_buttun_state=0, runout_helper=types.SimpleNamespace(filament_present=False))
         lane.extruder_obj.fila_tool_start = sensor
         AceP1Wire(unit, on_move=lambda method, params: setattr(sensor, "runout_buttun_state", 1))
+        lane.loaded_to_hub = True
         gcmd = make_gcmd(LANE="lane0")
 
         unit.cmd_AFC_ACE_CALIBRATE(gcmd)
@@ -6657,6 +8976,23 @@ class TestAfcACECmdAFCACELaneReset:
         assert unit._ace.commands == []
         assert unit.printer.logger.messages == []
 
+    def test_lane_from_another_unit_is_rejected(self):
+        """Regression test: a lane that exists globally but belongs to a
+        different ACE unit must be rejected with the usage message, not
+        ejected/cleared here just because self.afc.lanes has it."""
+        unit = ace_p2_unit("lane1", operation_active=True)
+        other_unit_lane = unit.lanes["lane1"]
+        unit.afc.lanes["lane5"] = other_unit_lane
+        gcmd = make_gcmd(LANE="lane5")
+
+        unit.cmd_AFC_ACE_LANE_RESET(gcmd)
+
+        assert gcmd.messages == [("info", "Usage: AFC_ACE_LANE_RESET LANE=<lane_name>")]
+        # eject_lane never ran, so its operation flag is untouched.
+        assert unit._operation_active is True
+        assert unit._ace.commands == []
+        assert unit.printer.logger.messages == []
+
     def test_ejects_known_lane(self):
         unit = ace_p2_unit(LaneSpec("lane1", prep=True, load=True, values={"dist_hub": 100}),
                            operation_active=True)
@@ -6680,6 +9016,22 @@ class TestAfcACECmdAFCACELaneReset:
             ("info", "ACE eject lane1: unwinding 575mm (dist_hub=100mm)")]
 
 
+    def test_empty_slot_resets_the_lane_to_unloaded(self):
+        unit = ace_p2_unit(LaneSpec("lane1", status=AFCLaneState.LOADED,
+                                    values={"dist_hub": 100}),
+                           operation_active=True)
+        lane = unit.lanes["lane1"]
+        unit._ace.set_reply("get_status", {"status": "ready", "slots": [{"status": "empty"}]})
+        gcmd = make_gcmd(LANE="lane1")
+
+        unit.cmd_AFC_ACE_LANE_RESET(gcmd)
+
+        assert [c for c in unit._ace.commands if c[0] != "get_status"] == []
+        assert lane.status == AFCLaneState.NONE
+        assert unit._operation_active is False
+        assert gcmd.messages == [("info", "Lane lane1 reset")]
+
+
 class TestAfcACECmdAFCACEFeedAssist:
     _STOPPED = ("Feed assist stopped on slot 2, watchdog suppressed until assist is "
                 "started again")
@@ -6692,11 +9044,45 @@ class TestAfcACECmdAFCACEFeedAssist:
         """
         return ace_p2_unit("lane1", "lane2", "lane3", **kwargs)
 
-    def test_feed_assist_cmd_requires_enable(self):
+    def test_feed_assist_cmd_without_enable_reports_inactive_status(self):
         unit = self._unit()
         gcmd = make_gcmd(LANE="lane1")
 
-        with pytest.raises(AceGcmd.error, match=r"^ENABLE is required \(0 or 1\)$"):
+        unit.cmd_AFC_ACE_FEED_ASSIST(gcmd)
+
+        assert unit._assist_suppressed == set()
+        assert unit._feed_assist_active == set()
+        assert unit._ace.commands == []
+        assert gcmd.messages == [("info", "Feed assist inactive on slot 0")]
+        assert unit.printer.logger.messages == []
+
+    def test_feed_assist_cmd_without_enable_reports_active_status(self):
+        unit = self._unit(feed_assist_active=[1])
+        gcmd = make_gcmd(LANE="lane2")
+
+        unit.cmd_AFC_ACE_FEED_ASSIST(gcmd)
+
+        assert unit._feed_assist_active == {1}
+        assert unit._ace.commands == []
+        assert gcmd.messages == [("info", "Feed assist active on slot 1")]
+        assert unit.printer.logger.messages == []
+
+    def test_feed_assist_cmd_without_enable_reports_suppressed_status(self):
+        unit = self._unit()
+        unit._assist_suppressed.add(0)
+        gcmd = make_gcmd(LANE="lane1")
+
+        unit.cmd_AFC_ACE_FEED_ASSIST(gcmd)
+
+        assert unit._ace.commands == []
+        assert gcmd.messages == [("info", "Feed assist inactive on slot 0, suppressed")]
+        assert unit.printer.logger.messages == []
+
+    def test_feed_assist_cmd_without_enable_still_requires_lane_or_slot(self):
+        unit = self._unit()
+        gcmd = make_gcmd()
+
+        with pytest.raises(AceGcmd.error, match=r"^LANE or SLOT is required$"):
             unit.cmd_AFC_ACE_FEED_ASSIST(gcmd)
 
         assert unit._assist_suppressed == set()
@@ -7093,6 +9479,28 @@ class TestAfcACEStopFeedAssist:
             ("error", "Failed to stop feed assist slot 0: boom")]
 
 
+class TestAfcACEStopFeedAssistOverride:
+    def test_stops_assist_for_the_lanes_slot(self):
+        unit = ace_p2_unit("lane1", "lane2", feed_assist_active=[1])
+        lane = unit.lanes["lane2"]
+
+        unit.stop_feed_assist(lane)
+
+        assert unit._feed_assist_active == set()
+        assert unit._ace.commands == [("get_status", {}), ("stop_feed_assist", {"index": 1})]
+        assert unit.printer.logger.messages == []
+
+    def test_lane_without_active_assist_is_a_noop(self):
+        unit = ace_p2_unit("lane1", "lane2")
+        lane = unit.lanes["lane2"]
+
+        unit.stop_feed_assist(lane)
+
+        assert unit._feed_assist_active == set()
+        assert unit._ace.commands == []
+        assert unit.printer.logger.messages == []
+
+
 class TestAfcACEActiveAssistLane:
     def test_active_assist_lane_matches_section_name(self):
         unit = ace_p2_unit(LaneSpec("lane1", prep=True, tool_loaded=True))
@@ -7386,7 +9794,7 @@ class TestAfcACECheckStuck:
             ("ACE stuck spool detected on Ace_1: feed assist ran continuously for 5.0s "
              "(>= 4.0s threshold). The spool is likely tangled or jammed at the unit. "
              "Clear the snag, then resume. Run AFC_ACE_STUCK_SPOOL_DETECTION ENABLE=0 to "
-             "disable this check.",), {"pause": True})]
+             "disable this check.",), {"pause": True, "gcmd": "callback"})]
         assert unit.printer.logger.messages == []
 
     def test_already_tripped_does_not_re_defer(self):
@@ -7414,7 +9822,7 @@ class TestAfcACEHandleStuck:
             ("ACE stuck spool detected on Ace_1 lane lane1: feed assist ran continuously "
              "for 7.5s (>= 4.0s threshold). The spool is likely tangled or jammed at the "
              "unit. Clear the snag, then resume. Run AFC_ACE_STUCK_SPOOL_DETECTION ENABLE=0 "
-             "to disable this check.",), {"pause": True})]
+             "to disable this check.",), {"pause": True, "gcmd": "callback"})]
         assert unit.printer.gcode.run_script_from_command.calls == []
         assert unit.printer.logger.messages == []
 
@@ -7430,8 +9838,10 @@ class TestAfcACEHandleStuck:
                    "ENABLE=0 to disable this check.")
         assert unit._ace.commands == []
         # The AFC pause was tried first; when it raised, the console pause took over.
-        assert unit.printer.afc.error.AFC_error.calls == [((message,), {"pause": True})]
+        assert unit.printer.afc.error.AFC_error.calls == [
+            ((message,), {"pause": True, "gcmd": "callback"})]
         assert unit.printer.gcode.run_script_from_command.calls == [(("PAUSE",), {})]
+        assert unit.printer.gcode.run_script.calls == []
         assert unit.printer.logger.messages == [("error", message)]
 
     def test_unmapped_active_lane_is_named_but_not_stopped(self):
@@ -7447,7 +9857,7 @@ class TestAfcACEHandleStuck:
             ("ACE stuck spool detected on Ace_1 lane lane1: feed assist ran continuously "
              "for 5.0s (>= 4.0s threshold). The spool is likely tangled or jammed at the "
              "unit. Clear the snag, then resume. Run AFC_ACE_STUCK_SPOOL_DETECTION ENABLE=0 "
-             "to disable this check.",), {"pause": True})]
+             "to disable this check.",), {"pause": True, "gcmd": "callback"})]
         assert unit.printer.gcode.run_script_from_command.calls == []
         assert unit.printer.logger.messages == []
 
@@ -7463,7 +9873,7 @@ class TestAfcACEHandleStuck:
             ("ACE stuck spool detected on Ace_1 lane lane1: feed assist ran continuously "
              "for 7.5s (>= 4.0s threshold). The spool is likely tangled or jammed at the "
              "unit. Clear the snag, then resume. Run AFC_ACE_STUCK_SPOOL_DETECTION ENABLE=0 "
-             "to disable this check.",), {"pause": True})]
+             "to disable this check.",), {"pause": True, "gcmd": "callback"})]
 
 
 class TestAfcACECmdAFCACEStuckSpoolDetection:
@@ -7927,9 +10337,67 @@ class TestAfcACEWaitForFeedComplete:
             {"status": "ready", "slot_status": "feed_error"}]})
 
         assert unit._wait_for_feed_complete(0, 1.0, 100.0) is False
+        assert unit._last_move_error == "feed_error"
         assert unit.printer.logger.messages == [
+            ("warning", "ACE Ace_1: slot 0 reported feed_error"),
             ("debug", "ACE wait: slot 0 never reported motion after feed/unwind command, "
                       "motor may not have started")]
+
+    def test_short_move_with_a_departure_error_then_clean_polls_fails(self):
+        unit = ace_p2_unit(values={"feed_departure_timeout": 0.5})
+        # A 40mm retract: the first departure poll catches the rollback error,
+        # every later poll reads idle and clean.
+        unit._ace.set_reply("get_status", self._frame("rollback_error"), self._frame())
+
+        assert unit._wait_for_feed_complete(3, 40.0, 100.0) is False
+        assert unit._last_move_error == "rollback_error"
+        assert unit.printer.logger.messages == [
+            ("warning", "ACE Ace_1: slot 3 reported rollback_error"),
+            ("debug", "ACE wait: slot 3 never reported motion after feed/unwind command, "
+                      "motor may not have started")]
+
+    def test_short_move_error_on_the_final_check_is_recorded(self):
+        unit = ace_p2_unit(values={"feed_departure_timeout": 0.5})
+        # Three clean departure polls, then the error only on the final check.
+        unit._ace.set_reply("get_status", self._frame(), self._frame(), self._frame(),
+                            self._frame("rollback_error"))
+
+        assert unit._wait_for_feed_complete(3, 40.0, 100.0) is False
+        assert unit._last_move_error == "rollback_error"
+        assert unit.printer.logger.messages == [
+            ("warning", "ACE Ace_1: slot 3 reported rollback_error"),
+            ("debug", "ACE wait: slot 3 never reported motion after feed/unwind command, "
+                      "motor may not have started")]
+
+    def test_short_retract_with_a_departure_error_is_not_completed(self):
+        unit = ace_p2_unit(values={"feed_departure_timeout": 0.5})
+        unit._ace.set_reply("get_status", self._frame("rollback_error"), self._frame())
+
+        assert unit._retract_completed(3, 40.0) is False
+        assert unit.printer.logger.messages == [
+            ("warning", "ACE Ace_1: slot 3 reported rollback_error"),
+            ("debug", "ACE wait: slot 3 never reported motion after feed/unwind command, "
+                      "motor may not have started")]
+
+    def test_clean_short_retract_is_completed(self):
+        unit = ace_p2_unit(values={"feed_departure_timeout": 0.5})
+        unit._ace.set_reply("get_status", self._frame())
+
+        assert unit._retract_completed(3, 40.0) is True
+        assert unit._last_move_error is None
+        assert unit.printer.logger.messages == [
+            ("debug", "ACE wait: slot 3 short move (40mm) completed before motion was "
+                      "observed, treating as done")]
+
+    def test_departure_error_on_a_move_that_then_runs_is_recorded(self):
+        unit = ace_p2_unit()
+        unit._ace.set_reply("get_status", self._frame("rollback_error"),
+                            self._frame("feeding", busy=True), self._frame(), self._frame())
+
+        assert unit._wait_for_feed_complete(3, 100.0, 100.0) is True
+        assert unit._last_move_error == "rollback_error"
+        assert unit.printer.logger.messages == [
+            ("warning", "ACE Ace_1: slot 3 reported rollback_error")]
 
     def test_short_move_moving_at_the_last_poll_is_a_no_start(self):
         unit = ace_p2_unit(values={"feed_departure_timeout": 0.5})
@@ -8158,9 +10626,24 @@ class TestAfcACECalibrateHubInner:
         assert unit._ace.commands == []
         assert unit.printer.logger.messages == []
 
+    def test_staged_lane_rejected(self):
+        unit = self._unit()
+        lane = unit.lanes["lane1"]
+        lane.loaded_to_hub = True
+        wire = AceP2Wire(unit)
+
+        assert unit._calibrate_hub_inner(lane) == (
+            False, "lane1 is staged at the hub, eject it first with LANE_UNLOAD LANE=lane1 "
+                   "so dist_hub is measured from where the unit grips the filament", 0)
+        assert wire.moves() == []
+        assert lane.dist_hub == 10.0
+        assert unit.printer.afc.function.ConfigRewrite.calls == []
+        assert unit.printer.logger.messages == []
+
     def test_success_first_step(self):
         unit = self._unit()
         lane = unit.lanes["lane1"]
+        assert lane.loaded_to_hub is False
 
         def trip_hub(method: str, params: Dict[str, Any]) -> None:
             """The first feed reaches the hub switch."""
@@ -8171,9 +10654,8 @@ class TestAfcACECalibrateHubInner:
 
         assert result == (True, "dist_hub calibration: 50.0mm (was 10.0mm)", 50.0)
         assert lane.dist_hub == 50.0
-        # A 50mm trigger leaves nothing to retract.
-        assert wire.moves() == [("feed_filament", {"index": 0, "length": 50.0,
-                                                   "speed": 100.0})]
+        # hub_clear_move_dis defaults to 0, so a successful run retracts nothing.
+        assert wire.moves() == [("feed_filament", {"index": 0, "length": 50.0, "speed": 100.0})]
         assert unit.printer.afc.function.ConfigRewrite.calls == [
             (("AFC_lane lane1", "dist_hub", 50.0, "\n dist_hub: New: 50.0 Old: 10.0"), {})]
         assert unit.printer.logger.messages == [
@@ -8181,7 +10663,7 @@ class TestAfcACECalibrateHubInner:
             ("info", "ACE hub calibrate: coarse trigger at 50.0mm"),
             ("info", "ACE hub calibrate: trigger at 50.0mm")]
 
-    def test_trigger_after_two_steps_retracts_past_the_hub(self):
+    def test_trigger_after_two_steps_sums_the_distance(self):
         unit = self._unit(values={"calibration_step": 60.0})
         lane = unit.lanes["lane1"]
 
@@ -8198,16 +10680,171 @@ class TestAfcACECalibrateHubInner:
         assert lane.dist_hub == 120.0
         assert unit.printer.afc.function.ConfigRewrite.calls == [
             (("AFC_lane lane1", "dist_hub", 120.0, "\n dist_hub: New: 120.0 Old: 10.0"), {})]
-        # Back off 50mm short of the trigger point.
+        # hub_clear_move_dis defaults to 0, so a successful run retracts nothing.
         assert wire.moves() == [
             ("feed_filament", {"index": 0, "length": 60.0, "speed": 100.0}),
-            ("feed_filament", {"index": 0, "length": 60.0, "speed": 100.0}),
-            ("unwind_filament", {"index": 0, "length": 70.0, "speed": 100.0,
-                                 "mode": "normal"})]
+            ("feed_filament", {"index": 0, "length": 60.0, "speed": 100.0})]
         assert unit.printer.logger.messages == [
             ("raw", "Calibrating dist_hub for lane1 (max 4000mm in 60.0mm steps)"),
             ("info", "ACE hub calibrate: coarse trigger at 120.0mm"),
             ("info", "ACE hub calibrate: trigger at 120.0mm")]
+
+    def test_repeat_failed_run_measures_from_the_same_start(self):
+        # A refusal (new_dist <= 0) fully retracts back to the start, unlike a
+        # success, so a repeat run measures the same trigger distance again.
+        unit = self._unit(values={"calibration_step": 60.0})
+        lane = unit.lanes["lane1"]
+        lane.hub_obj.hub_clear_move_dis = 120.0
+        tip = [0.0]
+
+        def track_tip(method: str, params: Dict[str, Any]) -> None:
+            """
+            Move the tip with each feed and unwind; the hub switch sits 120mm
+            from where the tip starts.
+
+            :param method: the move
+            :param params: its params
+            """
+            sign = 1 if method == "feed_filament" else -1
+            tip[0] += sign * params["length"]
+            lane.hub_obj.state = tip[0] >= 120.0
+        AceP2Wire(unit, on_move=track_tip)
+
+        expected_msg = ("Hub sensor triggered at 120.0mm, which is not past the hub's "
+                       "hub_clear_move_dis of 120.0mm. dist_hub was not changed.")
+        first = unit._calibrate_hub_inner(lane)
+        second = unit._calibrate_hub_inner(lane)
+
+        assert first == (False, expected_msg, 120.0)
+        assert second == (False, expected_msg, 120.0)
+        assert tip == [0.0]
+        assert lane.dist_hub == 10.0
+        assert lane.hub_obj.state is False
+
+    def test_stage_initial_dist_is_subtracted_before_the_margin(self):
+        # stage_initial_dist is dead travel taking up gripping slack, so it
+        # comes off the measured distance before hub_clear_move_dis does.
+        unit = self._unit(values={"calibration_step": 60.0})
+        unit.stage_initial_dist = 20.0
+        lane = unit.lanes["lane1"]
+        lane.hub_obj.hub_clear_move_dis = 10.0
+
+        def trip_hub(method: str, params: Dict[str, Any]) -> None:
+            """The second feed reaches the hub."""
+            if len(wire.moves()) == 2:
+                lane.hub_obj.state = True
+        wire = AceP2Wire(unit, on_move=trip_hub)
+
+        result = unit._calibrate_hub_inner(lane)
+
+        # Measured 120mm, less stage_initial_dist 20mm, less margin 10mm = 90mm.
+        assert result == (True, "dist_hub calibration: 90.0mm, hub sensor at 100.0mm less "
+                                "10.0mm hub_clear_move_dis (was 10.0mm)", 90.0)
+        assert lane.dist_hub == 90.0
+        assert unit.printer.afc.function.ConfigRewrite.calls == [
+            (("AFC_lane lane1", "dist_hub", 90.0, "\n dist_hub: New: 90.0 Old: 10.0"), {})]
+        # Success retracts only the 10mm margin.
+        assert wire.moves()[-1] == ("unwind_filament", {"index": 0, "length": 10.0,
+                                                        "speed": 100.0, "mode": "normal"})
+        assert unit.printer.logger.messages == [
+            ("raw", "Calibrating dist_hub for lane1 (max 4000mm in 60.0mm steps)"),
+            ("info", "ACE hub calibrate: coarse trigger at 120.0mm"),
+            ("info", "ACE hub calibrate: trigger at 120.0mm")]
+
+    def test_stage_initial_dist_past_the_measurement_clamps_to_zero(self):
+        # max(distance - stage_initial_dist, 0.0) never goes negative.
+        unit = self._unit(values={"calibration_step": 60.0})
+        unit.stage_initial_dist = 500.0
+        lane = unit.lanes["lane1"]
+
+        def trip_hub(method: str, params: Dict[str, Any]) -> None:
+            """The first feed reaches the hub."""
+            lane.hub_obj.state = True
+        AceP2Wire(unit, on_move=trip_hub)
+
+        result = unit._calibrate_hub_inner(lane)
+
+        assert result == (False, "Hub sensor triggered at 0.0mm, which is not past the hub's "
+                                 "hub_clear_move_dis of 0.0mm. dist_hub was not changed.", 0.0)
+        assert lane.dist_hub == 10.0
+        assert unit.printer.afc.function.ConfigRewrite.calls == []
+        assert unit.printer.logger.messages == [
+            ("raw", "Calibrating dist_hub for lane1 (max 4000mm in 60.0mm steps)"),
+            ("info", "ACE hub calibrate: coarse trigger at 60.0mm"),
+            ("info", "ACE hub calibrate: trigger at 60.0mm")]
+
+    def test_unconfirmed_refusal_retract_returns_the_fed_distance(self):
+        # A clamped 0mm measurement would hide the Reset button, so the fed
+        # distance comes back while filament may still sit at the hub.
+        unit = self._unit(values={"calibration_step": 60.0})
+        unit.stage_initial_dist = 500.0
+        lane = unit.lanes["lane1"]
+
+        def trip_hub(method: str, params: Dict[str, Any]) -> None:
+            """The first feed reaches the hub."""
+            lane.hub_obj.state = True
+        AceP2Wire(unit, on_move=trip_hub)
+        unit._ace.unwind_filament = Recorder(raises=RuntimeError("unwind boom"))
+
+        result = unit._calibrate_hub_inner(lane)
+
+        assert result == (False, "Hub sensor triggered at 0.0mm, which is not past the hub's "
+                                 "hub_clear_move_dis of 0.0mm. dist_hub was not changed.", 60.0)
+        assert lane.dist_hub == 10.0
+        assert unit.printer.afc.function.ConfigRewrite.calls == []
+        assert unit.printer.logger.messages == [
+            ("raw", "Calibrating dist_hub for lane1 (max 4000mm in 60.0mm steps)"),
+            ("info", "ACE hub calibrate: coarse trigger at 60.0mm"),
+            ("info", "ACE hub calibrate: trigger at 60.0mm"),
+            ("error", "ACE hub calibrate: retract failed: unwind boom")]
+
+    def test_refusal_retract_with_a_slot_error_returns_the_fed_distance(self):
+        unit = self._unit(values={"calibration_step": 60.0})
+        unit.stage_initial_dist = 500.0
+        lane = unit.lanes["lane1"]
+
+        def trip_hub(method: str, params: Dict[str, Any]) -> None:
+            """The first feed reaches the hub."""
+            lane.hub_obj.state = True
+        wire = AceP2Wire(unit, on_move=trip_hub)
+        feed_complete = unit._wait_for_feed_complete
+
+        def wait(slot: int, length: float, speed: float, *args: Any, **kwargs: Any) -> bool:
+            """The unwind reaches idle but the slot reported an error during it."""
+            done = feed_complete(slot, length, speed, *args, **kwargs)
+            if wire.moves()[-1][0] == "unwind_filament":
+                unit._last_move_error = "rollback_error"
+            return done
+        unit._wait_for_feed_complete = wait
+
+        result = unit._calibrate_hub_inner(lane)
+
+        assert result == (False, "Hub sensor triggered at 0.0mm, which is not past the hub's "
+                                 "hub_clear_move_dis of 0.0mm. dist_hub was not changed.", 60.0)
+        assert lane.dist_hub == 10.0
+
+    def test_refusal_retract_failure_is_logged(self):
+        unit = self._unit(values={"calibration_step": 60.0})
+        lane = unit.lanes["lane1"]
+        lane.hub_obj.hub_clear_move_dis = 120.0
+
+        def trip_hub(method: str, params: Dict[str, Any]) -> None:
+            """The second feed reaches the hub, leaving nothing past the margin."""
+            if len(wire.moves()) == 2:
+                lane.hub_obj.state = True
+        wire = AceP2Wire(unit, on_move=trip_hub)
+        unit._ace.unwind_filament = Recorder(raises=RuntimeError("unwind boom"))
+
+        result = unit._calibrate_hub_inner(lane)
+
+        assert result == (False, "Hub sensor triggered at 120.0mm, which is not past the hub's "
+                                 "hub_clear_move_dis of 120.0mm. dist_hub was not changed.", 120.0)
+        assert unit.printer.afc.function.ConfigRewrite.calls == []
+        assert unit.printer.logger.messages == [
+            ("raw", "Calibrating dist_hub for lane1 (max 4000mm in 60.0mm steps)"),
+            ("info", "ACE hub calibrate: coarse trigger at 120.0mm"),
+            ("info", "ACE hub calibrate: trigger at 120.0mm"),
+            ("error", "ACE hub calibrate: retract failed: unwind boom")]
 
     def test_no_trigger_fails(self):
         unit = self._unit(values={"calibration_step": 4000.0})
@@ -8260,12 +10897,15 @@ class TestAfcACECalibrateHubInner:
             ("raw", "Calibrating dist_hub for lane1 (max 4000mm in 4000.0mm steps)"),
             ("error", "ACE hub calibrate: retract failed: unwind boom")]
 
-    def test_triggered_retract_failure_is_still_a_success(self):
+    def test_triggered_retract_failure_reports_the_hub_as_still_occupied(self):
+        """A margin retract that fails leaves dist_hub unsaved, and the caller
+        learns the hub switch may still be occupied."""
         unit = self._unit(values={"calibration_step": 60.0})
         lane = unit.lanes["lane1"]
+        lane.hub_obj.hub_clear_move_dis = 40.0
 
         def trip_hub(method: str, params: Dict[str, Any]) -> None:
-            """The second feed reaches the hub, leaving 70mm to retract."""
+            """The second feed reaches the hub, leaving 40mm margin to retract."""
             if len(wire.moves()) == 2:
                 lane.hub_obj.state = True
         wire = AceP2Wire(unit, on_move=trip_hub)
@@ -8273,12 +10913,185 @@ class TestAfcACECalibrateHubInner:
 
         result = unit._calibrate_hub_inner(lane)
 
-        assert result == (True, "dist_hub calibration: 120.0mm (was 10.0mm)", 120.0)
+        assert result == (False, "Measured dist_hub 80.0mm (now 10.0mm), but the hub sensor "
+                                 "is still triggered after the 40.0mm retract, so it was not "
+                                 "saved. Clear the hub before calibrating another lane.", 80.0)
+        assert lane.dist_hub == 10.0
+        assert unit.printer.afc.function.ConfigRewrite.calls == []
         assert unit.printer.logger.messages == [
             ("raw", "Calibrating dist_hub for lane1 (max 4000mm in 60.0mm steps)"),
             ("info", "ACE hub calibrate: coarse trigger at 120.0mm"),
             ("info", "ACE hub calibrate: trigger at 120.0mm"),
             ("error", "ACE hub calibrate: retract failed: unwind boom")]
+
+    def test_triggered_retract_incomplete_without_raising_also_fails(self):
+        """_wait_for_feed_complete can return False with no exception (e.g. a
+        timeout), which must be treated the same as a raised retract failure."""
+        unit = self._unit(values={"calibration_step": 60.0})
+        lane = unit.lanes["lane1"]
+        lane.hub_obj.hub_clear_move_dis = 40.0
+
+        def trip_hub(method: str, params: Dict[str, Any]) -> None:
+            if len(wire.moves()) == 2:
+                lane.hub_obj.state = True
+        wire = AceP2Wire(unit, on_move=trip_hub)
+        unit._wait_for_feed_complete = Recorder(result=False)
+
+        result = unit._calibrate_hub_inner(lane)
+
+        assert result == (False, "Measured dist_hub 80.0mm (now 10.0mm), but the hub sensor "
+                                 "is still triggered after the 40.0mm retract, so it was not "
+                                 "saved. Clear the hub before calibrating another lane.", 80.0)
+        assert lane.dist_hub == 10.0
+        assert unit.printer.afc.function.ConfigRewrite.calls == []
+
+
+    def test_margin_retract_with_a_slot_error_also_fails(self):
+        unit = self._unit(values={"calibration_step": 60.0})
+        lane = unit.lanes["lane1"]
+        lane.hub_obj.hub_clear_move_dis = 40.0
+
+        def trip_hub(method: str, params: Dict[str, Any]) -> None:
+            if len(wire.moves()) == 2:
+                lane.hub_obj.state = True
+        wire = AceP2Wire(unit, on_move=trip_hub)
+        feed_complete = unit._wait_for_feed_complete
+
+        def wait(slot: int, length: float, speed: float, *args: Any, **kwargs: Any) -> bool:
+            """The unwind reaches idle but the slot reported an error during it."""
+            done = feed_complete(slot, length, speed, *args, **kwargs)
+            if wire.moves()[-1][0] == "unwind_filament":
+                unit._last_move_error = "rollback_error"
+            return done
+        unit._wait_for_feed_complete = wait
+
+        result = unit._calibrate_hub_inner(lane)
+
+        assert result == (False, "Measured dist_hub 80.0mm (now 10.0mm), but the hub sensor "
+                                 "is still triggered after the 40.0mm retract, so it was not "
+                                 "saved. Clear the hub before calibrating another lane.", 80.0)
+        assert lane.dist_hub == 10.0
+        assert unit.printer.afc.function.ConfigRewrite.calls == []
+
+class TestAfcACECalibrateHubInnerClearMove:
+    @staticmethod
+    def _unit(margin: float, **kwargs: Any) -> afcACE:
+        """
+        :param margin: the hub's hub_clear_move_dis
+        :param kwargs: make_ace_unit keywords
+        :return afcACE: a unit whose lane1 (dist_hub 10) sits on a hub with a
+            real switch pin and that margin
+        """
+        printer = make_ace_printer()
+        printer.add_hub("hub1", switch_pin="PA1", hub_clear_move_dis=margin)
+        return ace_p2_unit(LaneSpec("lane1", values={"hub": "hub1", "dist_hub": 10}),
+                           printer=printer, **kwargs)
+
+    @staticmethod
+    def _trip_hub_on_move(unit: afcACE, moves: int) -> AceP2Wire:
+        """
+        :param unit: unit whose lane1 hub trips
+        :param moves: the feed count (already recorded when the hook runs) that reaches the hub
+        :return AceP2Wire: the wire recording the moves
+        """
+        lane = unit.lanes["lane1"]
+
+        def trip_hub(method: str, params: Dict[str, Any]) -> None:
+            """The given feed reaches the hub switch."""
+            if len(wire.moves()) == moves:
+                lane.hub_obj.state = True
+        wire = AceP2Wire(unit, on_move=trip_hub)
+        return wire
+
+    def test_margin_is_taken_off_the_stored_dist_hub(self):
+        unit = self._unit(40.0, values={"calibration_step": 60.0})
+        lane = unit.lanes["lane1"]
+        wire = self._trip_hub_on_move(unit, 2)
+
+        result = unit._calibrate_hub_inner(lane)
+
+        # Hub trips after 2 x 60mm = 120mm; 120 - 40 = 80 is stored.
+        assert result == (True, "dist_hub calibration: 80.0mm, hub sensor at 120.0mm less "
+                                "40.0mm hub_clear_move_dis (was 10.0mm)", 80.0)
+        assert lane.dist_hub == 80.0
+        assert unit.printer.afc.function.ConfigRewrite.calls == [
+            (("AFC_lane lane1", "dist_hub", 80.0, "\n dist_hub: New: 80.0 Old: 10.0"), {})]
+        # Success retracts only the margin, not the full measured distance.
+        assert wire.moves()[-1] == ("unwind_filament", {"index": 0, "length": 40.0,
+                                                        "speed": 100.0, "mode": "normal"})
+        assert unit.printer.logger.messages == [
+            ("raw", "Calibrating dist_hub for lane1 (max 4000mm in 60.0mm steps)"),
+            ("info", "ACE hub calibrate: coarse trigger at 120.0mm"),
+            ("info", "ACE hub calibrate: trigger at 120.0mm")]
+
+    def test_failed_config_write_still_clears_the_hub_first(self):
+        unit = self._unit(40.0, values={"calibration_step": 60.0})
+        lane = unit.lanes["lane1"]
+        wire = self._trip_hub_on_move(unit, 2)
+        unit.printer.afc.function.ConfigRewrite = Recorder(raises=RuntimeError("write boom"))
+
+        with pytest.raises(RuntimeError, match="write boom"):
+            unit._calibrate_hub_inner(lane)
+
+        assert wire.moves()[-1] == ("unwind_filament", {"index": 0, "length": 40.0,
+                                                        "speed": 100.0, "mode": "normal"})
+        assert lane.dist_hub == 10.0
+        assert unit.printer.logger.messages == [
+            ("raw", "Calibrating dist_hub for lane1 (max 4000mm in 60.0mm steps)"),
+            ("info", "ACE hub calibrate: coarse trigger at 120.0mm"),
+            ("info", "ACE hub calibrate: trigger at 120.0mm")]
+
+    def test_margin_equal_to_the_measurement_is_refused(self):
+        unit = self._unit(120.0, values={"calibration_step": 60.0})
+        lane = unit.lanes["lane1"]
+        wire = self._trip_hub_on_move(unit, 2)
+
+        result = unit._calibrate_hub_inner(lane)
+
+        assert result == (False, "Hub sensor triggered at 120.0mm, which is not past the hub's "
+                                 "hub_clear_move_dis of 120.0mm. dist_hub was not changed.", 120.0)
+        assert lane.dist_hub == 10.0
+        assert unit.printer.afc.function.ConfigRewrite.calls == []
+        # A refusal retracts the whole measured distance, back to the start.
+        assert wire.moves()[-1] == ("unwind_filament", {"index": 0, "length": 120.0,
+                                                        "speed": 100.0, "mode": "normal"})
+        assert unit.printer.logger.messages == [
+            ("raw", "Calibrating dist_hub for lane1 (max 4000mm in 60.0mm steps)"),
+            ("info", "ACE hub calibrate: coarse trigger at 120.0mm"),
+            ("info", "ACE hub calibrate: trigger at 120.0mm")]
+
+    def test_margin_just_under_the_measurement_is_stored(self):
+        unit = self._unit(119.5, values={"calibration_step": 60.0})
+        lane = unit.lanes["lane1"]
+        wire = self._trip_hub_on_move(unit, 2)
+
+        result = unit._calibrate_hub_inner(lane)
+
+        assert result == (True, "dist_hub calibration: 0.5mm, hub sensor at 120.0mm less "
+                                "119.5mm hub_clear_move_dis (was 10.0mm)", 0.5)
+        assert lane.dist_hub == 0.5
+        assert unit.printer.afc.function.ConfigRewrite.calls == [
+            (("AFC_lane lane1", "dist_hub", 0.5, "\n dist_hub: New: 0.5 Old: 10.0"), {})]
+        # Success retracts only the 119.5mm margin, not the full 120mm measured.
+        assert wire.moves()[-1] == ("unwind_filament", {"index": 0, "length": 119.5,
+                                                        "speed": 100.0, "mode": "normal"})
+        assert unit.printer.logger.messages == [
+            ("raw", "Calibrating dist_hub for lane1 (max 4000mm in 60.0mm steps)"),
+            ("info", "ACE hub calibrate: coarse trigger at 120.0mm"),
+            ("info", "ACE hub calibrate: trigger at 120.0mm")]
+
+    def test_margin_that_rounds_to_zero_is_refused(self):
+        unit = self._unit(119.999, values={"calibration_step": 60.0})
+        lane = unit.lanes["lane1"]
+        self._trip_hub_on_move(unit, 2)
+
+        result = unit._calibrate_hub_inner(lane)
+
+        assert result == (False, "Hub sensor triggered at 120.0mm, which is not past the hub's "
+                                 "hub_clear_move_dis of 119.999mm. dist_hub was not changed.",
+                          120.0)
+        assert lane.dist_hub == 10.0
+        assert unit.printer.afc.function.ConfigRewrite.calls == []
 
 
 class TestAfcACESyncInventory:
@@ -8507,14 +11320,17 @@ class TestAfcACERefreshSlotInventory:
 
 
 class TestAfcACEClearSlotInventory:
-    def test_clears_fields_and_drops_uid(self):
+    def test_clears_fields_and_drops_identity(self):
+        """Regression test: rfid and sku must go too, not just uid, or a
+        removed spool's identity can linger and still read as loaded."""
         unit = ace_p2_unit(inventory={1: {"material": "PLA", "color": [1, 2, 3], "uid": "AA",
-                                          "sku": "S"}})
+                                          "sku": "S", "rfid": 2, "brand": "Acme"}})
 
         unit._clear_slot_inventory(1)
 
-        # Only the identity fields go; the rest of the cache stays.
-        assert unit._slot_inventory[1] == {"material": "", "color": [0, 0, 0], "sku": "S"}
+        # material/color are reset, uid/rfid/sku are dropped entirely, and
+        # brand, the rest of the cache, stays.
+        assert unit._slot_inventory[1] == {"material": "", "color": [0, 0, 0], "brand": "Acme"}
         assert unit.printer.logger.messages == []
 
     def test_out_of_range_noop(self):
@@ -8566,16 +11382,17 @@ class TestAfcACESharedRfidAmbiguous:
 
 class TestAfcACESyncSlotLoadedState:
     def test_disconnected_noop(self):
-        unit = ace_p2_unit(LaneSpec("lane1", prep=True), connection=None)
+        unit = ace_p2_unit(LaneSpec("lane1", prep=True), connection=None,
+                           inventory={0: {"status": "empty"}})
 
         unit._sync_slot_loaded_state()
 
-        # An empty inventory would have cleared prep had the sync run.
+        # The empty slot would have cleared prep had the sync run.
         assert unit.lanes["lane1"].prep_state is True
         assert unit.printer.logger.messages == []
 
     def test_down_link_noop(self):
-        unit = ace_p2_unit(LaneSpec("lane1", prep=True))
+        unit = ace_p2_unit(LaneSpec("lane1", prep=True), inventory={0: {"status": "empty"}})
         unit._ace.connected = False
 
         unit._sync_slot_loaded_state()
@@ -8628,6 +11445,15 @@ class TestAfcACESyncSlotLoadedState:
         # The virtual hub reads clear again: the lane is not in the tool.
         assert lane._load_state is False
         assert unit.printer.logger.messages == []
+
+    def test_unread_slot_status_keeps_the_saved_state(self):
+        unit = ace_p2_unit(LaneSpec("lane1", prep=True, load=True))
+        lane = unit.lanes["lane1"]
+
+        unit._sync_slot_loaded_state()
+
+        assert lane.prep_state is True
+        assert lane.loaded_to_hub is True
 
     def test_slot_beyond_unit_capacity_is_skipped(self):
         unit = ace_p2_unit(LaneSpec("lane1", prep=True), inventory={0: {"status": "empty"}})
@@ -9424,6 +12250,9 @@ class TestACEConnectionDisconnect:
         conn._pending[5] = pending
         conn._pending_cmd[5] = 1
         conn._async_ids.append(6)
+        conn._quiet_async_ids.add(6)
+        conn._quiet_request_methods[6] = "get_status"
+        conn._quiet_last_payload["get_status"] = {"result": 1}
         conn._read_buffer = b"\xff\xaa"
         conn._fd_handle = ("fd", 3)
         conn._resolved_port = "/dev/ttyACM0"
@@ -9443,6 +12272,8 @@ class TestACEConnectionDisconnect:
         # A waiting request wakes with no reply.
         assert (pending.done, pending.result) == (True, None)
         assert (conn._pending, conn._pending_cmd, list(conn._async_ids)) == ({}, {}, [])
+        assert (conn._quiet_async_ids, conn._quiet_request_methods,
+               conn._quiet_last_payload) == (set(), {}, {})
         assert conn._read_buffer == b""
         assert afc_ace_module._ACE_CLAIMED_PORTS == set()
         assert conn._logger.messages == [("info", "ACE serial disconnected")]
@@ -9900,6 +12731,68 @@ class TestACEConnectionSendCommandAsync:
             ("info", "ACE serial disconnected"),
             ("info", "ACE scheduling reconnect in 5s (next backoff: 8s)")]
 
+    def test_quiet_true_skips_tx_log(self):
+        """Covers quiet's True branch: the TX debug line must not fire."""
+        conn = ace_p2_connection()
+
+        conn.send_command_async("get_status", quiet=True)
+
+        assert list(conn._async_ids) == [0]
+        assert conn._logger.messages == []
+
+    def test_quiet_true_records_quiet_async_id(self):
+        conn = ace_p2_connection()
+
+        conn.send_command_async("get_status", quiet=True)
+
+        assert conn._quiet_async_ids == {0}
+
+    def test_quiet_false_does_not_record_quiet_async_id(self):
+        """Covers quiet's False branch, independent of the True case above."""
+        conn = ace_p2_connection()
+
+        conn.send_command_async("get_status", quiet=False)
+
+        assert conn._quiet_async_ids == set()
+
+    def test_debug_true_logs_tx_even_when_quiet(self):
+        """debug=True must override quiet's TX suppression too."""
+        conn = ace_p2_connection()
+        conn._debug = True
+
+        conn.send_command_async("get_status", quiet=True)
+
+        assert conn._logger.messages == [
+            ("debug", "ACE TX (async): {'id': 0, 'method': 'get_status'}")]
+
+    def test_evicts_quiet_metadata_for_id_dropped_by_full_deque(self):
+        """When _async_ids is full, the id it drops must leave the quiet maps too."""
+        conn = ace_p2_connection()
+        for request_id in range(conn._async_ids.maxlen):
+            conn._async_ids.append(request_id)
+        conn._quiet_async_ids.add(0)
+        conn._quiet_request_methods[0] = "get_status"
+        conn._next_request_id = conn._async_ids.maxlen
+
+        conn.send_command_async("get_temp", quiet=True)
+
+        assert 0 not in conn._quiet_async_ids
+        assert 0 not in conn._quiet_request_methods
+        assert conn._quiet_async_ids == {conn._async_ids.maxlen}
+        assert conn._quiet_request_methods == {conn._async_ids.maxlen: "get_temp"}
+
+    def test_does_not_evict_quiet_metadata_when_deque_not_full(self):
+        """No eviction should happen before _async_ids reaches its maxlen."""
+        conn = ace_p2_connection()
+        conn._quiet_async_ids.add(0)
+        conn._quiet_request_methods[0] = "get_status"
+        conn._next_request_id = 1
+
+        conn.send_command_async("get_temp", quiet=True)
+
+        assert conn._quiet_async_ids == {0, 1}
+        assert conn._quiet_request_methods == {0: "get_status", 1: "get_temp"}
+
 
 class TestACEConnectionStartHeartbeat:
     def test_start_registers_once(self):
@@ -9949,6 +12842,9 @@ class TestACEConnectionStopHeartbeat:
 
 class TestACEConnectionHeartbeatTick:
     def test_tick_sends_and_reschedules(self):
+        """The routine heartbeat get_status poll is sent quiet=True, so it
+        must not spam a TX debug line every HEARTBEAT_INTERVAL (GH report:
+        ACE continuously logs to AFC.log)."""
         conn = ace_p2_connection()
         conn._last_rx_time = 95.0
 
@@ -9956,8 +12852,8 @@ class TestACEConnectionHeartbeatTick:
         assert [f[4:-3] for f in conn._serial.frames] == [b'{"id":0,"method":"get_status"}']
         # The health check ran too.
         assert conn._last_supervision_check == 100.0
-        assert conn._logger.messages == [
-            ("debug", "ACE TX (async): {'id': 0, 'method': 'get_status'}")]
+        assert conn._logger.messages == []
+        assert conn._quiet_async_ids == {0}
 
     def test_tick_reconnects_on_silence(self):
         conn = ace_p2_connection(reconnect_enabled=True)
@@ -10289,6 +13185,141 @@ class TestACEConnectionParseFrames:
             ("warning", "ACE frame: JSON parse error: Expecting value: line 1 column 1 "
                         "(char 0)")]
 
+    def test_quiet_async_id_first_reply_logs_and_caches(self):
+        """The first reply to a quiet=True request has nothing to compare
+        against yet, so it must log (and cache its payload for next time)."""
+        conn = ace_p2_connection()
+        conn._async_ids.append(1)
+        conn._quiet_async_ids.add(1)
+        conn._quiet_request_methods[1] = "get_status"
+        conn._read_buffer = self._frame(b'{"id":1,"result":1}')
+
+        conn._parse_frames()
+
+        assert conn._logger.messages == [("debug", "ACE RX: {'id': 1, 'result': 1}")]
+        assert conn._quiet_last_payload == {"get_status": {"result": 1}}
+
+    def test_quiet_async_id_unchanged_payload_skips_rx_log(self):
+        """A reply whose payload matches the last one logged for that method
+        must be skipped (GH report: ACE continuously logs to AFC.log)."""
+        conn = ace_p2_connection()
+        conn._quiet_last_payload["get_status"] = {"result": 1}
+        conn._async_ids.append(1)
+        conn._quiet_async_ids.add(1)
+        conn._quiet_request_methods[1] = "get_status"
+        conn._read_buffer = self._frame(b'{"id":1,"result":1}')
+
+        conn._parse_frames()
+
+        assert conn._logger.messages == []
+
+    def test_quiet_async_id_changed_payload_logs_and_updates_cache(self):
+        """A reply whose payload differs from the last one logged for that
+        method must log, and the cache must advance to the new value."""
+        conn = ace_p2_connection()
+        conn._quiet_last_payload["get_status"] = {"result": 1}
+        conn._async_ids.append(1)
+        conn._quiet_async_ids.add(1)
+        conn._quiet_request_methods[1] = "get_status"
+        conn._read_buffer = self._frame(b'{"id":1,"result":2}')
+
+        conn._parse_frames()
+
+        assert conn._logger.messages == [("debug", "ACE RX: {'id': 1, 'result': 2}")]
+        assert conn._quiet_last_payload == {"get_status": {"result": 2}}
+
+    def test_get_temp_reply_never_logs_even_when_changed(self):
+        """get_temp's reading drifts continuously, so even a changed payload
+        must stay suppressed (it's in _NEVER_LOG_QUIET_METHODS)."""
+        conn = ace_p2_connection()
+        conn._quiet_last_payload["get_temp"] = {"result": 99}
+        conn._async_ids.append(1)
+        conn._quiet_async_ids.add(1)
+        conn._quiet_request_methods[1] = "get_temp"
+        conn._read_buffer = self._frame(b'{"id":1,"result":2}')
+
+        conn._parse_frames()
+
+        assert conn._logger.messages == []
+        # The cache is left untouched since the reply was never evaluated against it.
+        assert conn._quiet_last_payload == {"get_temp": {"result": 99}}
+
+    def test_debug_true_logs_get_temp_reply(self):
+        """debug=True must override every quiet suppression, including
+        _NEVER_LOG_QUIET_METHODS."""
+        conn = ace_p2_connection()
+        conn._debug = True
+        conn._quiet_last_payload["get_temp"] = {"result": 99}
+        conn._async_ids.append(1)
+        conn._quiet_async_ids.add(1)
+        conn._quiet_request_methods[1] = "get_temp"
+        conn._read_buffer = self._frame(b'{"id":1,"result":2}')
+
+        conn._parse_frames()
+
+        assert conn._logger.messages == [("debug", "ACE RX: {'id': 1, 'result': 2}")]
+
+    def test_get_status_reply_with_only_noisy_fields_changed_skips_rx_log(self):
+        """get_status embeds temp/humidity, which drift on their own; a reply
+        that only differs in those fields must still be skipped."""
+        conn = ace_p2_connection()
+        conn._quiet_last_payload["get_status"] = {"result": {"status": "ready"}}
+        conn._async_ids.append(1)
+        conn._quiet_async_ids.add(1)
+        conn._quiet_request_methods[1] = "get_status"
+        conn._read_buffer = self._frame(
+            b'{"id":1,"result":{"status":"ready","temp":27,"humidity":33}}')
+
+        conn._parse_frames()
+
+        assert conn._logger.messages == []
+
+    def test_get_status_reply_with_real_change_logs_despite_noisy_fields(self):
+        """A genuine status change must still log (and update the cache)
+        even though temp/humidity also changed in the same reply."""
+        conn = ace_p2_connection()
+        conn._quiet_last_payload["get_status"] = {"result": {"status": "ready"}}
+        conn._async_ids.append(1)
+        conn._quiet_async_ids.add(1)
+        conn._quiet_request_methods[1] = "get_status"
+        conn._read_buffer = self._frame(
+            b'{"id":1,"result":{"status":"busy","temp":27,"humidity":33}}')
+
+        conn._parse_frames()
+
+        assert conn._logger.messages == [(
+            "debug",
+            "ACE RX: {'id': 1, 'result': {'status': 'busy', 'temp': 27, 'humidity': 33}}")]
+        # Cached with the noisy fields already stripped, same as the compared value.
+        assert conn._quiet_last_payload == {"get_status": {"result": {"status": "busy"}}}
+
+    def test_quiet_reply_with_non_dict_result_is_compared_as_is(self):
+        """Covers the isinstance(result, dict) check's False branch: a quiet
+        method whose result isn't a dict (nothing to strip) is still
+        compared and cached normally."""
+        conn = ace_p2_connection()
+        conn._quiet_last_payload["get_status"] = {"result": 1}
+        conn._async_ids.append(1)
+        conn._quiet_async_ids.add(1)
+        conn._quiet_request_methods[1] = "get_status"
+        conn._read_buffer = self._frame(b'{"id":1,"result":1}')
+
+        conn._parse_frames()
+
+        assert conn._logger.messages == []
+
+    def test_non_quiet_id_still_logs_rx(self):
+        """Covers the quiet-id check's False branch independently: a reply
+        whose id isn't in _quiet_async_ids still logs normally."""
+        conn = ace_p2_connection()
+        conn._async_ids.append(1)
+        conn._quiet_async_ids.add(99)
+        conn._read_buffer = self._frame(b'{"id":1,"result":1}')
+
+        conn._parse_frames()
+
+        assert conn._logger.messages == [("debug", "ACE RX: {'id': 1, 'result': 1}")]
+
 
 class TestACEConnectionResponseMatchesPending:
     def test_base_always_true(self):
@@ -10338,6 +13369,29 @@ class TestACEConnectionHandleResponse:
         assert conn._unsolicited_timestamps == []
         assert list(conn._async_ids) == [8]
         assert conn._logger.messages == []
+
+    def test_matched_async_id_discards_quiet_id(self):
+        """A matched async reply must clear its id from _quiet_async_ids too,
+        or a lost reply's id would linger there forever."""
+        conn = ace_p2_connection()
+        conn._async_ids.extend([9])
+        conn._quiet_async_ids.add(9)
+
+        conn._handle_response({"id": 9, "result": 2})
+
+        assert conn._quiet_async_ids == set()
+
+    def test_matched_async_id_discards_quiet_method(self):
+        """A matched async reply must also clear its id from
+        _quiet_request_methods, or a lost reply's id would linger forever."""
+        conn = ace_p2_connection()
+        conn._async_ids.extend([9])
+        conn._quiet_async_ids.add(9)
+        conn._quiet_request_methods[9] = "get_status"
+
+        conn._handle_response({"id": 9, "result": 2})
+
+        assert conn._quiet_request_methods == {}
 
     def test_unknown_id_counted_and_logged(self):
         conn = ace_p2_connection()

@@ -22,6 +22,9 @@ from extras.AFC_lane import AFCLane, AFCMoveWarning, SpeedMode
 from tests.test_AFC import _make_afc
 from tests.test_AFC_lane import _make_afc_lane
 
+# The command context the tests pass where the unit only hands it on
+GCMD = MagicMock(name="gcmd")
+
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -88,10 +91,12 @@ def _make_real_spool():
     """Build a real AFCSpool via its actual __init__, for tests that need
     clear_values() to run for real rather than as a mocked call."""
     from extras.AFC_spool import AFCSpool
-    from tests.conftest import MockConfig, MockPrinter
+    from tests.conftest import MockAFC, MockConfig, MockPrinter
 
     config = MockConfig(printer=MockPrinter())
-    return AFCSpool(config)
+    spool = AFCSpool(config)
+    spool.afc = MockAFC()
+    return spool
 
 
 # ── Class constants ───────────────────────────────────────────────────────────
@@ -235,7 +240,7 @@ class Test_MoveLane:
         lane.remember_spool = True
         lane.tool_loaded = False
         lane.move_to.return_value = (True, 100.0, False)
-        result = unit._move_lane(lane, 1, True)
+        result = unit._move_lane(lane, 1, True, gcmd=MagicMock())
         assert result is True
         assert lane.spool_id == 10
     
@@ -247,7 +252,7 @@ class Test_MoveLane:
         lane.prep_state = True
         lane.tool_loaded = True
         lane.move_to.return_value = (True, 100.0, False)
-        unit._move_lane(lane, 1, True)
+        unit._move_lane(lane, 1, True, gcmd=MagicMock())
         lane.move_to.assert_called_once()  # only the load-sensor move, no retract
 
     def test_homed_but_no_hub_obj_skips_hub_retract(self):
@@ -261,7 +266,7 @@ class Test_MoveLane:
         lane.tool_loaded = False
         lane.hub_obj = None
         lane.move_to.return_value = (True, 100.0, False)
-        unit._move_lane(lane, 1, True)
+        unit._move_lane(lane, 1, True, gcmd=MagicMock())
         lane.move_to.assert_called_once()  # only the load-sensor move, no retract
 
     def test_returns_prep_true_filament_not_loaded(self):
@@ -273,7 +278,7 @@ class Test_MoveLane:
         lane.remember_spool = True
         lane.tool_loaded = False
         lane.move_to.return_value = (False, 100.0, False)
-        result = unit._move_lane(lane, 1, True)
+        result = unit._move_lane(lane, 1, True, gcmd=MagicMock())
         assert result is False
         assert lane.tool_loaded is False
         assert lane.loaded_to_hub is False
@@ -289,7 +294,7 @@ class Test_MoveLane:
         lane.remember_spool = True
         lane.tool_loaded = False
         lane.move_to.return_value = (False, 100.0, False)
-        result = unit._move_lane(lane, 1, True)
+        result = unit._move_lane(lane, 1, True, gcmd=MagicMock())
         assert result is False
         assert lane.tool_loaded is False
         assert lane.loaded_to_hub is False
@@ -305,7 +310,7 @@ class Test_MoveLane:
         lane.remember_spool = False
         lane.tool_loaded = False
         lane.move_to.return_value = (False, 100.0, False)
-        result = unit._move_lane(lane, 1, True)
+        result = unit._move_lane(lane, 1, True, gcmd=MagicMock())
         assert result is False
         assert lane.tool_loaded is False
         assert lane.loaded_to_hub is False
@@ -387,7 +392,7 @@ class TestCmdAfcSelectLane:
         from tests.conftest import MockGCodeCommand
         gcmd = MockGCodeCommand(params={"LANE": "lane1"})
         unit.cmd_AFC_SELECT_LANE(gcmd)
-        unit.select_lane.assert_called_once_with(lane)
+        unit.select_lane.assert_called_once_with(lane, gcmd=gcmd)
 
     def test_logs_success_when_homed(self):
         unit = _make_vivid()
@@ -453,8 +458,10 @@ class TestVividSystemTest:
             with MagicMock() as patch_target:
                 from unittest.mock import patch
                 with patch.object(afcBoxTurtle, 'system_Test', return_value="ok") as mock_st:
-                    result = unit.system_Test(lane, 0.5, True, True)
-                    mock_st.assert_called_once_with(lane, 0.5, True, enable_movement=False)
+                    gcmd = MagicMock()
+                    result = unit.system_Test(lane, 0.5, True, True, gcmd=gcmd)
+                    mock_st.assert_called_once_with(lane, 0.5, True, enable_movement=False,
+                                                    gcmd=gcmd)
 
 
 # ── prep_post_load ────────────────────────────────────────────────────────────
@@ -463,7 +470,8 @@ class TestPrepPostLoad:
     def test_returns_none(self):
         unit = _make_vivid()
         lane = MagicMock()
-        result = unit.prep_post_load(lane)
+        gcmd = MagicMock()
+        result = unit.prep_post_load(lane, gcmd=gcmd)
         assert result is None
 
 
@@ -472,8 +480,9 @@ class TestPrepPostLoad:
 class TestUnselectLane:
     def test_calls_selector_stepper_move(self):
         unit = _make_vivid()
-        unit.unselect_lane()
-        unit.selector_stepper_obj.move.assert_called_once_with(50, 150, 150, False)
+        gcmd = MagicMock()
+        unit.unselect_lane(gcmd=gcmd)
+        unit.selector_stepper_obj.move.assert_called_once_with(50, 150, 150, False, gcmd=gcmd)
 
 
 # ── move_to_hub ───────────────────────────────────────────────────────────────
@@ -485,7 +494,7 @@ class TestMoveToHub:
         lane = MagicMock()
         lane.move_to.return_value = (True, 100.0, AFCMoveWarning.NONE)
         lane.load_es = "load_endstop"
-        result = unit.move_to_hub(lane, 100.0, MoveDirection.POS)
+        result = unit.move_to_hub(lane, 100.0, MoveDirection.POS, gcmd=MagicMock())
         lane.move_to.assert_called_once()
         assert result == (True, 100.0, AFCMoveWarning.NONE)
 
@@ -495,7 +504,7 @@ class TestMoveToHub:
         lane = MagicMock()
         lane.move_to.return_value = (False, 50.0, AFCMoveWarning.WARN)
         lane.load_es = "load_endstop"
-        homed, dist, warn = unit.move_to_hub(lane, 50.0, MoveDirection.NEG)
+        homed, dist, warn = unit.move_to_hub(lane, 50.0, MoveDirection.NEG, gcmd=MagicMock())
         assert homed is False
         assert warn is AFCMoveWarning.WARN
 
@@ -509,7 +518,7 @@ class TestSelectLane:
         unit = _make_vivid()
         lane = _make_lane("lane1", has_selector=False)
         lane.selector_endstop_name = None
-        result = unit.select_lane(lane)
+        result = unit.select_lane(lane, gcmd=MagicMock())
         assert result == (False, 0)
 
     def test_returns_true_and_zero_when_already_selected_and_enabled(self):
@@ -522,7 +531,7 @@ class TestSelectLane:
             "steppers": {f"AFC_stepper {unit.selector_stepper}": True}
         }
         unit.printer._objects["stepper_enable"] = stepper_enable
-        result = unit.select_lane(lane)
+        result = unit.select_lane(lane, gcmd=MagicMock())
         assert result == (True, 0.0)
 
     def test_calls_homing_when_not_selected(self):
@@ -532,7 +541,7 @@ class TestSelectLane:
         lane.fila_selector.get_status.return_value = {"filament_detected": False}
         unit.printer._objects = {}  # no stepper_enable → enabled=False
         unit.selector_stepper_obj.do_homing_move.return_value = (True, 15.0)
-        homed, dist = unit.select_lane(lane)
+        homed, dist = unit.select_lane(lane, gcmd=MagicMock())
         assert homed is True
         assert dist == 15.0
         unit.selector_stepper_obj.do_homing_move.assert_called_once()
@@ -544,8 +553,9 @@ class TestSelectLane:
         lane.fila_selector.get_status.return_value = {"filament_detected": False}
         unit.printer._objects = {}
         unit.selector_stepper_obj.do_homing_move.return_value = (True, 15.0)
-        unit.select_lane(lane)
-        unit._selector_cal_dis_adjust.assert_called_once_with(lane)
+        gcmd = MagicMock()
+        unit.select_lane(lane, gcmd=gcmd)
+        unit._selector_cal_dis_adjust.assert_called_once_with(lane, gcmd=gcmd)
 
     def test_calls_unselect_lane_when_disabled_but_selector_triggered(self):
         """When stepper not enabled but selector triggered, unselect_lane is called first."""
@@ -557,7 +567,7 @@ class TestSelectLane:
         unit.printer._objects = {}
         unit.unselect_lane = MagicMock()
         unit.selector_stepper_obj.do_homing_move.return_value = (True, 10.0)
-        unit.select_lane(lane)
+        unit.select_lane(lane, gcmd=MagicMock())
         unit.unselect_lane.assert_called_once()
 
     def test_sel_dir_false_homes_in_positive_direction(self):
@@ -569,7 +579,7 @@ class TestSelectLane:
         lane.fila_selector.get_status.return_value = {"filament_detected": False}
         unit.printer._objects = {}
         unit.selector_stepper_obj.do_homing_move.return_value = (True, 15.0)
-        unit.select_lane(lane, sel_dir=False)
+        unit.select_lane(lane, sel_dir=False, gcmd=MagicMock())
         movepos = unit.selector_stepper_obj.do_homing_move.call_args.kwargs["movepos"]
         assert movepos == unit.max_selector_movement * MoveDirection.POS
 
@@ -582,7 +592,7 @@ class TestSelectLane:
         lane.fila_selector.get_status.return_value = {"filament_detected": False}
         unit.printer._objects = {}
         unit.selector_stepper_obj.do_homing_move.return_value = (True, 15.0)
-        unit.select_lane(lane, sel_dir=True)
+        unit.select_lane(lane, sel_dir=True, gcmd=MagicMock())
         movepos = unit.selector_stepper_obj.do_homing_move.call_args.kwargs["movepos"]
         assert movepos == unit.max_selector_movement * MoveDirection.NEG
 
@@ -594,7 +604,7 @@ class TestSelectLane:
         lane.fila_selector.get_status.return_value = {"filament_detected": False}
         unit.printer._objects = {}
         unit.selector_stepper_obj.do_homing_move.return_value = (True, 15.0)
-        unit.select_lane(lane, disable_selector=True)
+        unit.select_lane(lane, disable_selector=True, gcmd=MagicMock())
         unit.selector_stepper_obj.do_enable.assert_called_once_with(False)
 
     def test_disable_selector_false_leaves_motor_enabled(self):
@@ -605,7 +615,7 @@ class TestSelectLane:
         lane.fila_selector.get_status.return_value = {"filament_detected": False}
         unit.printer._objects = {}
         unit.selector_stepper_obj.do_homing_move.return_value = (True, 15.0)
-        unit.select_lane(lane, disable_selector=False)
+        unit.select_lane(lane, disable_selector=False, gcmd=MagicMock())
         unit.selector_stepper_obj.do_enable.assert_not_called()
 
     def test_disable_selector_true_disables_motor_even_when_already_selected(self):
@@ -619,7 +629,7 @@ class TestSelectLane:
             "steppers": {f"AFC_stepper {unit.selector_stepper}": True}
         }
         unit.printer._objects["stepper_enable"] = stepper_enable
-        unit.select_lane(lane, disable_selector=True)
+        unit.select_lane(lane, disable_selector=True, gcmd=MagicMock())
         unit.selector_stepper_obj.do_enable.assert_called_once_with(False)
 
     def test_disable_selector_true_has_no_effect_without_selector_endstop(self):
@@ -628,7 +638,7 @@ class TestSelectLane:
         unit = _make_vivid()
         lane = _make_lane("lane1", has_selector=False)
         lane.selector_endstop_name = None
-        result = unit.select_lane(lane, disable_selector=True)
+        result = unit.select_lane(lane, disable_selector=True, gcmd=MagicMock())
         assert result == (False, 0)
         unit.selector_stepper_obj.do_enable.assert_not_called()
 
@@ -661,16 +671,18 @@ class TestCalibrateLane:
     def test_calls_eject_lane(self):
         unit = _make_vivid()
         lane = MagicMock()
+        gcmd = MagicMock()
         unit.eject_lane = MagicMock()
-        unit.calibrate_lane(lane, 5.0, MagicMock())
-        unit.eject_lane.assert_called_once_with(lane)
+        unit.calibrate_lane(lane, 5.0, gcmd)
+        unit.eject_lane.assert_called_once_with(lane, gcmd=gcmd)
 
     def test_calls_lane_unloaded(self):
         unit = _make_vivid()
         lane = MagicMock()
         unit.eject_lane = MagicMock()
-        unit.calibrate_lane(lane, 0, MagicMock())
-        lane.unit_obj.lane_unloaded.assert_called_once_with(lane)
+        gcmd = MagicMock()
+        unit.calibrate_lane(lane, 0, gcmd)
+        lane.unit_obj.lane_unloaded.assert_called_once_with(lane, gcmd=gcmd)
 
 
 # ── _get_selector_enabled except branch ───────────────────────────────────────
@@ -698,17 +710,18 @@ class TestPrepLoad:
         lane.prep_state = True
         lane.loaded_to_hub = False
         lane.hub_obj = MagicMock()
+        gcmd = MagicMock()
         unit.lane_loading = MagicMock()
         unit.select_lane = MagicMock()
         unit.lane_loaded = MagicMock()
         with patch.object(type(lane), "raw_load_state", new_callable=PropertyMock) as mock_prop:
             mock_prop.side_effect = [False, True]
-            unit.prep_load(lane)
+            unit.prep_load(lane, gcmd=gcmd)
 
         assert lane.loaded_to_hub is True
-        unit.lane_loading.assert_called_once_with(lane)
-        unit.select_lane.assert_called_once_with(lane, sel_dir=True)
-        unit.lane_loaded.assert_called_once_with(lane)
+        unit.lane_loading.assert_called_once_with(lane, gcmd=gcmd)
+        unit.select_lane.assert_called_once_with(lane, sel_dir=True, gcmd=gcmd)
+        unit.lane_loaded.assert_called_once_with(lane, gcmd=gcmd)
 
     def test_disables_steppers_and_selects_loaded_lane(self):
         unit = _make_vivid()
@@ -716,11 +729,12 @@ class TestPrepLoad:
         lane.calibrated_lane = True
         lane.dist_hub = 200.0
         lane.move_to.return_value = (True, 200.0, False)
+        gcmd = MagicMock()
         unit.lane_loading = MagicMock()
         unit.select_lane = MagicMock()
         unit.lane_loaded = MagicMock()
 
-        unit.prep_load(lane)
+        unit.prep_load(lane, gcmd=gcmd)
 
         unit.selector_stepper_obj.do_enable.assert_called_with(False)
         unit.drive_stepper_obj.do_enable.assert_called_with(False)
@@ -733,13 +747,14 @@ class TestPrepLoad:
         lane.prep_state = True
         lane.hub_obj = MagicMock()
         lane.move_to = MagicMock(return_value = (True, 300.0, False))
+        gcmd = MagicMock()
         unit.lane_loading = MagicMock()
         unit.select_lane = MagicMock()
         unit.lane_loaded = MagicMock()
         with patch.object(type(lane), "raw_load_state", new_callable=PropertyMock) as mock_prop:
             mock_prop.side_effect = [False, True]
 
-            unit.prep_load(lane)
+            unit.prep_load(lane, gcmd=gcmd)
 
         assert lane.calibrated_lane is True
         assert lane.dist_hub == round(300.0, 2) + AFC_vivid.LANE_OVERSHOOT
@@ -752,13 +767,14 @@ class TestPrepLoad:
         lane.prep_state = True
         lane.hub_obj = MagicMock()
         lane.move_to = MagicMock(return_value = (True, 300.0, False))
+        gcmd = MagicMock()
         unit.lane_loading = MagicMock()
         unit.select_lane = MagicMock()
         unit.lane_loaded = MagicMock()
         with patch.object(type(lane), "raw_load_state", new_callable=PropertyMock) as mock_prop:
             mock_prop.side_effect = [False, False, True]
 
-            unit.prep_load(lane)
+            unit.prep_load(lane, gcmd=gcmd)
 
         assert lane.calibrated_lane is True
         assert lane.dist_hub == round(300.0, 2) + AFC_vivid.LANE_OVERSHOOT
@@ -771,13 +787,14 @@ class TestPrepLoad:
         lane.prep_state = True
         lane.move_to = MagicMock(return_value = (False, 300.0, False))
         lane.dist_hub = 0.0
+        gcmd = MagicMock()
         unit.lane_loading = MagicMock()
         unit.select_lane = MagicMock()
         unit.lane_loaded = MagicMock()
         with patch.object(type(lane), "raw_load_state", new_callable=PropertyMock) as mock_prop:
             mock_prop.side_effect = [False, False, False]
 
-            unit.prep_load(lane)
+            unit.prep_load(lane, gcmd=gcmd)
 
         assert lane.calibrated_lane is False
         assert lane.dist_hub == 0.0
@@ -792,12 +809,13 @@ class TestPrepLoad:
         lane.calibrated_lane = False
         lane.prep_state = False
         lane.move_to.return_value = (True, 300.0, False)
+        gcmd = MagicMock()
         unit.lane_loading = MagicMock()
         unit.select_lane = MagicMock()
         unit.lane_loaded = MagicMock()
         lane.raw_load_state = PropertyMock(side_effect=[False])
 
-        unit.prep_load(lane)
+        unit.prep_load(lane, gcmd=gcmd)
 
         assert lane.calibrated_lane is False
 
@@ -813,16 +831,17 @@ class TestPrepLoad:
         lane.move_to = move_to_mock
         lane.prep_state = True
         lane.loaded_to_hub = False
+        gcmd = MagicMock()
         unit.lane_loading = MagicMock()
         unit.select_lane = MagicMock()
         unit.lane_loaded = MagicMock()
         with patch.object(type(lane), "raw_load_state", new_callable=PropertyMock) as mock_prop:
             mock_prop.side_effect = [False, True]
-            unit.prep_load(lane)
+            unit.prep_load(lane, gcmd=gcmd)
 
         # Only the one move_to call from the homing loop, no extra retract call
         assert move_to_mock.call_count == 1
-        unit.lane_loaded.assert_called_once_with(lane)
+        unit.lane_loaded.assert_called_once_with(lane, gcmd=gcmd)
 
     def test_not_homed_skips_lane_loaded(self):
         unit = _make_vivid()
@@ -830,11 +849,12 @@ class TestPrepLoad:
         lane.calibrated_lane = True
         lane.dist_hub = 200.0
         lane.move_to.return_value = (False, 0.0, False)
+        gcmd = MagicMock()
         unit.lane_loading = MagicMock()
         unit.select_lane = MagicMock()
         unit.lane_loaded = MagicMock()
 
-        unit.prep_load(lane)
+        unit.prep_load(lane, gcmd=gcmd)
 
         unit.lane_loaded.assert_not_called()
         # Steppers are disabled regardless of homing result
@@ -850,10 +870,11 @@ class TestEjectLane:
         lane.dist_hub = 200.0
         unit.select_lane = MagicMock()
         unit.unselect_lane = MagicMock()
+        gcmd = MagicMock()
 
-        unit.eject_lane(lane)
+        unit.eject_lane(lane, gcmd=gcmd)
 
-        unit.select_lane.assert_called_once_with(lane)
+        unit.select_lane.assert_called_once_with(lane, gcmd=gcmd)
         unit.unselect_lane.assert_called_once()
 
     def test_disables_steppers(self):
@@ -862,8 +883,9 @@ class TestEjectLane:
         lane.dist_hub = 200.0
         unit.select_lane = MagicMock()
         unit.unselect_lane = MagicMock()
+        gcmd = MagicMock()
 
-        unit.eject_lane(lane)
+        unit.eject_lane(lane, gcmd=gcmd)
 
         unit.selector_stepper_obj.do_enable.assert_called_with(False)
         unit.drive_stepper_obj.do_enable.assert_called_with(False)
@@ -877,8 +899,9 @@ class TestEjectLane:
         lane.dist_hub = 600.0  # > 400 → should subtract LANE_OVERSHOOT+100
         unit.select_lane = MagicMock()
         unit.unselect_lane = MagicMock()
+        gcmd = MagicMock()
 
-        unit.eject_lane(lane)
+        unit.eject_lane(lane, gcmd=gcmd)
 
         expected_dist = (600.0 - (AFC_vivid.LANE_OVERSHOOT + 100) - \
                          lane.hub_obj.hub_clear_move_dis - lane.homing_overshoot) * MoveDirection.NEG
@@ -892,8 +915,9 @@ class TestEjectLane:
         lane.dist_hub = 300.0  # <= 400 → full dist used
         unit.select_lane = MagicMock()
         unit.unselect_lane = MagicMock()
+        gcmd = MagicMock()
 
-        unit.eject_lane(lane)
+        unit.eject_lane(lane, gcmd=gcmd)
 
         expected_dist = 300.0 * MoveDirection.NEG
         call_args = lane.move_to.call_args[0]
@@ -909,8 +933,9 @@ class TestEjectLane:
         lane.dist_hub = 600.0  # > 400 → should subtract LANE_OVERSHOOT+100 only
         unit.select_lane = MagicMock()
         unit.unselect_lane = MagicMock()
+        gcmd = MagicMock()
 
-        unit.eject_lane(lane)
+        unit.eject_lane(lane, gcmd=gcmd)
 
         expected_dist = (600.0 - (AFC_vivid.LANE_OVERSHOOT + 100) - \
                          lane.homing_overshoot) * MoveDirection.NEG
@@ -983,8 +1008,8 @@ class TestLaneToolLoadedGears:
         extruder = _coil_extruder([1234.5])
         lane = _coil_lane(extruder)
         with patch.object(afcBoxTurtle, "lane_tool_loaded_gears") as base:
-            unit.lane_tool_loaded_gears(lane)
-        base.assert_called_once_with(lane)
+            unit.lane_tool_loaded_gears(lane, gcmd=GCMD)
+        base.assert_called_once_with(lane, gcmd=GCMD)
         assert unit._coil_baseline == 1234.5
 
     def test_leaves_baseline_when_check_off(self):
@@ -992,8 +1017,8 @@ class TestLaneToolLoadedGears:
         extruder = _coil_extruder([1234.5])
         lane = _coil_lane(extruder)
         with patch.object(afcBoxTurtle, "lane_tool_loaded_gears") as base:
-            unit.lane_tool_loaded_gears(lane)
-        base.assert_called_once_with(lane)
+            unit.lane_tool_loaded_gears(lane, gcmd=GCMD)
+        base.assert_called_once_with(lane, gcmd=GCMD)
         assert unit._coil_baseline is None
         extruder.toolhead_extruder.binding_probe.sensor.get_coil_freq.assert_not_called()
 
@@ -1132,25 +1157,27 @@ class TestU1FeedToSensor:
         unit = _coil_unit()
         extruder = _coil_extruder()
         lane = _coil_lane(extruder, states=[True])
-        assert unit._u1_feed_to_sensor(lane, extruder) is None
+        assert unit._u1_feed_to_sensor(lane, extruder, gcmd=GCMD) is None
         lane.move_to.assert_not_called()
 
     def test_homes_the_bowden_when_homing(self):
         unit = _coil_unit()
         extruder = _coil_extruder()
         lane = _coil_lane(extruder, states=[False, True])
-        assert unit._u1_feed_to_sensor(lane, extruder) is None
+        assert unit._u1_feed_to_sensor(lane, extruder, gcmd=GCMD) is None
         lane.move_to.assert_called_once_with(1461.85, SpeedMode.SHORT,
-                                             endstop="buffer_endstop", use_homing=True)
+                                             endstop="buffer_endstop", use_homing=True,
+                                             gcmd=GCMD)
 
     def test_homes_dist_hub_on_direct_dist(self):
         unit = _coil_unit()
         extruder = _coil_extruder()
         lane = _coil_lane(extruder, states=[False, True])
         lane.is_direct_dist.return_value = True
-        assert unit._u1_feed_to_sensor(lane, extruder) is None
+        assert unit._u1_feed_to_sensor(lane, extruder, gcmd=GCMD) is None
         lane.move_to.assert_called_once_with(310.0, SpeedMode.SHORT,
-                                             endstop="buffer_endstop", use_homing=True)
+                                             endstop="buffer_endstop", use_homing=True,
+                                             gcmd=GCMD)
 
     @pytest.mark.parametrize("enabled,home_to_tool", [(False, True), (True, False)])
     def test_short_moves_without_homing(self, enabled, home_to_tool):
@@ -1160,17 +1187,18 @@ class TestU1FeedToSensor:
         unit.afc.tool_homing_distance = 20
         extruder = _coil_extruder()
         lane = _coil_lane(extruder, states=[False, False, True])
-        assert unit._u1_feed_to_sensor(lane, extruder) is None
+        assert unit._u1_feed_to_sensor(lane, extruder, gcmd=GCMD) is None
         assert lane.move_to.call_count == 2
         lane.move_to.assert_called_with(10, SpeedMode.SHORT,
-                                        endstop="buffer_endstop", use_homing=False)
+                                        endstop="buffer_endstop", use_homing=False,
+                                        gcmd=GCMD)
 
     def test_reports_homing_error(self):
         unit = _coil_unit()
         extruder = _coil_extruder()
         lane = _coil_lane(extruder, states=[False])
         lane.move_to.return_value = (False, 0.0, AFCMoveWarning.ERROR)
-        assert unit._u1_feed_to_sensor(lane, extruder) == (
+        assert unit._u1_feed_to_sensor(lane, extruder, gcmd=GCMD) == (
             "ViViD ViViD_1: filament did not reach the gears of e3, homing error on the "
             "retry feed for lane4")
 
@@ -1178,7 +1206,7 @@ class TestU1FeedToSensor:
         unit = _coil_unit()
         extruder = _coil_extruder()
         lane = _coil_lane(extruder, states=[False, False, False])
-        assert unit._u1_feed_to_sensor(lane, extruder) == self.FAIL_FEED
+        assert unit._u1_feed_to_sensor(lane, extruder, gcmd=GCMD) == self.FAIL_FEED
         assert lane.move_to.call_count == 2
 
 
@@ -1187,7 +1215,7 @@ class TestU1ReleaseBuffer:
         unit = _coil_unit()
         extruder = _coil_extruder(tool_start="e3_pin")
         lane = _coil_lane(extruder, states=[True])
-        assert unit._u1_release_buffer(lane, extruder) is None
+        assert unit._u1_release_buffer(lane, extruder, gcmd=GCMD) is None
         lane.unsync_to_extruder.assert_not_called()
         lane.move_advanced.assert_not_called()
 
@@ -1195,24 +1223,24 @@ class TestU1ReleaseBuffer:
         unit = _coil_unit()
         extruder = _coil_extruder()
         lane = _coil_lane(extruder, states=[False])
-        assert unit._u1_release_buffer(lane, extruder) is None
-        lane.unsync_to_extruder.assert_called_once_with()
+        assert unit._u1_release_buffer(lane, extruder, gcmd=GCMD) is None
+        lane.unsync_to_extruder.assert_called_once_with(gcmd=GCMD)
         lane.move_advanced.assert_not_called()
-        lane.sync_to_extruder.assert_called_once_with()
+        lane.sync_to_extruder.assert_called_once_with(gcmd=GCMD)
 
     def test_retracts_until_released(self):
         unit = _coil_unit()
         extruder = _coil_extruder()
         lane = _coil_lane(extruder, states=[True, True, False])
-        assert unit._u1_release_buffer(lane, extruder) is None
-        assert lane.move_advanced.call_args_list == [call(-10, SpeedMode.SHORT)] * 2
-        lane.sync_to_extruder.assert_called_once_with()
+        assert unit._u1_release_buffer(lane, extruder, gcmd=GCMD) is None
+        assert lane.move_advanced.call_args_list == [call(-10, SpeedMode.SHORT, gcmd=GCMD)] * 2
+        lane.sync_to_extruder.assert_called_once_with(gcmd=GCMD)
 
     def test_fails_past_the_max_checks(self):
         unit = _coil_unit()
         extruder = _coil_extruder()
         lane = _coil_lane(extruder, states=[True] * 5)
-        assert unit._u1_release_buffer(lane, extruder) == (
+        assert unit._u1_release_buffer(lane, extruder, gcmd=GCMD) == (
             "ViViD ViViD_1: buffer did not release after 4 short moves for lane4")
         assert lane.move_advanced.call_count == 5
         lane.sync_to_extruder.assert_not_called()
@@ -1230,18 +1258,18 @@ class TestU1RetryPush:
         order.attach_mock(lane.sync_to_extruder, "sync")
         order.attach_mock(lane.activate_toolhead_extruder, "activate")
 
-        assert unit._u1_retry_push(lane, extruder, 50.0, 14.0) is None
+        assert unit._u1_retry_push(lane, extruder, 50.0, 14.0, gcmd=GCMD) is None
 
         assert order.mock_calls == [
             call.move(-50.0, 3.0, "ViViD undo push", wait_tool=True),
-            call.unsync(),
-            call.sync(),
+            call.unsync(gcmd=GCMD),
+            call.sync(gcmd=GCMD),
             call.activate(),
             call.move(8.0, 3.0, "ViViD bite", wait_tool=True),
             call.move(28.0, 5.0, "ViViD capture", wait_tool=True),
             call.move(14.0, 6.0, "ViViD to nozzle", wait_tool=True),
-            call.unsync(),
-            call.sync(),
+            call.unsync(gcmd=GCMD),
+            call.sync(gcmd=GCMD),
         ]
         assert unit._coil_baseline == 2000.0
 
@@ -1251,7 +1279,7 @@ class TestU1RetryPush:
         extruder = _coil_extruder([2000.0])
         lane = _coil_lane(extruder, states=[False])
         lane.move_to.return_value = (False, 0.0, AFCMoveWarning.ERROR)
-        failure = unit._u1_retry_push(lane, extruder, 50.0, 14.0)
+        failure = unit._u1_retry_push(lane, extruder, 50.0, 14.0, gcmd=GCMD)
         assert failure is not None and "homing error" in failure
         unit.afc.move_e_pos.assert_called_once_with(-50.0, 3.0, "ViViD undo push", wait_tool=True)
         lane.sync_to_extruder.assert_not_called()
@@ -1267,7 +1295,7 @@ class TestU1ConfirmLoad:
         unit._coil_baseline = 1000.0
         extruder = _coil_extruder([1500.0])
         lane = _coil_lane(extruder)
-        assert unit._u1_confirm_load(lane, extruder) is None
+        assert unit._u1_confirm_load(lane, extruder, gcmd=GCMD) is None
         unit.gcode.run_script_from_command.assert_not_called()
         unit.afc.move_e_pos.assert_not_called()
 
@@ -1277,7 +1305,7 @@ class TestU1ConfirmLoad:
         # first check 2 reads, baseline of the retry, its first read
         extruder = _coil_extruder([1100.0, 1100.0, 1000.0, 1500.0])
         lane = _coil_lane(extruder, states=[True, False])
-        assert unit._u1_confirm_load(lane, extruder) is None
+        assert unit._u1_confirm_load(lane, extruder, gcmd=GCMD) is None
         unit.gcode.run_script_from_command.assert_called_once_with(
             "MOVE_TO_DISCARD_FILAMENT_POSITION\nM400")
         assert unit.logger.messages == [
@@ -1296,7 +1324,7 @@ class TestU1ConfirmLoad:
         unit._coil_baseline = 1000.0
         extruder = _coil_extruder([1100.0, 1100.0, 1000.0, 1100.0, 1100.0])
         lane = _coil_lane(extruder, states=[True, False])
-        assert unit._u1_confirm_load(lane, extruder) == (
+        assert unit._u1_confirm_load(lane, extruder, gcmd=GCMD) == (
             NO_COIL.format(delta="100.0", threshold="400.0")
             + ", attempt 2 of 2. Load lane4 again to run the push and the coil check again, "
             "or SET_LANE_LOADED LANE=lane4 if it is loaded.")
@@ -1307,7 +1335,7 @@ class TestU1ConfirmLoad:
         extruder = _coil_extruder([1100.0, 1100.0])
         lane = _coil_lane(extruder, states=[False])
         lane.move_to.return_value = (False, 0.0, AFCMoveWarning.ERROR)
-        assert unit._u1_confirm_load(lane, extruder) == (
+        assert unit._u1_confirm_load(lane, extruder, gcmd=GCMD) == (
             "ViViD ViViD_1: filament did not reach the gears of e3, homing error on the "
             "retry feed for lane4")
 
@@ -1316,7 +1344,7 @@ class TestU1ConfirmLoad:
         unit._coil_baseline = 1000.0
         extruder = _coil_extruder([1100.0, 1100.0], tool_stn=36)
         lane = _coil_lane(extruder)
-        failure = unit._u1_confirm_load(lane, extruder)
+        failure = unit._u1_confirm_load(lane, extruder, gcmd=GCMD)
         assert failure == (
             "ViViD ViViD_1: filament did not reach the gears of e3, no coil response after "
             "the 36.0mm push for lane4 (delta 100.0, needs 400.0). e3 tool_stn 36.0mm leaves "
@@ -1329,7 +1357,7 @@ class TestU1ConfirmLoad:
         unit._coil_baseline = 1000.0
         extruder = _coil_extruder([1100.0, 1100.0], tool_stn=None)
         lane = _coil_lane(extruder)
-        failure = unit._u1_confirm_load(lane, extruder)
+        failure = unit._u1_confirm_load(lane, extruder, gcmd=GCMD)
         assert failure.endswith("e3 tool_stn 0.0mm leaves no push to the nozzle after the "
                                 "8.0mm bite and the 28.0mm capture, so it cannot be retried")
 
@@ -1339,7 +1367,7 @@ class TestUnitConfirmToolLoad:
         unit = _coil_unit(enabled=False)
         extruder = _coil_extruder()
         lane = _coil_lane(extruder)
-        assert unit.unit_confirm_tool_load(lane, extruder) is True
+        assert unit.unit_confirm_tool_load(lane, extruder, gcmd=GCMD) is True
         unit.afc.toolhead.wait_moves.assert_not_called()
         unit.afc.error.handle_lane_failure.assert_not_called()
 
@@ -1348,7 +1376,7 @@ class TestUnitConfirmToolLoad:
         unit._coil_baseline = 1000.0
         extruder = _coil_extruder([1500.0])
         lane = _coil_lane(extruder)
-        assert unit.unit_confirm_tool_load(lane, extruder) is True
+        assert unit.unit_confirm_tool_load(lane, extruder, gcmd=GCMD) is True
         unit.afc.toolhead.wait_moves.assert_called_once_with()
         unit.afc.error.handle_lane_failure.assert_not_called()
         lane.unsync_to_extruder.assert_not_called()
@@ -1360,10 +1388,10 @@ class TestUnitConfirmToolLoad:
         extruder = _coil_extruder()
         lane = _coil_lane(extruder)
         unit._u1_confirm_load = MagicMock(return_value="no coil")
-        assert unit.unit_confirm_tool_load(lane, extruder) is False
-        lane.unsync_to_extruder.assert_called_once_with()
+        assert unit.unit_confirm_tool_load(lane, extruder, gcmd=GCMD) is False
+        lane.unsync_to_extruder.assert_called_once_with(gcmd=GCMD)
         unit.afc.error.handle_lane_failure.assert_called_once_with(lane, "no coil",
-                                                                   pause=in_print)
+                                                                   pause=in_print, gcmd=GCMD)
 
 
 class TestLoadSequenceCoilHook:
@@ -1402,25 +1430,25 @@ class TestLoadSequenceCoilHook:
     def test_hook_false_stops_before_the_lane_is_reported_loaded(self):
         afc, lane, hub, extruder = self._make()
         self._unit(lane, hook=False)
-        assert afc.load_sequence(lane, hub, extruder) is False
-        lane.unit_obj.unit_confirm_tool_load.assert_called_once_with(lane, extruder)
+        assert afc.load_sequence(lane, hub, extruder, gcmd=GCMD) is False
+        lane.unit_obj.unit_confirm_tool_load.assert_called_once_with(lane, extruder, gcmd=GCMD)
         lane.set_tool_loaded.assert_not_called()
 
     def test_hook_true_reports_loaded(self):
         afc, lane, hub, extruder = self._make()
         self._unit(lane, hook=True)
-        assert afc.load_sequence(lane, hub, extruder) is True
-        lane.unit_obj.unit_confirm_tool_load.assert_called_once_with(lane, extruder)
-        lane.set_tool_loaded.assert_called_once_with(normal_toolchange=True)
+        assert afc.load_sequence(lane, hub, extruder, gcmd=GCMD) is True
+        lane.unit_obj.unit_confirm_tool_load.assert_called_once_with(lane, extruder, gcmd=GCMD)
+        lane.set_tool_loaded.assert_called_once_with(normal_toolchange=True, gcmd=GCMD)
 
     def test_unit_without_hook_reports_loaded(self):
         afc, lane, hub, extruder = self._make()
         self._unit(lane)
-        assert afc.load_sequence(lane, hub, extruder) is True
-        lane.set_tool_loaded.assert_called_once_with(normal_toolchange=True)
+        assert afc.load_sequence(lane, hub, extruder, gcmd=GCMD) is True
+        lane.set_tool_loaded.assert_called_once_with(normal_toolchange=True, gcmd=GCMD)
 
     def test_load_to_gears_skips_the_hook(self):
         afc, lane, hub, extruder = self._make()
         self._unit(lane, hook=False)
-        assert afc.load_sequence(lane, hub, extruder, load_to_gears=True) is True
+        assert afc.load_sequence(lane, hub, extruder, load_to_gears=True, gcmd=GCMD) is True
         lane.unit_obj.unit_confirm_tool_load.assert_not_called()

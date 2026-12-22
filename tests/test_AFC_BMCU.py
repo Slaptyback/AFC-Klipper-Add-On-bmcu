@@ -50,6 +50,7 @@ from extras.AFC_hub import afc_hub
 from extras.AFC_lane import AFCLane, AFCLaneState
 from extras.AFC_unit import afcUnit
 from tests.bmcu_helpers import (
+    GCMD,
     ack_payload, BmcuCompletion, BmcuLogger, BmcuReactor, BmcuWire, calibration_payload,
     connection_of, default_runtime_payload, error_payload, FakeBuffer, FakeExtruder, FakeGcmd,
     FakeHub, FakeLane, FakeSerial, FakeSerialModule, frame, hello_payload, install_serial,
@@ -2500,8 +2501,16 @@ class TestAfcBMCUHooksAsAfcCallsThem:
         signature = inspect.signature(getattr(afcBMCU, hook))
         bound = signature.bind(object(), *args, gcmd="gcmd")
         assert bound.arguments["gcmd"] == "gcmd"
-        # and the call without it, as older AFC made it
-        signature.bind(object(), *args)
+        # and it is required, as on the base unit
+        with pytest.raises(TypeError):
+            signature.bind(object(), *args)
+
+    def test_the_load_hook_binds_load_to_gears(self) -> None:
+        import inspect
+        signature = inspect.signature(afcBMCU.unit_load_lane)
+        bound = signature.bind(object(), "cur_lane", "cur_extruder", load_to_gears=True,
+                               gcmd="gcmd")
+        assert bound.arguments["load_to_gears"] is True
 
     @pytest.mark.parametrize("hook", ["unit_load_lane", "unit_unload_lane", "calibrate_lane",
                                       "calibrate_bowden"])
@@ -4332,7 +4341,7 @@ class TestAfcBMCUWatchForUnit:
 class TestAfcBMCUFinishConnect:
     def test_without_a_link_nothing_happens(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, connected=False)
-        rig.unit._finish_connect()
+        rig.unit._finish_connect(gcmd=GCMD)
         assert rig.unit._prev_states_stale is False
         assert rig.logger.messages == []
         assert rig.reactor.callbacks == []
@@ -4347,7 +4356,7 @@ class TestAfcBMCUFinishConnect:
         rig.unit._prev_present = {"lane1": False, "lane2": False}
         rig.unit._prev_states_stale = False
         _cleared(rig)
-        rig.unit._finish_connect()
+        rig.unit._finish_connect(gcmd=GCMD)
         # The old states were stale, so lane1's change was a re-baseline, not an insert.
         assert [lane.prep_state for lane in rig.lanes] == [False, True, True, False]
         assert rig.unit._prev_present == {"lane1": False, "lane2": True, "lane3": True,
@@ -4364,7 +4373,7 @@ class TestAfcBMCUFinishConnect:
         rig = make_unit(monkeypatch)
         _set_buffers(rig, [88, 50, 50, 50])
         _cleared(rig)
-        rig.unit._finish_connect()
+        rig.unit._finish_connect(gcmd=GCMD)
         assert rig.logger.messages == [
             ("warning", f"BMCU {UNIT}: the motion gate stays closed until the buffer of "
                         "channel 1 (88%) sits within 5-65%")]
@@ -4526,7 +4535,7 @@ class TestAfcBMCUResumeFollow:
             result="the U1 feeder path of head 2 is occupied")
         rig.unit._resume_follow(0.0)
         assert rig.afc.error.AFC_error.call_args_list == [
-            (("the U1 feeder path of head 2 is occupied",), {"pause": True})]
+            (("the U1 feeder path of head 2 is occupied",), {"pause": True, "gcmd": "callback"})]
         assert rig.wire.sent(MSG_SET_MOTION) == []
         assert rig.logger.messages == []
 
@@ -4603,7 +4612,8 @@ class TestAfcBMCUResumeFollow:
         message = (f"BMCU {UNIT}: lane1 is loaded in its toolhead but channel 1 reads {name} "
                    "after the reconnect, so the BMCU does not follow the extruder. Check the "
                    "filament path before resuming.")
-        assert rig.afc.error.AFC_error.call_args_list == [((message,), {"pause": True})]
+        assert rig.afc.error.AFC_error.call_args_list == [
+            ((message,), {"pause": True, "gcmd": "callback"})]
         assert rig.wire.sent(MSG_SET_MOTION) == []
         assert rig.logger.messages == []
 
@@ -4614,7 +4624,8 @@ class TestAfcBMCUResumeFollow:
         rig.unit._resume_follow(0.0)
         message = (f"BMCU {UNIT}: could not resume following the extruder for lane1 after the "
                    "reconnect: refused")
-        assert rig.afc.error.AFC_error.call_args_list == [((message,), {"pause": True})]
+        assert rig.afc.error.AFC_error.call_args_list == [
+            ((message,), {"pause": True, "gcmd": "callback"})]
         assert rig.logger.messages == []
 
     def test_a_failed_lane_does_not_stop_the_next_one(self, monkeypatch: pytest.MonkeyPatch
@@ -5027,7 +5038,7 @@ class TestAfcBMCUSyncChannelStates:
             self, monkeypatch: pytest.MonkeyPatch, status: Dict[str, Any]) -> None:
         rig = make_unit(monkeypatch, connected=False)
         rig.unit._prev_states_stale = True
-        rig.unit._sync_channel_states(status)
+        rig.unit._sync_channel_states(status, gcmd=GCMD)
         assert rig.unit._prev_states_stale is True
         assert rig.unit._prev_present == {}
         assert [lane.prep_state for lane in rig.lanes] == [False] * 4
@@ -5036,7 +5047,7 @@ class TestAfcBMCUSyncChannelStates:
         rig = make_unit(monkeypatch, connected=False)
         rig.unit._prev_states_stale = True
         rig.unit._prev_present = {"lane1": False, "lane2": True}
-        rig.unit._sync_channel_states({"present": [1, 0, 0, 1]})
+        rig.unit._sync_channel_states({"present": [1, 0, 0, 1]}, gcmd=GCMD)
         assert [lane.prep_state for lane in rig.lanes] == [True, False, False, True]
         assert rig.unit._prev_present == {"lane1": True, "lane2": False, "lane3": False,
                                           "lane4": True}
@@ -5047,7 +5058,7 @@ class TestAfcBMCUSyncChannelStates:
     def test_a_new_lane_with_no_previous_state_only_baselines(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, connected=False)
-        rig.unit._sync_channel_states({"present": [1, 0, 0, 0]})
+        rig.unit._sync_channel_states({"present": [1, 0, 0, 0]}, gcmd=GCMD)
         assert rig.unit._prev_present == {"lane1": True, "lane2": False, "lane3": False,
                                           "lane4": False}
         assert all(lane.handle_load_runout.calls == [] for lane in rig.lanes)
@@ -5056,7 +5067,7 @@ class TestAfcBMCUSyncChannelStates:
         rig = make_unit(monkeypatch, connected=False)
         rig.unit._prev_present = {"lane1": False, "lane2": False, "lane3": False,
                                   "lane4": False}
-        rig.unit._sync_channel_states({"present": [0, 0, 1, 0]})
+        rig.unit._sync_channel_states({"present": [0, 0, 1, 0]}, gcmd=GCMD)
         assert rig.lane("lane3").handle_load_runout.calls == [((100.0, True), {})]
         assert rig.lane("lane1").handle_load_runout.calls == []
         assert rig.lane("lane3").prep_state is True
@@ -5066,7 +5077,7 @@ class TestAfcBMCUSyncChannelStates:
                                                   ) -> None:
         rig = make_unit(monkeypatch, connected=False)
         rig.unit._prev_present = {"lane1": True, "lane2": True, "lane3": False, "lane4": False}
-        rig.unit._sync_channel_states({"present": [1, 0, 0, 0]})
+        rig.unit._sync_channel_states({"present": [1, 0, 0, 0]}, gcmd=GCMD)
         assert rig.lane("lane2").handle_load_runout.calls == [((100.0, False), {})]
         assert rig.lane("lane1").handle_load_runout.calls == []
         assert rig.lane("lane2").prep_state is False
@@ -5075,19 +5086,19 @@ class TestAfcBMCUSyncChannelStates:
     def test_an_unchanged_lane_is_not_dispatched(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, connected=False)
         rig.unit._prev_present = {"lane1": True, "lane2": False, "lane3": False, "lane4": False}
-        rig.unit._sync_channel_states({"present": [1, 0, 0, 0]})
+        rig.unit._sync_channel_states({"present": [1, 0, 0, 0]}, gcmd=GCMD)
         assert all(lane.handle_load_runout.calls == [] for lane in rig.lanes)
 
     def test_the_virtual_hub_follows_the_toolhead(self, monkeypatch: pytest.MonkeyPatch
                                                   ) -> None:
         rig = make_unit(monkeypatch, connected=False)
         rig.lane("lane2").tool_loaded = True
-        rig.unit._sync_channel_states({"present": [0, 1, 0, 0]})
+        rig.unit._sync_channel_states({"present": [0, 1, 0, 0]}, gcmd=GCMD)
         assert [lane._load_state for lane in rig.lanes] == [False, True, False, False]
 
     def test_lanes_read_their_own_channel(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, connected=False, lanes=[("lane4", 4), ("lane2", 2)])
-        rig.unit._sync_channel_states({"present": [1, 0, 0, 1]})
+        rig.unit._sync_channel_states({"present": [1, 0, 0, 1]}, gcmd=GCMD)
         assert rig.lane("lane4").prep_state is True
         assert rig.lane("lane2").prep_state is False
 
@@ -5121,7 +5132,7 @@ class TestAfcBMCUSyncChannelStates:
         rig.unit._prev_present = {"lane1": False, "lane2": False, "lane3": False,
                                   "lane4": False}
         rig.unit._prev_states_stale = True
-        rig.unit._sync_channel_states({"present": [1, 0, 0, 0]})
+        rig.unit._sync_channel_states({"present": [1, 0, 0, 0]}, gcmd=GCMD)
         assert all(lane.handle_load_runout.calls == [] for lane in rig.lanes)
 
 
@@ -5129,7 +5140,7 @@ class TestAfcBMCUSyncChannelStates:
 def _no_prep_pull(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """PREP's pull has its own tests; the rest of system_Test runs without it."""
     if request.node.cls not in (TestAfcBMCUMoveLane, TestAfcBMCUPrinterSequences):
-        monkeypatch.setattr(afcBMCU, "_move_lane", lambda *_args: None)
+        monkeypatch.setattr(afcBMCU, "_move_lane", lambda *_args, **_kwargs: None)
 
 
 class TestAfcBMCUMoveLane:
@@ -5171,18 +5182,20 @@ class TestAfcBMCUMoveLane:
         rig = make_unit(monkeypatch)
         calls: List[Any] = []
         monkeypatch.setattr(rig.unit, "_move_lane",
-                            lambda lane, _delay, enabled: calls.append((lane.name, enabled)))
+                            lambda lane, _delay, enabled, **_kwargs:
+                                calls.append((lane.name, enabled)))
         monkeypatch.setattr(rig.unit._connected(), "channel_present", lambda _channel: True)
-        rig.unit.system_Test(rig.lane("lane1"), 0.0, False, True)
+        rig.unit.system_Test(rig.lane("lane1"), 0.0, False, True, gcmd=GCMD)
         assert calls == [("lane1", True)]
 
     def test_prep_skips_it_for_an_empty_channel(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         calls: List[Any] = []
         monkeypatch.setattr(rig.unit, "_move_lane",
-                            lambda lane, _delay, enabled: calls.append((lane.name, enabled)))
+                            lambda lane, _delay, enabled, **_kwargs:
+                                calls.append((lane.name, enabled)))
         monkeypatch.setattr(rig.unit._connected(), "channel_present", lambda _channel: False)
-        rig.unit.system_Test(rig.lane("lane1"), 0.0, False, False)
+        rig.unit.system_Test(rig.lane("lane1"), 0.0, False, False, gcmd=GCMD)
         assert calls == []
 
     def _lost(self, monkeypatch: pytest.MonkeyPatch, end: int, route: int = ROUTE_LOADED
@@ -5204,10 +5217,10 @@ class TestAfcBMCUMoveLane:
         lane = rig.lane("lane1")
         rig.unit._unretracted.add("lane1")
         saves = rig.afc.save_vars.call_count
-        rig.unit._move_lane(lane, 0.0, True)
+        rig.unit._move_lane(lane, 0.0, True, gcmd=GCMD)
         # pulled although its route is not EMPTY and a record names it
         assert rig.pulled == 100.0
-        assert lane.set_tool_loaded.calls == [((), {})]
+        assert lane.set_tool_loaded.calls == [((), {"gcmd": GCMD})]
         assert rig.unit._unretracted == set()
         assert rig.afc.save_vars.call_count > saves
         assert ("raw", "lane1 is held by the gears of extruder; marking it loaded"
@@ -5218,7 +5231,7 @@ class TestAfcBMCUMoveLane:
         rig = self._lost(monkeypatch, end=50)
         lane = rig.lane("lane1")
         rig.unit._unretracted.add("lane1")
-        rig.unit._move_lane(lane, 0.0, True)
+        rig.unit._move_lane(lane, 0.0, True, gcmd=GCMD)
         assert rig.pulled == 100.0
         assert rig.feeds == pytest.approx([60.0])
         assert lane.set_tool_loaded.calls == []
@@ -5231,14 +5244,14 @@ class TestAfcBMCUMoveLane:
                                                      ) -> None:
         rig = self._lost(monkeypatch, end=3)
         rig.extruder.lane_loaded = "lane2"
-        rig.unit._move_lane(rig.lane("lane1"), 0.0, True)
+        rig.unit._move_lane(rig.lane("lane1"), 0.0, True, gcmd=GCMD)
         assert rig.pulled is None
 
     def test_a_head_whose_sensor_reads_clear_is_not_probed(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = self._lost(monkeypatch, end=3)
         rig.lane("lane1").sensor_readings = [False]
-        rig.unit._move_lane(rig.lane("lane1"), 0.0, True)
+        rig.unit._move_lane(rig.lane("lane1"), 0.0, True, gcmd=GCMD)
         assert rig.pulled is None
 
     def test_a_head_without_a_sensor_or_a_lane_without_filament_did_not_lose_it(
@@ -5256,10 +5269,10 @@ class TestAfcBMCUMoveLane:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = self._rig(monkeypatch, end=3)
         lane = rig.lane("lane1")
-        rig.unit._move_lane(lane, 0.0, True)
+        rig.unit._move_lane(lane, 0.0, True, gcmd=GCMD)
         assert rig.pulled == 100.0
         assert rig.feeds == pytest.approx([60.0])
-        assert lane.set_tool_loaded.calls == [((), {})]
+        assert lane.set_tool_loaded.calls == [((), {"gcmd": GCMD})]
         assert rig.logger.messages == [
             ("info", "BMCU BMCU_1: lane1 PREP pull: buffer 50->3%, moved 60.0mm of 100.0mm"),
             ("raw", "lane1 is held by the gears of extruder; marking it loaded")]
@@ -5268,7 +5281,7 @@ class TestAfcBMCUMoveLane:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = self._rig(monkeypatch, end=48, moved=100.0)
         lane = rig.lane("lane1")
-        rig.unit._move_lane(lane, 0.0, True)
+        rig.unit._move_lane(lane, 0.0, True, gcmd=GCMD)
         assert rig.feeds == pytest.approx([100.0])
         assert lane.set_tool_loaded.calls == []
         assert rig.logger.messages == [
@@ -5276,15 +5289,15 @@ class TestAfcBMCUMoveLane:
 
     def test_the_buffer_limit_itself_is_not_held(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = self._rig(monkeypatch, end=PREP_HELD_BUFFER_PCT)
-        rig.unit._move_lane(rig.lane("lane1"), 0.0, True)
+        rig.unit._move_lane(rig.lane("lane1"), 0.0, True, gcmd=GCMD)
         assert rig.lane("lane1").set_tool_loaded.calls == []
 
     def test_a_jam_at_the_limit_counts_as_held_and_is_still_pushed_back(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = self._rig(monkeypatch, end=2, moved=40.0, pull_error=BMCUError("jammed"))
         lane = rig.lane("lane1")
-        rig.unit._move_lane(lane, 0.0, True)
-        assert lane.set_tool_loaded.calls == [((), {})]
+        rig.unit._move_lane(lane, 0.0, True, gcmd=GCMD)
+        assert lane.set_tool_loaded.calls == [((), {"gcmd": GCMD})]
         assert rig.feeds == pytest.approx([40.0])
         assert rig.logger.messages[0] == ("info", "BMCU BMCU_1: lane1 PREP pull ended: jammed")
 
@@ -5292,7 +5305,7 @@ class TestAfcBMCUMoveLane:
         rig = self._rig(monkeypatch)
         lane = rig.lane("lane1")
         lane.dist_hub = 60.0
-        rig.unit._move_lane(lane, 0.0, True)
+        rig.unit._move_lane(lane, 0.0, True, gcmd=GCMD)
         assert rig.pulled == 60.0
 
     def test_a_cap_below_the_firmware_minimum_skips_the_pull(
@@ -5300,13 +5313,13 @@ class TestAfcBMCUMoveLane:
         rig = self._rig(monkeypatch)
         lane = rig.lane("lane1")
         lane.dist_hub = PREP_PULL_MIN_MM - 1.0
-        rig.unit._move_lane(lane, 0.0, True)
+        rig.unit._move_lane(lane, 0.0, True, gcmd=GCMD)
         assert rig.pulled is None
 
     def test_a_pull_that_moved_nothing_feeds_nothing(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = self._rig(monkeypatch, end=50, moved=0.0, pull_error=BMCUError("link"))
-        rig.unit._move_lane(rig.lane("lane1"), 0.0, True)
+        rig.unit._move_lane(rig.lane("lane1"), 0.0, True, gcmd=GCMD)
         assert rig.feeds == []
         assert rig.lane("lane1").set_tool_loaded.calls == []
 
@@ -5316,7 +5329,7 @@ class TestAfcBMCUMoveLane:
         def feed(_conn: Any, _channel: int, _millimeters: float) -> Dict[str, Any]:
             raise BMCUError("gate")
         monkeypatch.setattr(rig.unit, "_feed_distance", feed)
-        rig.unit._move_lane(rig.lane("lane1"), 0.0, True)
+        rig.unit._move_lane(rig.lane("lane1"), 0.0, True, gcmd=GCMD)
         assert rig.logger.messages[-1] == (
             "warning", "BMCU BMCU_1: lane1 not fed back after its PREP pull: gate")
 
@@ -5325,7 +5338,7 @@ class TestAfcBMCUMoveLane:
         rig = self._rig(monkeypatch)
         lane = rig.lane("lane1")
         lane.prep_state = True
-        assert rig.unit._move_lane(lane, 0.0, False) is True
+        assert rig.unit._move_lane(lane, 0.0, False, gcmd=GCMD) is True
         assert rig.pulled is None
 
     def test_no_link_leaves_the_lane_still(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5333,7 +5346,7 @@ class TestAfcBMCUMoveLane:
         lane = rig.lane("lane1")
         lane.prep_state = False
         monkeypatch.setattr(rig.unit, "_connected", lambda: None)
-        assert rig.unit._move_lane(lane, 0.0, True) is False
+        assert rig.unit._move_lane(lane, 0.0, True, gcmd=GCMD) is False
         assert rig.pulled is None
 
     def test_returns_the_prep_state_after_the_move(
@@ -5341,12 +5354,12 @@ class TestAfcBMCUMoveLane:
         rig = self._rig(monkeypatch)
         lane = rig.lane("lane1")
         lane.prep_state = True
-        assert rig.unit._move_lane(lane, 0.0, True) is True
+        assert rig.unit._move_lane(lane, 0.0, True, gcmd=GCMD) is True
 
     def test_printing_skips_the_pull(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = self._rig(monkeypatch)
         monkeypatch.setattr(rig.unit, "_is_printing", lambda: True)
-        rig.unit._move_lane(rig.lane("lane1"), 0.0, True)
+        rig.unit._move_lane(rig.lane("lane1"), 0.0, True, gcmd=GCMD)
         assert rig.pulled is None
 
     def test_a_lane_already_loaded_skips_the_pull(
@@ -5354,33 +5367,33 @@ class TestAfcBMCUMoveLane:
         rig = self._rig(monkeypatch)
         lane = rig.lane("lane1")
         lane.tool_loaded = True
-        rig.unit._move_lane(lane, 0.0, True)
+        rig.unit._move_lane(lane, 0.0, True, gcmd=GCMD)
         assert rig.pulled is None
 
     def test_another_lane_in_the_head_skips_the_pull(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = self._rig(monkeypatch)
         monkeypatch.setattr(rig.unit, "_head_holders", lambda _lane, _conn: ["lane2"])
-        rig.unit._move_lane(rig.lane("lane1"), 0.0, True)
+        rig.unit._move_lane(rig.lane("lane1"), 0.0, True, gcmd=GCMD)
         assert rig.pulled is None
 
     def test_a_committed_route_skips_the_pull(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = self._rig(monkeypatch)
         monkeypatch.setattr(rig.conn, "channel_route", lambda _channel: ROUTE_LOADED)
-        rig.unit._move_lane(rig.lane("lane1"), 0.0, True)
+        rig.unit._move_lane(rig.lane("lane1"), 0.0, True, gcmd=GCMD)
         assert rig.pulled is None
 
     def test_an_uncalibrated_channel_skips_the_pull(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = self._rig(monkeypatch)
         monkeypatch.setattr(rig.conn, "channel_calibrated", lambda _channel: False)
-        rig.unit._move_lane(rig.lane("lane1"), 0.0, True)
+        rig.unit._move_lane(rig.lane("lane1"), 0.0, True, gcmd=GCMD)
         assert rig.pulled is None
 
     def test_the_route_is_committed_empty_again(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = self._rig(monkeypatch)
         rig.wire.route[0] = ROUTE_UNCERTAIN
-        rig.unit._move_lane(rig.lane("lane1"))
+        rig.unit._move_lane(rig.lane("lane1"), gcmd=GCMD)
         assert [item[3] for item in rig.wire.sent(MSG_MARK_UNLOADED)] == [b"\x00"]
         assert rig.wire.route[0] == ROUTE_EMPTY
 
@@ -5394,7 +5407,7 @@ class TestAfcBMCUDispatchLoadRunout:
         lane.extruder_obj.lane_loaded = "lane1"
         monkeypatch.setattr(rig.unit, "check_runout", lambda _lane: False)
         rig.logger.messages.clear()
-        rig.unit._dispatch_load_runout(lane, 1.0, False)
+        rig.unit._dispatch_load_runout(lane, 1.0, False, gcmd=GCMD)
         assert lane.handle_load_runout.calls == []
         assert lane.tool_loaded is True
         assert lane.extruder_obj.lane_loaded == "lane1"
@@ -5408,7 +5421,7 @@ class TestAfcBMCUDispatchLoadRunout:
         lane = rig.lane("lane1")
         lane.extruder_obj.lane_loaded = "lane1"
         monkeypatch.setattr(rig.unit, "check_runout", lambda _lane: True)
-        rig.unit._dispatch_load_runout(lane, 1.0, False)
+        rig.unit._dispatch_load_runout(lane, 1.0, False, gcmd=GCMD)
         assert lane.handle_load_runout.calls == [((1.0, False), {})]
 
     def test_a_channel_emptying_for_a_lane_no_head_holds_reaches_afc(
@@ -5417,7 +5430,7 @@ class TestAfcBMCUDispatchLoadRunout:
         lane = rig.lane("lane1")
         lane.extruder_obj.lane_loaded = "lane2"
         monkeypatch.setattr(rig.unit, "check_runout", lambda _lane: False)
-        rig.unit._dispatch_load_runout(lane, 1.0, False)
+        rig.unit._dispatch_load_runout(lane, 1.0, False, gcmd=GCMD)
         assert lane.handle_load_runout.calls == [((1.0, False), {})]
 
     def test_an_insert_reaches_afc_with_a_head_holding_the_lane(
@@ -5425,13 +5438,13 @@ class TestAfcBMCUDispatchLoadRunout:
         rig = make_unit(monkeypatch, connected=False)
         lane = rig.lane("lane1")
         lane.extruder_obj.lane_loaded = "lane1"
-        rig.unit._dispatch_load_runout(lane, 1.0, True)
+        rig.unit._dispatch_load_runout(lane, 1.0, True, gcmd=GCMD)
         assert lane.handle_load_runout.calls == [((1.0, True), {})]
 
     def test_calls_the_handler(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, connected=False)
         lane = rig.lane("lane1")
-        rig.unit._dispatch_load_runout(lane, 12.5, True)
+        rig.unit._dispatch_load_runout(lane, 12.5, True, gcmd=GCMD)
         assert lane.handle_load_runout.calls == [((12.5, True), {})]
         assert rig.logger.messages == []
         assert rig.afc.error.AFC_error.call_count == 0
@@ -5442,11 +5455,11 @@ class TestAfcBMCUDispatchLoadRunout:
         rig.afc.function.in_print.return_value = True
         lane = rig.lane("lane1")
         lane.handle_load_runout = Recorder(raises=RuntimeError("boom"))  # type: ignore
-        rig.unit._dispatch_load_runout(lane, 1.0, True)
+        rig.unit._dispatch_load_runout(lane, 1.0, True, gcmd=GCMD)
         assert rig.logger.messages == [("error", "lane1: load handling failed: boom")]
         assert rig.afc.error.AFC_error.call_args_list == [(
             ("Lane lane1 load handling failed: boom\nFilament may still be loaded in the "
-             "toolhead, check the toolhead before resuming.",), {"pause": True})]
+             "toolhead, check the toolhead before resuming.",), {"pause": True, "gcmd": GCMD})]
 
     def test_a_failing_runout_outside_a_print_does_not_pause(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5454,11 +5467,11 @@ class TestAfcBMCUDispatchLoadRunout:
         rig.afc.function.in_print.return_value = False
         lane = rig.lane("lane2")
         lane.handle_load_runout = Recorder(raises=RuntimeError("stuck"))  # type: ignore
-        rig.unit._dispatch_load_runout(lane, 1.0, False)
+        rig.unit._dispatch_load_runout(lane, 1.0, False, gcmd=GCMD)
         assert rig.logger.messages == [("error", "lane2: runout handling failed: stuck")]
         assert rig.afc.error.AFC_error.call_args_list == [(
             ("Lane lane2 runout handling failed: stuck\nFilament may still be loaded in the "
-             "toolhead, check the toolhead before resuming.",), {"pause": False})]
+             "toolhead, check the toolhead before resuming.",), {"pause": False, "gcmd": GCMD})]
 
     def test_a_failing_error_report_is_logged_at_debug(self, monkeypatch: pytest.MonkeyPatch
                                                        ) -> None:
@@ -5466,7 +5479,7 @@ class TestAfcBMCUDispatchLoadRunout:
         lane = rig.lane("lane1")
         lane.handle_load_runout = Recorder(raises=RuntimeError("boom"))  # type: ignore
         rig.afc.error.AFC_error.side_effect = RuntimeError("no pause")
-        rig.unit._dispatch_load_runout(lane, 1.0, False)
+        rig.unit._dispatch_load_runout(lane, 1.0, False, gcmd=GCMD)
         assert rig.logger.messages == [
             ("error", "lane1: runout handling failed: boom"),
             ("debug", "Unable to raise AFC error for the failed runout handler")]
@@ -5632,7 +5645,7 @@ class TestAfcBMCULaneLoaded:
         _give_temps(rig, [220])
         lane = rig.lane("lane1")
         lane.color = "336699"
-        rig.unit.lane_loaded(lane)  # type: ignore[arg-type]
+        rig.unit.lane_loaded(lane, gcmd=GCMD)  # type: ignore[arg-type]
         assert lane.current_led_state == "loaded"
         rig.afc.function.afc_led.assert_called_once_with("0,1,0,0", "AFC_Indicator:1")
         assert len(rig.reactor.callbacks) == 1
@@ -5649,7 +5662,7 @@ class TestAfcBMCULaneLoaded:
         rig = make_unit(monkeypatch)
         lane = rig.lane("lane1")
         lane.current_led_state = "loaded"
-        rig.unit.lane_loaded(lane)  # type: ignore[arg-type]
+        rig.unit.lane_loaded(lane, gcmd=GCMD)  # type: ignore[arg-type]
         rig.afc.function.afc_led.assert_not_called()
         assert len(rig.reactor.callbacks) == 1
 
@@ -5657,7 +5670,7 @@ class TestAfcBMCULaneLoaded:
         rig = make_unit(monkeypatch)
         lane = rig.lane("lane1")
         lane.current_led_state = "loaded"
-        rig.unit.lane_loaded(lane, force=True)  # type: ignore[arg-type]
+        rig.unit.lane_loaded(lane, force=True, gcmd=GCMD)  # type: ignore[arg-type]
         rig.afc.function.afc_led.assert_called_once_with("0,1,0,0", "AFC_Indicator:1")
         assert len(rig.reactor.callbacks) == 1
 
@@ -5803,7 +5816,7 @@ class TestAfcBMCUPrepLoad:
     def test_does_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         lane = _stage(rig)
-        assert rig.unit.prep_load(lane) is None
+        assert rig.unit.prep_load(lane, gcmd=GCMD) is None
         assert rig.wire.received == []
         assert rig.logger.messages == []
         assert lane.loaded_to_hub is False
@@ -5817,7 +5830,7 @@ class TestAfcBMCUPrepPostLoad:
         lane = _stage(rig)
         lane._load_state = True
         _script(rig, reason=TARGET, measured_mm=60.0)
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         feeds = rig.wire.sent(MSG_FEED_DISTANCE)
         assert len(feeds) == 1
         assert struct.unpack("<BfBI", feeds[0][3]) == (0, 60.0, 82, 100000)
@@ -5837,7 +5850,7 @@ class TestAfcBMCUPrepPostLoad:
         rig = make_unit(monkeypatch, values={"load_to_hub": True})
         lane = _stage(rig, load_to_hub=False)
         _script(rig, reason=TARGET, measured_mm=60.0)
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert len(rig.wire.sent(MSG_FEED_DISTANCE)) == 1
         assert lane.loaded_to_hub is True
 
@@ -5845,7 +5858,7 @@ class TestAfcBMCUPrepPostLoad:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, values={"load_to_hub": False})
         lane = _stage(rig, load_to_hub=True)
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert rig.wire.sent(MSG_FEED_DISTANCE) == []
         assert lane.loaded_to_hub is False
         assert rig.logger.messages == []
@@ -5855,7 +5868,7 @@ class TestAfcBMCUPrepPostLoad:
                                                   ) -> None:
         rig = make_unit(monkeypatch)
         lane = _stage(rig, load_to_hub=False)
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert rig.wire.sent(MSG_FEED_DISTANCE) == []
         assert lane.loaded_to_hub is False
         assert rig.logger.messages == []
@@ -5864,8 +5877,8 @@ class TestAfcBMCUPrepPostLoad:
         rig = make_unit(monkeypatch)
         lane = _stage(rig, load_to_hub=True, loaded_to_hub=False, prep_state=True)
         rig.unit._unretracted.add("lane1")
-        rig.unit.prep_post_load(lane)
-        rig.unit.on_filament_insert(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
+        rig.unit.on_filament_insert(lane, gcmd=GCMD)
         assert rig.wire.sent(MSG_FEED_DISTANCE) == []
         assert lane.loaded_to_hub is False
         assert rig.unit._unretracted == {"lane1"}
@@ -5875,7 +5888,7 @@ class TestAfcBMCUPrepPostLoad:
         rig = make_unit(monkeypatch)
         lane = _stage(rig, loaded_to_hub=True)
         rig.unit._staged.add("lane1")
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert rig.wire.sent(MSG_FEED_DISTANCE) == []
         assert rig.logger.messages == []
         assert rig.afc.save_vars.call_count == 0
@@ -5885,7 +5898,7 @@ class TestAfcBMCUPrepPostLoad:
         rig = make_unit(monkeypatch)
         lane = _stage(rig, loaded_to_hub=True)
         _script(rig, reason=TARGET, measured_mm=60.0)
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert len(rig.wire.sent(MSG_FEED_DISTANCE)) == 1
         assert rig.unit._staged == {"lane1"}
 
@@ -5895,7 +5908,7 @@ class TestAfcBMCUPrepPostLoad:
         rig = make_unit(monkeypatch)
         lane = _stage(rig)
         getattr(rig.unit, record).add("lane1")
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert rig.wire.sent(MSG_FEED_DISTANCE) == []
         assert rig.afc.save_vars.call_count == 0
 
@@ -5903,14 +5916,14 @@ class TestAfcBMCUPrepPostLoad:
         rig = make_unit(monkeypatch)
         lane = _stage(rig)
         lane.tool_loaded = True
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert rig.wire.sent(MSG_FEED_DISTANCE) == []
         assert rig.afc.save_vars.call_count == 0
 
     def test_lane_without_filament_does_not_feed(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         lane = _stage(rig, prep_state=False)
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert rig.wire.sent(MSG_FEED_DISTANCE) == []
         assert lane.loaded_to_hub is False
         assert rig.logger.messages == []
@@ -5918,7 +5931,7 @@ class TestAfcBMCUPrepPostLoad:
     def test_disconnected_unit_does_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, connected=False)
         lane = _stage(rig)
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert lane.loaded_to_hub is False
         assert rig.logger.messages == []
         assert rig.afc.save_vars.call_count == 0
@@ -5928,7 +5941,7 @@ class TestAfcBMCUPrepPostLoad:
         rig = make_unit(monkeypatch)
         lane = _stage(rig)
         rig.wire.refuse[MSG_FEED_DISTANCE] = 5
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert rig.logger.messages == [
             ("error", "BMCU BMCU_1: staging lane1 at the hub failed: "
                       "BMCU BMCU_1: command rejected, error 5")]
@@ -5941,7 +5954,7 @@ class TestAfcBMCUPrepPostLoad:
         rig = make_unit(monkeypatch)
         lane = _stage(rig)
         rig.unit._feed_distance = Recorder(raises=ValueError("bad distance"))  # type: ignore
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert rig.logger.messages == [
             ("error", "BMCU BMCU_1: staging lane1 at the hub failed: bad distance")]
         assert lane.loaded_to_hub is False
@@ -5951,7 +5964,7 @@ class TestAfcBMCUPrepPostLoad:
         rig = make_unit(monkeypatch)
         lane = _stage(rig)
         _script(rig, state=OP_STATE_FAILED, reason=BUFFER_LIMIT, measured_mm=33.4)
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert rig.logger.messages == [
             ("info", "BMCU BMCU_1: lane1 met resistance after 33mm of 60mm, treating it as "
                      "staged at the merger")]
@@ -5964,7 +5977,7 @@ class TestAfcBMCUPrepPostLoad:
         lane = _stage(rig)
         lane._load_state = True
         _script(rig, state=OP_STATE_FAILED, reason=TIMEOUT, measured_mm=12.0)
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert rig.logger.messages == [
             ("error", "BMCU BMCU_1: staging lane1 at the hub stopped: timeout after 12mm")]
         assert lane.loaded_to_hub is False
@@ -5977,7 +5990,7 @@ class TestAfcBMCUEjectLane:
                                                         ) -> None:
         rig = make_unit(monkeypatch, connected=False)
         lane = _stage(rig, loaded_to_hub=True)
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert rig.logger.messages == [
             ("error", "BMCU BMCU_1: not connected, cannot eject lane1")]
         assert lane.loaded_to_hub is True
@@ -5986,7 +5999,7 @@ class TestAfcBMCUEjectLane:
         rig = make_unit(monkeypatch)
         lane = _stage(rig, loaded_to_hub=True)
         lane.tool_loaded = True
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert rig.logger.messages == [
             ("error", "BMCU BMCU_1: lane1 is loaded in the toolhead, run TOOL_UNLOAD first")]
         assert rig.wire.received == []
@@ -6001,7 +6014,7 @@ class TestAfcBMCUEjectLane:
         push_status(rig)
         rig.wire.received.clear()
         _script(rig, reason=CONTACT)
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert [item[0] for item in rig.wire.received] == [MSG_MARK_UNLOADED,
                                                           MSG_CHANNEL_RETRACT]
         assert rig.wire.sent(MSG_MARK_UNLOADED)[0][3] == b"\x00"
@@ -6026,7 +6039,7 @@ class TestAfcBMCUEjectLane:
             return original(op_id, timeout, *args, **kwargs)
         conn.wait_for_op = wait_for_op  # type: ignore[method-assign]
         _script(rig, reason=CONTACT)
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert rig.unit.unload_timeout == 60.0
         assert waits == [60.0]
 
@@ -6043,7 +6056,7 @@ class TestAfcBMCUEjectLane:
             return original(op_id, timeout, *args, **kwargs)
         conn.wait_for_op = wait_for_op  # type: ignore[method-assign]
         _script(rig, reason=CONTACT)
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert waits == [400.0]
 
     def test_a_retract_that_times_out_is_aborted_with_the_wait(
@@ -6056,7 +6069,7 @@ class TestAfcBMCUEjectLane:
         conn.wait_for_op = Recorder(  # type: ignore[method-assign]
             raises=BMCUTimeoutError("operation 1 did not finish in 60s"))
         rig.wire.received.clear()
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert [item[0] for item in rig.wire.received] == [MSG_CHANNEL_RETRACT, MSG_ABORT_OP]
         assert rig.logger.messages == [(
             "error", "BMCU BMCU_1: eject failed for lane1: operation 1 did not finish in 60s")]
@@ -6071,7 +6084,7 @@ class TestAfcBMCUEjectLane:
         conn.wait_for_op = Recorder(  # type: ignore[method-assign]
             raises=BMCUTimeoutError("operation 1 did not finish in 60s"))
         rig.wire.refuse[MSG_ABORT_OP] = 2
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert len(rig.wire.sent(MSG_ABORT_OP)) == 1
         assert rig.logger.messages == [(
             "error", "BMCU BMCU_1: eject failed for lane1: operation 1 did not finish in 60s")]
@@ -6084,7 +6097,7 @@ class TestAfcBMCUEjectLane:
         monkeypatch.setattr(rig.unit, "_retract_lane", Recorder(result=None))
         connection_of(rig).wait_for_op = Recorder(  # type: ignore[method-assign]
             raises=BMCUError("link dropped"))
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert rig.wire.sent(MSG_ABORT_OP) == []
         assert rig.logger.messages == [
             ("error", "BMCU BMCU_1: eject failed for lane1: link dropped")]
@@ -6096,7 +6109,7 @@ class TestAfcBMCUEjectLane:
         rig = make_unit(monkeypatch)
         lane = _stage(rig, name="lane2", loaded_to_hub=True)
         _script(rig, reason=CONTACT)
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert rig.wire.sent(MSG_MARK_UNLOADED) == []
         assert rig.wire.sent(MSG_CHANNEL_RETRACT)[0][3] == b"\x01"
         assert rig.logger.messages == []
@@ -6109,7 +6122,7 @@ class TestAfcBMCUEjectLane:
         rig.unit._unretracted.update({"lane2", "lane3"})
         monkeypatch.setattr(rig.unit, "_retract_lane", Recorder(result=None))
         _script(rig, reason=CONTACT)
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert rig.unit._unretracted == {"lane3"}
         assert lane.loaded_to_hub is False
         assert rig.logger.messages == []
@@ -6121,7 +6134,7 @@ class TestAfcBMCUEjectLane:
         rig.unit._unretracted.update({"lane3", "lane4"})
         monkeypatch.setattr(rig.unit, "_retract_lane", Recorder(result=None))
         assert connection_of(rig).channel_present(2) is False
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert rig.unit._unretracted == {"lane4"}
         assert lane.loaded_to_hub is False
         assert rig.logger.messages == [
@@ -6131,7 +6144,7 @@ class TestAfcBMCUEjectLane:
                                                          ) -> None:
         rig = make_unit(monkeypatch)
         lane = _stage(rig, name="lane3", loaded_to_hub=True)
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert rig.wire.sent(MSG_CHANNEL_RETRACT) == []
         assert rig.logger.messages == [
             ("info", "BMCU BMCU_1: no filament in channel 3 to eject for lane3")]
@@ -6144,7 +6157,7 @@ class TestAfcBMCUEjectLane:
         rig.unit._unretracted.add("lane1")
         monkeypatch.setattr(rig.unit, "_retract_lane", Recorder(result=None))
         _script(rig, state=OP_STATE_FAILED, reason=NO_FILAMENT, measured_mm=41.2)
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert rig.logger.messages == [
             ("error", "BMCU BMCU_1: eject of lane1 stopped: no_filament after 41mm")]
         assert lane.loaded_to_hub is True
@@ -6157,7 +6170,7 @@ class TestAfcBMCUEjectLane:
         rig.unit._unretracted.add("lane1")
         monkeypatch.setattr(rig.unit, "_retract_lane", Recorder(result=None))
         rig.wire.refuse[MSG_CHANNEL_RETRACT] = 9
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert rig.logger.messages == [
             ("error", "BMCU BMCU_1: eject failed for lane1: "
                       "BMCU BMCU_1: command rejected, error 9")]
@@ -6287,14 +6300,14 @@ class TestAfcBMCUOnFilamentInsert:
         order: List[str] = []
         stage = Recorder()
 
-        def prep(arg: Any) -> None:
+        def prep(arg: Any, *, gcmd: Any) -> None:
             order.append("prep")
             stage(arg)
 
         rig.unit.prep_post_load = prep  # type: ignore[method-assign]
         rig.printer.register_event_handler("afc:lane_inserted",
                                            lambda arg: order.append(f"event {arg.name}"))
-        rig.unit.on_filament_insert(lane)
+        rig.unit.on_filament_insert(lane, gcmd=GCMD)
         assert stage.calls == [((lane,), {})]
         assert order == ["prep", "event lane1"]
         assert rig.logger.messages == []
@@ -6307,7 +6320,7 @@ class TestAfcBMCUOnFilamentInsert:
         rig.unit.prep_post_load = Recorder(raises=RuntimeError("boom"))  # type: ignore
         rig.printer.register_event_handler("afc:lane_inserted",
                                            lambda arg: events.append(arg.name))
-        rig.unit.on_filament_insert(lane)
+        rig.unit.on_filament_insert(lane, gcmd=GCMD)
         assert rig.logger.messages == [
             ("error", "BMCU BMCU_1: prep_post_load error for lane2: boom")]
         assert events == ["lane2"]
@@ -6320,7 +6333,7 @@ class TestAfcBMCUOnFilamentInsert:
         rig.printer.register_event_handler("afc:lane_inserted",
                                            lambda arg: events.append(arg.name))
         _script(rig, reason=TARGET, measured_mm=60.0)
-        rig.unit.on_filament_insert(lane)
+        rig.unit.on_filament_insert(lane, gcmd=GCMD)
         assert len(rig.wire.sent(MSG_FEED_DISTANCE)) == 1
         assert lane.loaded_to_hub is True
         assert events == ["lane1"]
@@ -6332,7 +6345,7 @@ class TestAfcBMCUOnFilamentRemove:
         rig = make_unit(monkeypatch)
         lane = _stage(rig, loaded_to_hub=True)
         lane._load_state = True
-        rig.unit.on_filament_remove(lane)
+        rig.unit.on_filament_remove(lane, gcmd=GCMD)
         assert lane.loaded_to_hub is False
         assert lane._load_state is False
         assert rig.logger.messages == []
@@ -6341,7 +6354,7 @@ class TestAfcBMCUOnFilamentRemove:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         rig.unit._unretracted.update({"lane1", "lane2"})
-        rig.unit.on_filament_remove(rig.lane("lane1"))
+        rig.unit.on_filament_remove(rig.lane("lane1"), gcmd=GCMD)
         assert rig.unit._unretracted == {"lane2"}
 
     def test_a_lane_in_the_toolhead_keeps_the_virtual_hub_signal(
@@ -6350,7 +6363,7 @@ class TestAfcBMCUOnFilamentRemove:
         lane = _stage(rig, loaded_to_hub=True)
         lane.tool_loaded = True
         lane._load_state = False
-        rig.unit.on_filament_remove(lane)
+        rig.unit.on_filament_remove(lane, gcmd=GCMD)
         assert lane.loaded_to_hub is False
         assert lane._load_state is True
 
@@ -6379,9 +6392,9 @@ class TestAfcBMCUSystemTest:
     def test_disconnected_unit_fails_the_prep(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, connected=False)
         lane = rig.lane("lane1")
-        assert rig.unit.system_Test(lane, 0.0, False, False) is False
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is False
         assert rig.logger.messages == _log(NOT_CONNECTED)
-        assert lane.unsync_to_extruder.calls == [((False,), {})]
+        assert lane.unsync_to_extruder.calls == [((False,), {"gcmd": GCMD})]
         assert lane.send_lane_data.call_count == 1
         assert lane.do_enable.calls == [((False,), {})]
         assert lane.set_afc_prep_done.call_count == 1
@@ -6395,7 +6408,7 @@ class TestAfcBMCUSystemTest:
         lane.loaded_to_hub = True
         rig.unit._unretracted.add("lane3")
         lane._load_state = True
-        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is True
         assert rig.logger.messages == [
             ("info", "lane3 tool cmd: T0  " + EMPTY)]
         assert lane.prep_state is False
@@ -6409,7 +6422,7 @@ class TestAfcBMCUSystemTest:
                                                       ) -> None:
         rig = make_unit(monkeypatch)
         lane = rig.lane("lane1")
-        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is True
         assert lane.prep_state is True
         assert rig.logger.messages == _log(LOCKED)
 
@@ -6419,7 +6432,7 @@ class TestAfcBMCUSystemTest:
         lane = rig.lane("lane1")
         illuminate = Recorder()
         rig.unit.lane_illuminate_spool = illuminate  # type: ignore[method-assign]
-        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is True
         assert lane.status == AFCLaneState.LOADED
         assert lane.current_led_state == "loaded"
         assert illuminate.calls == [((lane,), {})]
@@ -6435,7 +6448,7 @@ class TestAfcBMCUSystemTest:
         lane = rig.lane("lane1")
         connection_of(rig).refresh = Recorder(  # type: ignore[method-assign]
             raises=BMCUError("link busy"))
-        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is True
         assert rig.logger.messages == [
             ("debug", "BMCU BMCU_1: status refresh failed during PREP: link busy")] + _log(LOCKED)
 
@@ -6444,7 +6457,7 @@ class TestAfcBMCUSystemTest:
         rig = make_unit(monkeypatch)
         lane = rig.lane("lane1")
         rig.wire.present[0] = 0
-        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is True
         assert len(rig.wire.sent(MSG_GET_STATUS)) == 1
         assert lane.prep_state is False
         assert rig.logger.messages == _log(EMPTY)
@@ -6454,14 +6467,14 @@ class TestAfcBMCUSystemTest:
         rig = make_unit(monkeypatch)
         lane = rig.lane("lane1")
         rig.wire.cal_mask = 0x0E
-        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is True
         assert rig.logger.messages == _log(NOT_CALIBRATED + LOCKED)
 
     def test_a_calibrated_buffer_has_no_warning(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         lane = rig.lane("lane1")
         rig.wire.cal_mask = 0x01
-        rig.unit.system_Test(lane, 0.0, False, False)
+        rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD)
         assert rig.logger.messages == _log(LOCKED)
 
     def test_absent_filament_with_the_hub_signal_set_is_a_fault(
@@ -6469,7 +6482,7 @@ class TestAfcBMCUSystemTest:
         rig = make_unit(monkeypatch, hub_virtual=False)
         lane = rig.lane("lane3")
         lane._load_state = True
-        assert rig.unit.system_Test(lane, 0.0, False, False) is False
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is False
         assert lane.current_led_state == "fault"
         assert lane.status is None
         assert lane._load_state is True
@@ -6483,7 +6496,7 @@ class TestAfcBMCUSystemTest:
         rig = make_unit(monkeypatch, hub_virtual=False)
         lane = rig.lane("lane3")
         lane._load_state = False
-        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is True
         assert lane.current_led_state == "not_ready"
         assert rig.logger.messages == [("info", "lane3 tool cmd: T0  " + EMPTY)]
 
@@ -6499,11 +6512,11 @@ class TestAfcBMCUSystemTest:
         lane.loaded_to_hub = False
         events: List[Any] = []
         rig.printer.register_event_handler("afc:tool_loaded", events.append)
-        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is True
         assert lane.loaded_to_hub is True
         assert lane._load_state is True
         assert lane.sync_to_extruder.call_count == 1
-        assert lane.extruder_obj.prep_on_shuttle_check.calls == [((lane,), {})]
+        assert lane.extruder_obj.prep_on_shuttle_check.calls == [((lane,), {"gcmd": GCMD})]
         assert rig.afc.spool.set_active_spool.call_args_list == [((7,), {})]
         assert lane.current_led_state == "tool_loaded"
         assert lane.status == AFCLaneState.TOOLED
@@ -6524,7 +6537,7 @@ class TestAfcBMCUSystemTest:
         events: List[Any] = []
         rig.printer.register_event_handler("afc:tool_loaded", events.append)
         lane.unit_obj = rig.unit
-        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is True
         assert lane.current_led_state == "tool_loaded_idle"
         assert lane.status == AFCLaneState.LOADED
         assert rig.afc.spool.set_active_spool.call_count == 0
@@ -6540,7 +6553,7 @@ class TestAfcBMCUSystemTest:
         lane.sensor = True
         rig.afc.current = "lane1"
         rig.wire.refuse[MSG_SET_MOTION] = 3
-        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is True
         assert rig.logger.messages == [
             ("warning", "BMCU BMCU_1: could not resume following for lane1: "
                         "BMCU BMCU_1: command rejected, error 3")] + _log(LOCKED + "")
@@ -6553,7 +6566,7 @@ class TestAfcBMCUSystemTest:
         lane.tool_loaded = True
         lane.extruder_obj.lane_loaded = "lane2"
         rig.afc.current = "lane1"
-        rig.unit.system_Test(lane, 0.0, False, False)
+        rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD)
         assert lane.sync_to_extruder.call_count == 0
         assert lane.status == AFCLaneState.LOADED
         assert lane.loaded_to_hub is True
@@ -6567,7 +6580,7 @@ class TestAfcBMCUSystemTest:
         lane.tool_loaded = False
         lane.extruder_obj.lane_loaded = "lane1"
         rig.afc.current = "lane1"
-        rig.unit.system_Test(lane, 0.0, False, False)
+        rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD)
         assert lane.sync_to_extruder.call_count == 0
         assert lane.status == AFCLaneState.LOADED
         assert rig.wire.sent(MSG_SET_MOTION) == []
@@ -6577,20 +6590,20 @@ class TestAfcBMCUSystemTest:
                                                   ) -> None:
         rig = make_unit(monkeypatch)
         lane = rig.lane("lane1")
-        rig.unit.system_Test(lane, 0.0, True, False)
+        rig.unit.system_Test(lane, 0.0, True, False, gcmd=GCMD)
         assert rig.afc.function.TcmdAssign.call_args_list == [((lane,), {})]
 
     def test_without_assign_tcmd_nothing_is_assigned(self, monkeypatch: pytest.MonkeyPatch
                                                      ) -> None:
         rig = make_unit(monkeypatch)
-        rig.unit.system_Test(rig.lane("lane1"), 0.0, False, False)
+        rig.unit.system_Test(rig.lane("lane1"), 0.0, False, False, gcmd=GCMD)
         assert rig.afc.function.TcmdAssign.call_count == 0
 
     def test_prep_waits_for_the_first_connect(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         waited = Recorder()
         rig.unit._wait_first_connect = waited  # type: ignore[method-assign]
-        rig.unit.system_Test(rig.lane("lane1"), 0.0, False, False)
+        rig.unit.system_Test(rig.lane("lane1"), 0.0, False, False, gcmd=GCMD)
         assert waited.calls == [((), {})]
 
 
@@ -7260,7 +7273,7 @@ class TestAfcBMCUPullHome:
 class TestAfcBMCUCalibrateLaneRefusals:
     @staticmethod
     def _refused(rig: UnitRig, name: str, text: str) -> None:
-        assert rig.unit.calibrate_lane(rig.lane(name), 0.0) == (False, text, 0)
+        assert rig.unit.calibrate_lane(rig.lane(name), 0.0, gcmd=GCMD) == (False, text, 0)
         assert rig.wire.received == []
         assert rig.unit._operation_active is False
         assert rig.unit._prev_states_stale is False
@@ -7268,7 +7281,7 @@ class TestAfcBMCUCalibrateLaneRefusals:
 
     def test_no_link(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, connected=False)
-        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0) == (
+        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0, gcmd=GCMD) == (
             False, "BMCU not connected", 0)
 
     def test_a_buffer_not_calibrated(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -7311,20 +7324,21 @@ class TestAfcBMCUCalibrateLaneRefusals:
     def test_a_staged_lane_is_not_in_the_way(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, tool_start=None)
         rig.unit._staged.add("lane2")
-        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0) == (
+        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0, gcmd=GCMD) == (
             True, "calibration_lane", 0)
 
     def test_the_lanes_own_strand_is_not_a_refusal(self, monkeypatch: pytest.MonkeyPatch
                                                    ) -> None:
         rig = make_unit(monkeypatch, tool_start=None)
         rig.unit._unretracted.add("lane1")
-        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0) == (
+        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0, gcmd=GCMD) == (
             True, "calibration_lane", 0)
 
     def test_refused_on_a_prestaged_lane(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         _prestage(rig, "lane2")
-        assert rig.unit.calibrate_lane(rig.lane("lane2"), 5.0) == (False, LANE2_PRESTAGED, 0)
+        assert rig.unit.calibrate_lane(rig.lane("lane2"), 5.0,
+                                       gcmd=GCMD) == (False, LANE2_PRESTAGED, 0)
         assert rig.wire.received == []
         assert rig.unit._parked_swap_prestaged[1]["lane"] == "lane2"
 
@@ -7333,7 +7347,7 @@ class TestAfcBMCUCalibrateLaneRefusals:
         rig = make_unit(monkeypatch)
         _prestage(rig, "lane1")
         assert rig.unit._parked_swap_calibration_refusal([rig.lane("lane2")]) == ""
-        result = rig.unit.calibrate_lane(rig.lane("lane2"), 5.0)
+        result = rig.unit.calibrate_lane(rig.lane("lane2"), 5.0, gcmd=GCMD)
         assert not result[1].startswith("BMCU BMCU_1: calibration refused.")
 
 
@@ -7342,7 +7356,7 @@ class TestAfcBMCUCalibrateLaneNoSensor:
                                                  ) -> None:
         rig = make_unit(monkeypatch, tool_start=None)
         lane = rig.lane("lane1")
-        assert rig.unit.calibrate_lane(lane, 0.0) == (True, "calibration_lane", 0)
+        assert rig.unit.calibrate_lane(lane, 0.0, gcmd=GCMD) == (True, "calibration_lane", 0)
         assert rig.wire.received == []
         assert lane.extruder_obj.clear_stale_sensor_state.called is False
         assert lane.dist_hub == 60.0
@@ -7353,7 +7367,8 @@ class TestAfcBMCUCalibrateLaneNoSensor:
 
     def test_a_virtual_sensor_is_no_sensor(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, tool_start="virtual")
-        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0) == (True, "calibration_lane", 0)
+        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0,
+                                       gcmd=GCMD) == (True, "calibration_lane", 0)
         assert rig.wire.received == []
 
 
@@ -7381,25 +7396,26 @@ class TestAfcBMCUCalibrateLaneTool:
                                                         ) -> None:
         rig, measure, runner = self._rig(monkeypatch)
         lane = rig.lane("lane1")
-        assert rig.unit.calibrate_lane(lane, 0.0) == (True, "measured", 0)
+        assert rig.unit.calibrate_lane(lane, 0.0, gcmd=GCMD) == (True, "measured", 0)
         assert self._scripts(runner) == [
             "AFC_SELECT_TOOL TOOL=extruder", "PARK_HEAD", "AFC_UNSELECT_TOOL"]
         assert rig.afc.function.check_homed.call_args_list == [
-            (("Printer needs to be homed before calibrating dist_hub to the merger",), {})]
-        assert measure.calls == [((connection_of(rig), lane, 0), {})]
+            (("Printer needs to be homed before calibrating dist_hub to the merger",),
+             {"gcmd": GCMD})]
+        assert measure.calls == [((connection_of(rig), lane, 0), {"gcmd": GCMD})]
         assert rig.unit._operation_active is False
         assert rig.unit._prev_states_stale is True
 
     def test_without_a_park_command_none_runs(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, _measure, runner = self._rig(monkeypatch, park_cmd=None)
-        rig.unit.calibrate_lane(rig.lane("lane1"), 0.0)
+        rig.unit.calibrate_lane(rig.lane("lane1"), 0.0, gcmd=GCMD)
         assert self._scripts(runner) == ["AFC_SELECT_TOOL TOOL=extruder", "AFC_UNSELECT_TOOL"]
 
     @pytest.mark.parametrize("snapmaker, park", [(True, False), (False, True), (False, False)])
     def test_both_the_snapmaker_printer_and_park_pre_load_are_needed(
             self, monkeypatch: pytest.MonkeyPatch, snapmaker: bool, park: bool) -> None:
         rig, measure, runner = self._rig(monkeypatch, snapmaker=snapmaker, park=park)
-        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0) == (True, "measured", 0)
+        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0, gcmd=GCMD) == (True, "measured", 0)
         assert self._scripts(runner) == []
         assert rig.afc.function.check_homed.called is False
         assert measure.called is True
@@ -7408,7 +7424,7 @@ class TestAfcBMCUCalibrateLaneTool:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, measure, runner = self._rig(monkeypatch)
         rig.afc.function.check_homed.return_value = False
-        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0) == (
+        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0, gcmd=GCMD) == (
             False, "Printer needs to be homed before calibrating dist_hub to the merger", 0)
         assert self._scripts(runner) == []
         assert measure.called is False
@@ -7418,7 +7434,7 @@ class TestAfcBMCUCalibrateLaneTool:
             self, monkeypatch: pytest.MonkeyPatch, selected: Any) -> None:
         rig, measure, runner = self._rig(monkeypatch)
         rig.afc.function.get_current_extruder_obj.return_value = selected
-        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0) == (
+        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0, gcmd=GCMD) == (
             False, "Failed to select tool 'extruder' before dist_hub calibration", 0)
         assert self._scripts(runner) == ["AFC_SELECT_TOOL TOOL=extruder", "AFC_UNSELECT_TOOL"]
         assert measure.called is False
@@ -7428,7 +7444,7 @@ class TestAfcBMCUCalibrateLaneTool:
         rig, _measure, runner = self._rig(monkeypatch)
         monkeypatch.setattr(rig.unit, "_measure_dist_hub", Recorder(raises=RuntimeError("x")))
         with pytest.raises(RuntimeError):
-            rig.unit.calibrate_lane(rig.lane("lane1"), 0.0)
+            rig.unit.calibrate_lane(rig.lane("lane1"), 0.0, gcmd=GCMD)
         assert self._scripts(runner)[-1] == "AFC_UNSELECT_TOOL"
         assert rig.unit._operation_active is False
 
@@ -7448,21 +7464,21 @@ class TestAfcBMCUCalibrateLaneU1:
                                                       ) -> None:
         rig, prepare, measure = self._rig(monkeypatch, None)
         lane = rig.lane("lane1")
-        assert rig.unit.calibrate_lane(lane, 0.0) == (True, "measured", 0)
+        assert rig.unit.calibrate_lane(lane, 0.0, gcmd=GCMD) == (True, "measured", 0)
         assert prepare.calls == [((lane, rig.extruder), {})]
         assert measure.called is True
 
     def test_a_head_that_cannot_be_prepared_is_refused(self, monkeypatch: pytest.MonkeyPatch
                                                        ) -> None:
         rig, _prepare, measure = self._rig(monkeypatch, "the head is not selected")
-        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0) == (
+        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0, gcmd=GCMD) == (
             False, "the head is not selected", 0)
         assert measure.called is False
 
     def test_another_head_is_not_prepared(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, prepare, measure = self._rig(monkeypatch, "x")
         rig.extruder.filament_sensor_name = None
-        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0) == (True, "measured", 0)
+        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0, gcmd=GCMD) == (True, "measured", 0)
         assert prepare.called is False
 
     def test_a_refusal_after_the_tool_was_selected_unselects_it(
@@ -7473,7 +7489,7 @@ class TestAfcBMCUCalibrateLaneU1:
         rig.afc.park_pre_load_cmd = None  # type: ignore[attr-defined]
         rig.afc.function.check_homed.return_value = True
         rig.afc.function.get_current_extruder_obj.return_value = rig.extruder
-        rig.unit.calibrate_lane(rig.lane("lane1"), 0.0)
+        rig.unit.calibrate_lane(rig.lane("lane1"), 0.0, gcmd=GCMD)
         scripts = [call.args[0] for call in rig.afc.gcode.run_script_from_command.call_args_list]
         assert scripts == ["AFC_SELECT_TOOL TOOL=extruder", "AFC_UNSELECT_TOOL"]
 
@@ -7495,7 +7511,7 @@ class TestAfcBMCUMeasureDistHub:
                                                point: float) -> None:
         rig, feeds, pulls = self._rig(monkeypatch, rows, route=route)
         lane = rig.lane("lane1")
-        result = rig.unit.calibrate_lane(lane, 0.0)
+        result = rig.unit.calibrate_lane(lane, 0.0, gcmd=GCMD)
         assert result == (True, f"lane1 dist_hub {point} mm", 0)
         assert lane.dist_hub == point
         assert rig.afc.function.ConfigRewrite.call_args_list == [
@@ -7526,12 +7542,12 @@ class TestAfcBMCUMeasureDistHub:
         monkeypatch.setattr(rig.unit, "_merger_verdict", spy)
         rig.wire.meters[0] = 2.5
         connection_of(rig).refresh()
-        rig.unit.calibrate_lane(rig.lane("lane1"), 0.0)
+        rig.unit.calibrate_lane(rig.lane("lane1"), 0.0, gcmd=GCMD)
         assert seen == [(B1_6NOV, B1_6NOV_ROUTE, True)]
 
     def test_a_bump_is_saved_with_its_source(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, _feeds, _pulls = self._rig(monkeypatch, _profile((50, 25), (62, 2), (50, 14)))
-        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0) == (
+        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0, gcmd=GCMD) == (
             True, "lane1 dist_hub 1000.0 mm", 0)
         assert rig.logger.messages[-1] == (
             "raw", "lane1 dist_hub: 1000.0 mm (merger found by the buffer: bump)")
@@ -7540,7 +7556,7 @@ class TestAfcBMCUMeasureDistHub:
                                                         ) -> None:
         rig, _feeds, _pulls = self._rig(monkeypatch, B3_6NOV, route=B3_6NOV_ROUTE)
         lane = rig.lane("lane1")
-        assert rig.unit.calibrate_lane(lane, 0.0) == (True, "calibration_lane", 0)
+        assert rig.unit.calibrate_lane(lane, 0.0, gcmd=GCMD) == (True, "calibration_lane", 0)
         assert lane.dist_hub == 60.0
         assert rig.afc.function.ConfigRewrite.called is False
         assert rig.unit._merger_measures == {}
@@ -7554,7 +7570,8 @@ class TestAfcBMCUMeasureDistHub:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, _feeds, _pulls = self._rig(monkeypatch, B1_6NOV, route=B1_6NOV_ROUTE)
         rig.unit._merger_measures = {"lane2": {"route_mm": 1700.0, "merger_mm": 1000.0}}
-        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0) == (True, "calibration_lane", 0)
+        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0,
+                                       gcmd=GCMD) == (True, "calibration_lane", 0)
         assert rig.unit._measured_routes == {"lane1": B1_6NOV_ROUTE}
         assert rig.lane("lane1").dist_hub == 60.0
 
@@ -7563,7 +7580,7 @@ class TestAfcBMCUMeasureDistHub:
         rig, _feeds, _pulls = self._rig(monkeypatch, B4_5NOV, arrive=False)
         rig.unit._measured_routes = {"lane1": 1500.0}
         lane = rig.lane("lane1")
-        assert rig.unit.calibrate_lane(lane, 0.0) == (True, "calibration_lane", 0)
+        assert rig.unit.calibrate_lane(lane, 0.0, gcmd=GCMD) == (True, "calibration_lane", 0)
         assert rig.unit._measured_routes == {}
         assert lane.dist_hub == 60.0
         assert rig.afc.function.ConfigRewrite.called is False
@@ -7572,7 +7589,7 @@ class TestAfcBMCUMeasureDistHub:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, _feeds, _pulls = self._rig(monkeypatch, B1_6NOV)
         rig.unit._measured_routes = {"lane1": 1.0, "lane2": 2.0}
-        rig.unit.calibrate_lane(rig.lane("lane1"), 0.0)
+        rig.unit.calibrate_lane(rig.lane("lane1"), 0.0, gcmd=GCMD)
         assert rig.unit._measured_routes == {"lane2": 2.0}
 
     def test_the_saved_lane_is_staged_at_the_merger(self, monkeypatch: pytest.MonkeyPatch
@@ -7581,7 +7598,7 @@ class TestAfcBMCUMeasureDistHub:
         lane = rig.lane("lane1")
         lane.load_to_hub = True
         _script(rig, reason=TARGET, measured_mm=919.0)
-        assert rig.unit.calibrate_lane(lane, 0.0) == (True, "lane1 dist_hub 919.0 mm", 0)
+        assert rig.unit.calibrate_lane(lane, 0.0, gcmd=GCMD) == (True, "lane1 dist_hub 919.0 mm", 0)
         assert _feed_payload(rig, MSG_FEED_DISTANCE) == (0, 919.0, 82, 100000)
         assert rig.unit._staged == {"lane1"}
         assert rig.logger.messages == [
@@ -7593,14 +7610,14 @@ class TestAfcBMCUMeasureDistHub:
                                                            ) -> None:
         rig, _feeds, _pulls = self._rig(monkeypatch, B1_6NOV)
         rig.unit._staged.add("lane1")
-        rig.unit.calibrate_lane(rig.lane("lane1"), 0.0)
+        rig.unit.calibrate_lane(rig.lane("lane1"), 0.0, gcmd=GCMD)
         assert rig.unit._strand_of(rig.lane("lane1")) is None
 
     def test_a_pull_to_the_switch_that_fails_stops_before_the_feed(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, feeds, _pulls = self._rig(monkeypatch, B1_6NOV)
         monkeypatch.setattr(rig.unit, "_pull_back", Recorder(raises=BMCUError("jammed")))
-        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0) == (
+        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0, gcmd=GCMD) == (
             False, "BMCU BMCU_1: could not pull lane1 back to its switch: jammed", 0)
         assert feeds == []
 
@@ -7608,7 +7625,8 @@ class TestAfcBMCUMeasureDistHub:
                                                            ) -> None:
         rig, feeds, _pulls = self._rig(monkeypatch, B1_6NOV)
         _pull_at_switch(rig, monkeypatch, 2000.0)
-        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0) == (False, STILL_IN_TUBE, 0)
+        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0,
+                                       gcmd=GCMD) == (False, STILL_IN_TUBE, 0)
         assert feeds == []
         assert rig.unit._unretracted == {"lane1"}
 
@@ -7618,7 +7636,7 @@ class TestAfcBMCUMeasureDistHub:
             self, monkeypatch: pytest.MonkeyPatch, failure: Exception, text: str) -> None:
         rig, _feeds, pulls = self._rig(monkeypatch, B1_6NOV)
         monkeypatch.setattr(rig.unit, "_feed_distance", Recorder(raises=failure))
-        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0) == (
+        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0, gcmd=GCMD) == (
             False, f"BMCU feed failed for lane1: {text}", 0)
         assert len(pulls.calls) == 2
         assert rig.afc.function.ConfigRewrite.called is False
@@ -7635,7 +7653,7 @@ class TestAfcBMCUMeasureDistHub:
                 raise outcome
             return outcome
         monkeypatch.setattr(rig.unit, "_pull_back", pull)
-        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0) == (
+        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0, gcmd=GCMD) == (
             False, "BMCU feed failed for lane1: no reply; BMCU BMCU_1: could not pull lane1 "
                    "back to its switch: jammed", 0)
 
@@ -7646,7 +7664,7 @@ class TestAfcBMCUMeasureDistHub:
         monkeypatch.setattr(rig.unit, "_pull_back", lambda conn, channel, timeout: {
             "buffer_pct": 50, "encoder_mm": outcomes.pop(0)})
         lane = rig.lane("lane1")
-        assert rig.unit.calibrate_lane(lane, 0.0) == (False, STILL_IN_TUBE, 0)
+        assert rig.unit.calibrate_lane(lane, 0.0, gcmd=GCMD) == (False, STILL_IN_TUBE, 0)
         assert lane.dist_hub == 60.0
         assert rig.afc.function.ConfigRewrite.called is False
         assert rig.unit._merger_measures == {}
@@ -7657,7 +7675,8 @@ class TestAfcBMCUMeasureDistHub:
         rig = make_unit(monkeypatch)
         _pull_at_switch(rig, monkeypatch)
         _script(rig, state=OP_STATE_FAILED, reason=DISTANCE_LIMIT, measured_mm=1980.0)
-        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0) == (True, "calibration_lane", 0)
+        assert rig.unit.calibrate_lane(rig.lane("lane1"), 0.0,
+                                       gcmd=GCMD) == (True, "calibration_lane", 0)
         assert _feed_payload(rig, MSG_FEED_DISTANCE) == (0, 1980.0, 98, 100000)
 
 
@@ -7667,7 +7686,7 @@ class TestAfcBMCUPrepPostLoadPark:
         lane = _stage(rig, dist_hub=919.0)
         rig.hub.hub_clear_move_dis = 65.0
         _script(rig, reason=TARGET, measured_mm=919.0)
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert _feed_payload(rig, MSG_FEED_DISTANCE) == (0, 919.0, 82, 100000)
         assert rig.unit._staged == {"lane1"}
         assert rig.logger.messages == [
@@ -7678,7 +7697,7 @@ class TestAfcBMCUPrepPostLoadPark:
             self, monkeypatch: pytest.MonkeyPatch, dist_hub: float) -> None:
         rig = make_unit(monkeypatch)
         lane = _stage(rig, dist_hub=dist_hub)
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert rig.wire.received == []
         assert rig.unit._staged == set()
         assert lane.loaded_to_hub is False
@@ -7692,7 +7711,7 @@ class TestAfcBMCUPrepPostLoadPark:
         rig = make_unit(monkeypatch)
         lane = _stage(rig, dist_hub=5.0)
         _script(rig, reason=TARGET, measured_mm=5.0)
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert _feed_payload(rig, MSG_FEED_DISTANCE) == (0, 5.0, 82, 100000)
         assert rig.unit._staged == {"lane1"}
 
@@ -7700,7 +7719,7 @@ class TestAfcBMCUPrepPostLoadPark:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, connected=False)
         lane = _stage(rig, dist_hub=0.0)
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert rig.logger.messages == [("info", (
             "BMCU BMCU_1: lane1 not staged, dist_hub 0mm is not calibrated, run CALIBRATE_AFC "
             "LANE=lane1"))]
@@ -7709,7 +7728,7 @@ class TestAfcBMCUPrepPostLoadPark:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         lane = _stage(rig, dist_hub=0.0, load_to_hub=False)
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert rig.logger.messages == []
 
     def test_a_feed_stopped_by_the_buffer_is_staged_at_the_merger(
@@ -7717,7 +7736,7 @@ class TestAfcBMCUPrepPostLoadPark:
         rig = make_unit(monkeypatch)
         lane = _stage(rig)
         _script(rig, state=OP_STATE_FAILED, reason=BUFFER_LIMIT, measured_mm=41.0)
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert rig.unit._staged == {"lane1"}
         assert rig.logger.messages == [("info", (
             "BMCU BMCU_1: lane1 met resistance after 41mm of 60mm, treating it as staged at "
@@ -7814,7 +7833,7 @@ class TestAfcBMCUInsertDuringAMove:
         # the unit's own connect watch is not part of these
         rig.reactor.timers.clear()
         lane = _stage(rig, "lane2")
-        rig.unit.on_filament_insert(lane)
+        rig.unit.on_filament_insert(lane, gcmd=GCMD)
         return lane
 
     def test_an_insert_during_a_load_waits_then_stages(
@@ -7905,7 +7924,7 @@ class TestAfcBMCUInsertDuringAMove:
         lane = _stage(rig, "lane2")
         _script(rig, reason=TARGET, measured_mm=60.0)
         with rig.unit._operation():
-            rig.unit.prep_post_load(lane, wait=False)
+            rig.unit.prep_post_load(lane, wait=False, gcmd=GCMD)
         assert rig.unit._staging_pending == []
         assert rig.unit._strand_of(lane) == "staged"
 
@@ -7968,8 +7987,9 @@ class TestAfcBMCUCmdAFCSetMergerDist:
         rig = make_unit(monkeypatch)
         prepared = Recorder()
         monkeypatch.setattr(rig.unit, "prep_post_load", prepared)
-        rig.unit.cmd_AFC_SET_MERGER_DIST(_FloatGcmd(LANE="lane2", DISTANCE="800"))
-        assert prepared.calls == [((rig.lane("lane2"),), {})]
+        gcmd = _FloatGcmd(LANE="lane2", DISTANCE="800")
+        rig.unit.cmd_AFC_SET_MERGER_DIST(gcmd)
+        assert prepared.calls == [((rig.lane("lane2"),), {"gcmd": gcmd})]
 
     def test_an_empty_channel_is_not_staged(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
@@ -8147,19 +8167,19 @@ class TestAfcBMCUGetStatusMerger:
 class TestAfcBMCUCalibrateBowden:
     def test_disconnected_unit(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, connected=False)
-        assert rig.unit.calibrate_bowden(rig.lane("lane1"), 50.0, 1.0) == (
+        assert rig.unit.calibrate_bowden(rig.lane("lane1"), 50.0, 1.0, gcmd=GCMD) == (
             False, "BMCU not connected", 0)
 
     def test_lane_without_a_hub(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         lane = rig.lane("lane1")
         lane.hub_obj = None
-        assert rig.unit.calibrate_bowden(lane, 50.0, 1.0) == (
+        assert rig.unit.calibrate_bowden(lane, 50.0, 1.0, gcmd=GCMD) == (
             False, "Lane has no hub configured", 0)
 
     def test_extruder_without_a_toolhead_sensor(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, tool_start=None)
-        assert rig.unit.calibrate_bowden(rig.lane("lane1"), 50.0, 1.0) == (
+        assert rig.unit.calibrate_bowden(rig.lane("lane1"), 50.0, 1.0, gcmd=GCMD) == (
             False, "Bowden calibration needs a toolhead sensor (pin_tool_start)", 0)
 
     def test_runs_the_measurement_inside_an_operation(self, monkeypatch: pytest.MonkeyPatch
@@ -8173,7 +8193,7 @@ class TestAfcBMCUCalibrateBowden:
             return True, "measured", 640.0
 
         rig.unit._calibrate_bowden_inner = inner  # type: ignore[method-assign]
-        assert rig.unit.calibrate_bowden(lane, 50.0, 1.0) == (True, "measured", 640.0)
+        assert rig.unit.calibrate_bowden(lane, 50.0, 1.0, gcmd=GCMD) == (True, "measured", 640.0)
         assert seen == [((connection_of(rig), lane, rig.hub, 2), True)]
         assert rig.unit._operation_active is False
         assert rig.unit._prev_states_stale is True
@@ -8181,7 +8201,7 @@ class TestAfcBMCUCalibrateBowden:
     def test_refused_on_a_prestaged_lane(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         _prestage(rig, "lane2")
-        assert rig.unit.calibrate_bowden(rig.lane("lane2"), 10.0, 5.0) == (
+        assert rig.unit.calibrate_bowden(rig.lane("lane2"), 10.0, 5.0, gcmd=GCMD) == (
             False, LANE2_PRESTAGED, 0)
         assert (rig.wire.received, rig.unit._operation_active) == ([], False)
 
@@ -11539,7 +11559,7 @@ class TestAfcBMCUParkedSwapWaitEnded:
                          f"{lane.status}")
             rig.unit._parked_swap_running.discard(0)
         rig.reactor.on_pause = method_ends
-        assert getattr(rig.unit, stock)(lane, rig.extruder) is True
+        assert getattr(rig.unit, stock)(lane, rig.extruder, gcmd=GCMD) is True
         # The stock operation had sent nothing and written nothing when the method ended.
         assert order == ["method ended, 0 frames, status None"]
         assert rig.wire.received != []
@@ -11704,7 +11724,7 @@ class TestAfcBMCUParkedSwapStoppedByAHandMove:
             _arm_load(rig, lane)
         else:
             _loaded_lane(rig)
-        getattr(rig.unit, stock)(lane, rig.extruder)
+        getattr(rig.unit, stock)(lane, rig.extruder, gcmd=GCMD)
         assert seen == [f"stopped by {cause}"]
 
     def test_a_partial_prestage_finish_stopped_from_outside(
@@ -11845,7 +11865,7 @@ class TestAfcBMCUHandCommandsDuringAParkedSwap:
         rig.unit._parked_swap_running.add(1)
         lane = rig.lane("lane2")
         lane.loaded_to_hub = True
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert rig.wire.received == []
         assert lane.loaded_to_hub is True
         assert rig.logger.messages[-1] == (
@@ -11867,7 +11887,7 @@ class TestAfcBMCUHandCommandsDuringAParkedSwap:
         rig = make_unit(monkeypatch)
         frames = _ends_after(rig, 1, 2)
         rig.wire.op_script = [{"state": OP_STATE_DONE, "reason": 1}]
-        rig.unit.eject_lane(rig.lane("lane2"))
+        rig.unit.eject_lane(rig.lane("lane2"), gcmd=GCMD)
         assert frames == [0, 0]
         assert rig.wire.sent(MSG_CHANNEL_RETRACT) != []
         assert rig.logger.messages == [
@@ -11883,7 +11903,7 @@ class TestAfcBMCUHandCommandsDuringAParkedSwap:
         lane.tool_loaded = False
         rig.wire.received.clear()
         rig.wire.op_script = [{"state": OP_STATE_DONE, "reason": 1}]
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert rig.wire.sent(MSG_CHANNEL_RETRACT) != []
         assert rig.logger.messages == []
 
@@ -11920,7 +11940,7 @@ class TestAfcBMCUHandCommandsDuringAParkedSwap:
         rig.unit.rewind_on_unload = True
         rig.wire.pullback = {"polls": 2, "meters": 0.3, "present": 1}
         rig.wire.runtime_payloads.clear()
-        assert rig.unit._unload_inner(other, rig.extruder) is True
+        assert rig.unit._unload_inner(other, rig.extruder, gcmd=GCMD) is True
         held = [930.0, 200.0, 200.0, 200.0]
         both = [930.0, 930.0, 200.0, 200.0]
         assert rig.wire.runtime_payloads == [
@@ -12176,7 +12196,7 @@ class TestAfcBMCUParkedSwapClearHead:
         rig = make_unit(monkeypatch)
         lane = _loaded_lane(rig)
         lane.sensor = True
-        assert rig.unit.parked_swap_clear_head(lane, rig.extruder) is None
+        assert rig.unit.parked_swap_clear_head(lane, rig.extruder, gcmd=GCMD) is None
         assert rig.afc.move_e_pos.calls == []
         assert lane.unsync_to_extruder.called is False
         assert _motions(rig) == []
@@ -12187,7 +12207,7 @@ class TestAfcBMCUParkedSwapClearHead:
         rig.extruder.filament_sensor_name = "e0_filament"
         lane = _loaded_lane(rig)
         lane.sensor = True
-        assert rig.unit.parked_swap_clear_head(lane, rig.extruder) == (
+        assert rig.unit.parked_swap_clear_head(lane, rig.extruder, gcmd=GCMD) == (
             False, "BMCU not connected (/dev/ttyACM0)")
         assert rig.afc.move_e_pos.calls == []
         assert lane.unsync_to_extruder.called is False
@@ -12198,7 +12218,7 @@ class TestAfcBMCUParkedSwapClearHead:
         rig.extruder.filament_sensor_name = "e0_filament"
         lane = _loaded_lane(rig)
         lane.sensor_readings = [False]
-        assert rig.unit.parked_swap_clear_head(lane, rig.extruder) == (True, "")
+        assert rig.unit.parked_swap_clear_head(lane, rig.extruder, gcmd=GCMD) == (True, "")
         assert lane.unsync_to_extruder.called is True
         # No fixed tool_stn_unload, and no pull of a head that reads clear
         assert rig.afc.move_e_pos.calls == []
@@ -12213,7 +12233,7 @@ class TestAfcBMCUParkedSwapClearHead:
         lane = _pre_tipped(rig)
         lane.sensor_readings = [False]
         assert rig.wire.motion[0] == MOTION_BEFORE_PULL_BACK
-        assert rig.unit.parked_swap_clear_head(lane, rig.extruder) == (True, "")
+        assert rig.unit.parked_swap_clear_head(lane, rig.extruder, gcmd=GCMD) == (True, "")
         assert _motions(rig) == [bytes([0, MOTION_IDLE])]
         assert rig.wire.motion[0] == MOTION_IDLE
         # The swap's hold and its length are kept for the pull-back
@@ -12228,7 +12248,7 @@ class TestAfcBMCUParkedSwapClearHead:
         lane.sensor_readings = [False]
         connection_of(rig).refresh = Recorder(  # type: ignore[method-assign]
             raises=BMCUTimeoutError("no status"))
-        assert rig.unit.parked_swap_clear_head(lane, rig.extruder) == (True, "")
+        assert rig.unit.parked_swap_clear_head(lane, rig.extruder, gcmd=GCMD) == (True, "")
         assert _motions(rig) == []
         assert rig.afc.move_e_pos.calls == []
         assert rig.logger.messages == []
@@ -12241,7 +12261,7 @@ class TestAfcBMCUParkedSwapClearHead:
         lane = _loaded_lane(rig)
         # One reading after the tip form, then the pull-back's
         lane.sensor_readings = [True, True, False, False]
-        assert rig.unit.parked_swap_clear_head(lane, rig.extruder) == (True, "")
+        assert rig.unit.parked_swap_clear_head(lane, rig.extruder, gcmd=GCMD) == (True, "")
         assert rig.afc.move_e_pos.calls == [
             ((-20.0, 12.0, "BMCU synced pull"), {"wait_tool": False})]
         assert _motions(rig)[0] == bytes([0, MOTION_PULL_BACK])
@@ -12259,7 +12279,7 @@ class TestAfcBMCUParkedSwapClearHead:
         rig.wire.pullback = {"polls": 2, "meters": 0.02, "present": None}
         lane = _loaded_lane(rig)
         lane.sensor = True
-        assert rig.unit.parked_swap_clear_head(lane, rig.extruder) == (
+        assert rig.unit.parked_swap_clear_head(lane, rig.extruder, gcmd=GCMD) == (
             False, "BMCU BMCU_1: the head sensor still reads filament after a 120mm pull-back "
                    "of lane1 with the extruder that met no resistance. The filament did not "
                    "leave the head, or a piece of it is left at the sensor: check the head, "
@@ -12422,7 +12442,7 @@ class TestAfcBMCUStockUnloadAfterADockedTipForm:
     def test_the_stock_unload_runs_from_there(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         lane = self._failed_mid_tip(rig)
-        assert rig.unit.unit_unload_lane(lane, rig.extruder) is True
+        assert rig.unit.unit_unload_lane(lane, rig.extruder, gcmd=GCMD) is True
         assert [item[0] for item in rig.wire.received
                 if item[0] in (MSG_SET_MOTION, MSG_MARK_LOADED)] == [
             MSG_SET_MOTION, MSG_SET_MOTION, MSG_MARK_LOADED]
@@ -12431,11 +12451,11 @@ class TestAfcBMCUStockUnloadAfterADockedTipForm:
         # AFC's own tip form and retract again: the extruder no longer holds what has left
         # its gears, so the moves past that turn it free
         assert rig.afc.do_tool_cut_tip_form.calls == [  # type: ignore[attr-defined]
-            ((lane, rig.extruder), {})]
+            ((lane, rig.extruder), {"gcmd": GCMD})]
         assert rig.afc.move_e_pos.calls[1] == ((-100.0, 25.0, "BMCU STN unload"),
                                                {"wait_tool": True})
         assert rig.wire.route[0] == ROUTE_LOADED
-        assert lane.set_tool_unloaded.calls == [((), {"normal_toolchange": True})]
+        assert lane.set_tool_unloaded.calls == [((), {"normal_toolchange": True, "gcmd": GCMD})]
         assert (lane.status, lane.loaded_to_hub, rig.unit._strand_of(lane)) == (
             AFCLaneState.NONE, True, "unretracted")
         assert rig.errors() == []
@@ -12445,7 +12465,7 @@ class TestAfcBMCUStockUnloadAfterADockedTipForm:
         rig = make_unit(monkeypatch)
         lane = self._failed_mid_tip(rig)
         lane.sensor = True
-        assert rig.unit.unit_unload_lane(lane, rig.extruder) is False
+        assert rig.unit.unit_unload_lane(lane, rig.extruder, gcmd=GCMD) is False
         assert rig.errors() == [
             "filament of lane1 is still detected at the toolhead sensor after retracting "
             "tool_stn_unload (100mm) and 2 extra moves, the unload failed. Check the toolhead "
@@ -12461,7 +12481,7 @@ class TestAfcBMCUStockUnloadAfterADockedTipForm:
         again = make_unit(monkeypatch, wire=rig.wire)
         assert (again.wire.route[0], again.wire.motion[0]) == (ROUTE_LOADED, MOTION_IDLE)
         lane = _loaded_lane(again)
-        assert again.unit.unit_unload_lane(lane, again.extruder) is True
+        assert again.unit.unit_unload_lane(lane, again.extruder, gcmd=GCMD) is True
         assert again.wire.route[0] == ROUTE_LOADED
         assert again.unit._strand_of(lane) == "unretracted"
         assert again.errors() == []
@@ -12475,12 +12495,12 @@ class TestAfcBMCUStockUnloadAfterADockedTipForm:
         lane = _loaded_lane(again)
         lane.sensor = True
         # PREP takes a lane AFC has in the tool as loaded and sets the BMCU following it
-        again.unit.system_Test(lane, 0.0, False, False)
+        again.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD)
         assert again.wire.motion[0] == MOTION_ON_USE
         # The unload's assist clears the head sensor.
         lane.sensor = False
         again.wire.received.clear()
-        assert again.unit.unit_unload_lane(lane, again.extruder) is True
+        assert again.unit.unit_unload_lane(lane, again.extruder, gcmd=GCMD) is True
         assert [item[3] for item in again.wire.sent(MSG_SET_MOTION)] == [
             bytes([0, MOTION_BEFORE_PULL_BACK]), bytes([0, MOTION_IDLE])]
         assert again.wire.route[0] == ROUTE_LOADED
@@ -13376,7 +13396,7 @@ class TestAfcBMCUParkedSwapEngage:
         rig.wire.received.clear()
         rig.logger.messages.clear()
         # the filament is still at the sensor: no refusal, no second feed
-        assert rig.unit._load_inner(lane, rig.extruder) is True
+        assert rig.unit._load_inner(lane, rig.extruder, gcmd=GCMD) is True
         assert _types(rig) == [MSG_MARK_LOADED, MSG_SET_MOTION, MSG_GET_STATUS]
         assert rig.errors() == []
         assert rig.unit._parked_swap_prestaged == {}
@@ -13714,7 +13734,7 @@ class TestAfcBMCUParkedSwapHolds:
     def test_false_after_a_stock_load_of_the_lane(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         lane = _prestage(rig, "lane2")
-        assert rig.unit._load_inner(lane, rig.extruder) is True
+        assert rig.unit._load_inner(lane, rig.extruder, gcmd=GCMD) is True
         assert self._check(rig, lane) is False
 
     def test_false_after_a_stock_unload_of_the_lane(
@@ -13722,7 +13742,7 @@ class TestAfcBMCUParkedSwapHolds:
         rig = make_unit(monkeypatch)
         lane = _prestage(rig, "lane2")
         lane.sensor = False
-        assert rig.unit._unload_inner(lane, rig.extruder) is True
+        assert rig.unit._unload_inner(lane, rig.extruder, gcmd=GCMD) is True
         assert self._check(rig, lane) is False
 
     def test_false_after_a_new_release_of_the_lane(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -13734,14 +13754,14 @@ class TestAfcBMCUParkedSwapHolds:
     def test_false_after_the_filament_is_removed(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         lane = _prestage(rig, "lane2")
-        rig.unit.on_filament_remove(lane)
+        rig.unit.on_filament_remove(lane, gcmd=GCMD)
         assert self._check(rig, lane) is False
 
     def test_false_after_an_eject(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         lane = _prestage(rig, "lane2")
         rig.wire.op_script = [{"state": OP_STATE_DONE, "reason": 1}]
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert self._check(rig, lane) is False
 
     def test_false_after_prep_finds_the_channel_empty(
@@ -13749,7 +13769,7 @@ class TestAfcBMCUParkedSwapHolds:
         rig = make_unit(monkeypatch)
         lane = _prestage(rig, "lane3")
         assert rig.wire.present[2] == 0
-        rig.unit.system_Test(lane, 0.0, False, False)
+        rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD)
         assert self._check(rig, lane) is False
 
     def test_false_after_another_lanes_load_pulled_it_back(
@@ -13812,7 +13832,7 @@ class TestAfcBMCUParkedSwapClearAdvice:
         lane.sensor = True
         assert rig.unit.parked_swap_clear_advice(lane) == self.EJECT
         monkeypatch.setattr(rig.unit, "_find_head_strand", Recorder(result=None))
-        assert rig.unit._load_inner(lane, rig.extruder) is False
+        assert rig.unit._load_inner(lane, rig.extruder, gcmd=GCMD) is False
         assert rig.errors()[0].startswith("The head sensor of extruder detects filament before "
                                           "lane3 loads, and it still does after each lane")
 
@@ -13852,7 +13872,7 @@ class TestAfcBMCUParkedSwapAbort:
         assert rig.wire.received == []
         assert lane.loaded_to_hub is True
         # The stock load of that lane still continues from it.
-        assert rig.unit._load_inner(lane, rig.extruder) is True
+        assert rig.unit._load_inner(lane, rig.extruder, gcmd=GCMD) is True
         assert rig.wire.sent(MSG_FEED_TO_CONTACT) == []
         assert rig.unit._parked_swap_prestaged == {}
 
@@ -13879,7 +13899,7 @@ class TestAfcBMCUParkedSwapAbort:
         record = rig.unit._parked_swap_prestaged[1]
         assert (record["engaged"], record["gripped_mm"]) == (True, 20.0)
         # The stock load of that lane copes: no second engage, tool_stn less the 20.
-        assert rig.unit._load_inner(lane, rig.extruder) is True
+        assert rig.unit._load_inner(lane, rig.extruder, gcmd=GCMD) is True
         assert _types(rig) == [MSG_GET_STATUS]
         assert rig.afc.move_e_pos.calls == [((52.0, 25.0, "tool stn"), {})]
 
@@ -14279,7 +14299,7 @@ class TestAfcBMCUParkedSwapClearOthers:
     def _run(self, rig: Any, name: str = "lane1") -> bool:
         lane = rig.lane(name)
         result: bool = rig.unit._parked_swap_clear_others(connection_of(rig), lane, rig.extruder,
-                                                         rig.unit._channel(lane))
+                                                         rig.unit._channel(lane), gcmd=GCMD)
         return result
 
     def test_nothing_prestaged(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -14324,7 +14344,7 @@ class TestAfcBMCUParkedSwapClearOthers:
                    "lane is in its gears, then run AFC_BMCU_STOP UNIT=BMCU_1 to forget the "
                    "parked swap's feed.")
         rig.afc.error.handle_lane_failure.assert_called_once_with(rig.lane("lane1"), message,
-                                                                 pause=in_print)
+                                                                 pause=in_print, gcmd=GCMD)
         assert list(rig.unit._parked_swap_prestaged) == [1]
 
 
@@ -14344,7 +14364,7 @@ class TestAfcBMCUParkedSwapRecordEnds:
         lane = self._engaged(rig)
         _loaded_lane(rig)
         lane.sensor = False
-        assert rig.unit._unload_inner(lane, rig.extruder) is True
+        assert rig.unit._unload_inner(lane, rig.extruder, gcmd=GCMD) is True
         assert list(rig.unit._parked_swap_prestaged) == [1]
 
     def test_at_a_parked_swap_release(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -14356,7 +14376,7 @@ class TestAfcBMCUParkedSwapRecordEnds:
     def test_at_removal(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         lane = self._engaged(rig)
-        rig.unit.on_filament_remove(lane)
+        rig.unit.on_filament_remove(lane, gcmd=GCMD)
         assert list(rig.unit._parked_swap_prestaged) == [1]
 
     def test_a_lane_outside_the_channel_map_ends_nothing(
@@ -14411,7 +14431,7 @@ class TestAfcBMCUParkedSwapStockLoadAfterAnEngage:
         lane = self._gripped_by_the_job(rig)
         rig.extruder.picked = True
         assert _afc_would_load(rig, lane) is True
-        assert rig.unit.unit_load_lane(lane, rig.extruder) is True
+        assert rig.unit.unit_load_lane(lane, rig.extruder, gcmd=GCMD) is True
         assert rig.afc.move_e_pos.calls == [((52.0, 25.0, "tool stn"), {})]
         assert lane._load_state is True
 
@@ -14424,7 +14444,7 @@ class TestAfcBMCUParkedSwapStockLoadAfterAnEngage:
         lane = rig.lane("lane1")
         _arm_load(rig, lane)
         assert _afc_would_load(rig, lane) is True
-        assert rig.unit.unit_load_lane(lane, rig.extruder) is True
+        assert rig.unit.unit_load_lane(lane, rig.extruder, gcmd=GCMD) is True
         assert rig.afc.move_e_pos.calls[0] == ((-110.0, 25.0, "BMCU parked swap back out"),
                                                {"wait_tool": True})
         # The unit's load leaves the hub signal to AFC's mark of the lane loaded
@@ -14471,7 +14491,7 @@ class TestAfcBMCUParkedSwapStockLoadAfterAnEngage:
         rig.extruder.picked = True
         # the finish skips a second engage and marks the lane loaded (set_tool_loaded)
         lane.tool_loaded = True
-        rig.unit.lane_tool_loaded(lane)
+        rig.unit.lane_tool_loaded(lane, gcmd=GCMD)
         assert afc_hub.state.fget(rig.hub) is True
         assert _afc_would_load(rig, rig.lane("lane1")) is False
 
@@ -14987,7 +15007,7 @@ def _load(rig: UnitRig, lane: str = "lane1") -> bool:
     :return bool: _load_inner for the lane on the rig's extruder, as unit_load_lane runs it
     """
     with rig.unit._operation():
-        return rig.unit._load_inner(rig.lane(lane), rig.extruder)
+        return rig.unit._load_inner(rig.lane(lane), rig.extruder, gcmd=GCMD)
 
 
 def _nozzle_retries(rig: UnitRig, **kwargs: Any) -> Optional[str]:
@@ -15487,11 +15507,11 @@ class TestAfcBMCUUnitLoadLane:
         lane = rig.lane("lane1")
         seen: List[Any] = []
 
-        def load_inner(cur_lane: Any, cur_extruder: Any) -> bool:
+        def load_inner(cur_lane: Any, cur_extruder: Any, **kwargs: Any) -> bool:
             seen.append((cur_lane, cur_extruder, rig.unit._operation_active))
             return True
         monkeypatch.setattr(rig.unit, "_load_inner", load_inner)
-        assert rig.unit.unit_load_lane(lane, rig.extruder) is True
+        assert rig.unit.unit_load_lane(lane, rig.extruder, gcmd=GCMD) is True
         assert seen == [(lane, rig.extruder, True)]
         assert lane.status == AFCLaneState.TOOL_LOADED
         assert rig.afc.save_vars.call_count == 1
@@ -15503,23 +15523,25 @@ class TestAfcBMCUUnitLoadLane:
                                                       ) -> None:
         rig = make_unit(monkeypatch)
         rig.unit._unretracted.update({"lane1", "lane2"})
-        monkeypatch.setattr(rig.unit, "_load_inner", lambda cur_lane, cur_extruder: True)
-        assert rig.unit.unit_load_lane(rig.lane("lane1"), rig.extruder) is True
+        monkeypatch.setattr(rig.unit, "_load_inner", lambda cur_lane, cur_extruder, **_kwargs: True)
+        assert rig.unit.unit_load_lane(rig.lane("lane1"), rig.extruder, gcmd=GCMD) is True
         assert rig.unit._unretracted == {"lane2"}
 
     def test_a_failed_load_keeps_the_unretracted_state(self, monkeypatch: pytest.MonkeyPatch
                                                        ) -> None:
         rig = make_unit(monkeypatch)
         rig.unit._unretracted.add("lane1")
-        monkeypatch.setattr(rig.unit, "_load_inner", lambda cur_lane, cur_extruder: False)
-        assert rig.unit.unit_load_lane(rig.lane("lane1"), rig.extruder) is False
+        monkeypatch.setattr(rig.unit, "_load_inner",
+                            lambda cur_lane, cur_extruder, **_kwargs: False)
+        assert rig.unit.unit_load_lane(rig.lane("lane1"), rig.extruder, gcmd=GCMD) is False
         assert rig.unit._unretracted == {"lane1"}
 
     def test_a_failed_load_leaves_the_lane_alone(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         lane = rig.lane("lane1")
-        monkeypatch.setattr(rig.unit, "_load_inner", lambda cur_lane, cur_extruder: False)
-        assert rig.unit.unit_load_lane(lane, rig.extruder) is False
+        monkeypatch.setattr(rig.unit, "_load_inner",
+                            lambda cur_lane, cur_extruder, **_kwargs: False)
+        assert rig.unit.unit_load_lane(lane, rig.extruder, gcmd=GCMD) is False
         assert lane.status is None
         assert rig.afc.save_vars.call_count == 0
         assert rig.unit._operation_active is False
@@ -15528,21 +15550,63 @@ class TestAfcBMCUUnitLoadLane:
     def test_an_error_still_ends_the_operation(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
 
-        def load_inner(cur_lane: Any, cur_extruder: Any) -> bool:
+        def load_inner(cur_lane: Any, cur_extruder: Any, **kwargs: Any) -> bool:
             raise RuntimeError("boom")
         monkeypatch.setattr(rig.unit, "_load_inner", load_inner)
         with pytest.raises(RuntimeError):
-            rig.unit.unit_load_lane(rig.lane("lane1"), rig.extruder)
+            rig.unit.unit_load_lane(rig.lane("lane1"), rig.extruder, gcmd=GCMD)
         assert rig.unit._operation_active is False
         assert rig.unit._prev_states_stale is True
         assert rig.lane("lane1").status is None
         assert rig.afc.save_vars.call_count == 0
 
+    @pytest.mark.parametrize("load_to_gears", [True, False])
+    def test_load_to_gears_and_the_command_are_handed_on(
+            self, monkeypatch: pytest.MonkeyPatch, load_to_gears: bool) -> None:
+        rig = make_unit(monkeypatch)
+        inner = Recorder(result=True)
+        monkeypatch.setattr(rig.unit, "_load_inner", inner)
+        lane = rig.lane("lane1")
+        assert rig.unit.unit_load_lane(lane, rig.extruder, load_to_gears, gcmd=GCMD) is True
+        assert inner.calls == [
+            ((lane, rig.extruder), {"load_to_gears": load_to_gears, "gcmd": GCMD})]
+        assert rig.afc.error.AFC_error.call_count == 0
+        assert lane.status == AFCLaneState.TOOL_LOADED
+
+    @pytest.mark.parametrize("in_print", [True, False])
+    def test_a_gear_only_load_into_a_u1_head_is_refused(
+            self, monkeypatch: pytest.MonkeyPatch, in_print: bool) -> None:
+        rig = make_unit(monkeypatch)
+        rig.afc.function.in_print.return_value = in_print
+        rig.extruder.filament_sensor_name = "e0_filament"
+        inner = Recorder(result=True)
+        monkeypatch.setattr(rig.unit, "_load_inner", inner)
+        lane = rig.lane("lane1")
+        assert rig.unit.unit_load_lane(lane, rig.extruder, True, gcmd=GCMD) is False
+        assert inner.calls == []
+        assert rig.afc.error.AFC_error.call_args_list == [
+            (("lane1: a BMCU load into a Snapmaker U1 head cannot stop at the extruder gears.",),
+             {"pause": in_print, "gcmd": GCMD})]
+        assert lane.status is None
+        assert rig.afc.save_vars.call_count == 0
+        assert rig.unit._operation_active is False
+        assert rig.logger.messages == []
+
+    def test_a_full_load_into_a_u1_head_is_not_refused(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.extruder.filament_sensor_name = "e0_filament"
+        inner = Recorder(result=True)
+        monkeypatch.setattr(rig.unit, "_load_inner", inner)
+        lane = rig.lane("lane1")
+        assert rig.unit.unit_load_lane(lane, rig.extruder, gcmd=GCMD) is True
+        assert inner.calls == [((lane, rig.extruder), {"load_to_gears": False, "gcmd": GCMD})]
+
     def test_a_real_load_runs_end_to_end(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         _arrive(rig)
         lane = rig.lane("lane1")
-        assert rig.unit.unit_load_lane(lane, rig.extruder) is True
+        assert rig.unit.unit_load_lane(lane, rig.extruder, gcmd=GCMD) is True
         assert lane.status == AFCLaneState.TOOL_LOADED
         assert rig.afc.save_vars.call_count == 1
         assert rig.wire.route[0] == ROUTE_LOADED
@@ -15560,6 +15624,34 @@ def _loaded_lane(rig: Any, name: str = "lane1") -> FakeLane:
 
 
 class TestAfcBMCULoadInner:
+    @pytest.mark.parametrize("load_to_gears", [True, False])
+    def test_load_to_gears_reaches_the_load_from_the_head(
+            self, monkeypatch: pytest.MonkeyPatch, load_to_gears: bool) -> None:
+        rig = make_unit(monkeypatch)
+        _arrive(rig)
+        steps = Recorder(result=True)
+        monkeypatch.setattr(rig.unit, "_load_from_head", steps)
+        lane = rig.lane("lane1")
+        with rig.unit._operation():
+            assert rig.unit._load_inner(lane, rig.extruder, load_to_gears, gcmd=GCMD) is True
+        assert steps.calls == [(
+            (connection_of(rig), lane, rig.extruder, 0),
+            {"feed": "arrival contact 950mm", "load_to_gears": load_to_gears, "gcmd": GCMD})]
+
+    @pytest.mark.parametrize("load_to_gears", [True, False])
+    def test_load_to_gears_reaches_a_load_carried_on_from_the_head(
+            self, monkeypatch: pytest.MonkeyPatch, load_to_gears: bool) -> None:
+        rig = make_unit(monkeypatch)
+        lane = _on_head(rig)
+        rig.unit._at_head.add("lane1")
+        carry = Recorder(result=True)
+        monkeypatch.setattr(rig.unit, "_carry_forward", carry)
+        with rig.unit._operation():
+            assert rig.unit._load_inner(lane, rig.extruder, load_to_gears, gcmd=GCMD) is True
+        assert carry.calls == [(
+            (connection_of(rig), lane, rig.extruder, 0, "at_head"),
+            {"load_to_gears": load_to_gears, "gcmd": GCMD})]
+
     def test_a_missing_connection_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, connected=False)
         assert _load(rig) is False
@@ -16021,7 +16113,7 @@ class TestAfcBMCULoadInner:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         lane = self._prestage(rig, "lane2")
-        assert rig.unit._load_inner(lane, rig.extruder) is True
+        assert rig.unit._load_inner(lane, rig.extruder, gcmd=GCMD) is True
         assert [item[0] for item in rig.wire.received] == [MSG_MARK_LOADED, MSG_SET_MOTION, MSG_GET_STATUS]
         assert rig.wire.received[1][3] == bytes([1, MOTION_ON_USE])
         assert rig.afc.move_e_pos.calls == [((72.0, 25.0, "tool stn"), {})]
@@ -16038,7 +16130,7 @@ class TestAfcBMCULoadInner:
         rig = make_unit(monkeypatch, tool_start=None)
         rig.extruder.fila_tool_start = object()
         lane = self._prestage(rig, "lane2")
-        assert rig.unit._load_inner(lane, rig.extruder) is True
+        assert rig.unit._load_inner(lane, rig.extruder, gcmd=GCMD) is True
         assert rig.wire.sent(MSG_FEED_TO_CONTACT) == []
 
     def test_a_partial_prestage_of_the_same_lane_is_fed_the_rest(
@@ -16046,7 +16138,7 @@ class TestAfcBMCULoadInner:
         rig = make_unit(monkeypatch)
         lane = self._prestage(rig, "lane2", at_entry=False)
         lane.sensor_readings = [False, False, False, True, True]
-        assert rig.unit._load_inner(lane, rig.extruder) is True
+        assert rig.unit._load_inner(lane, rig.extruder, gcmd=GCMD) is True
         assert [item[0] for item in rig.wire.received] == [
             MSG_FEED_TO_CONTACT, MSG_GET_STATUS, bmcu_module.MSG_ABORT_OP, MSG_MARK_LOADED,
             MSG_SET_MOTION, MSG_GET_STATUS]
@@ -16062,7 +16154,7 @@ class TestAfcBMCULoadInner:
         other.sensor_readings = [False]
         lane = rig.lane("lane1")
         _arm_load(rig, lane)
-        assert rig.unit._load_inner(lane, rig.extruder) is True
+        assert rig.unit._load_inner(lane, rig.extruder, gcmd=GCMD) is True
         types = [item[0] for item in rig.wire.received]
         assert types.index(MSG_MARK_UNLOADED) < types.index(MSG_FEED_TO_CONTACT)
         assert rig.wire.sent(MSG_MARK_UNLOADED)[0][3] == bytes([1])
@@ -16078,7 +16170,7 @@ class TestAfcBMCULoadInner:
         rig = make_unit(monkeypatch)
         self._prestage(rig, "lane2")
         lane = rig.lane("lane1")
-        assert rig.unit._load_inner(lane, rig.extruder) is False
+        assert rig.unit._load_inner(lane, rig.extruder, gcmd=GCMD) is False
         assert rig.errors() == [
             "lane2 was fed to the toolhead of extruder by a parked lane swap and could not be "
             "pulled back before loading lane1: the toolhead sensor still detects filament "
@@ -16103,7 +16195,7 @@ class TestAfcBMCULoadInner:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         lane = self._gripped(rig, "lane2", 20.0)
-        assert rig.unit._load_inner(lane, rig.extruder) is True
+        assert rig.unit._load_inner(lane, rig.extruder, gcmd=GCMD) is True
         # one status read, no feed, no MARK_LOADED, no SET_MOTION
         assert [item[0] for item in rig.wire.received] == [MSG_GET_STATUS]
         # tool_stn 72 less the 20 the gears already took
@@ -16123,7 +16215,7 @@ class TestAfcBMCULoadInner:
         lane = self._gripped(rig, "lane2", 20.0)
         lane.sensor = False
         lane.sensor_readings = [False, False, False, True, True]
-        assert rig.unit._load_inner(lane, rig.extruder) is True
+        assert rig.unit._load_inner(lane, rig.extruder, gcmd=GCMD) is True
         assert [item[0] for item in rig.wire.received] == [
             MSG_MARK_UNLOADED, MSG_FEED_TO_CONTACT, MSG_GET_STATUS, bmcu_module.MSG_ABORT_OP,
             MSG_MARK_LOADED, MSG_SET_MOTION, MSG_GET_STATUS]
@@ -16136,7 +16228,7 @@ class TestAfcBMCULoadInner:
         lane = self._gripped(rig, "lane2", 0.0)
         lane.sensor = False
         lane.sensor_readings = [False, False, False, True, True]
-        assert rig.unit._load_inner(lane, rig.extruder) is True
+        assert rig.unit._load_inner(lane, rig.extruder, gcmd=GCMD) is True
         assert [item[0] for item in rig.wire.received] == [
             MSG_MARK_UNLOADED, MSG_FEED_TO_CONTACT, MSG_GET_STATUS, bmcu_module.MSG_ABORT_OP,
             MSG_MARK_LOADED, MSG_SET_MOTION, MSG_GET_STATUS]
@@ -16148,7 +16240,7 @@ class TestAfcBMCULoadInner:
         lane.sensor = False
         lane.sensor_readings = [False, False, False, True, True]
         rig.wire.refuse = {MSG_MARK_UNLOADED: 7}
-        assert rig.unit._load_inner(lane, rig.extruder) is True
+        assert rig.unit._load_inner(lane, rig.extruder, gcmd=GCMD) is True
         assert rig.wire.sent(MSG_FEED_TO_CONTACT) != []
 
     def test_another_lane_backs_the_gripped_lane_out_first(
@@ -16159,7 +16251,7 @@ class TestAfcBMCULoadInner:
         other.sensor_readings = [False]
         lane = rig.lane("lane1")
         _arm_load(rig, lane)
-        assert rig.unit._load_inner(lane, rig.extruder) is True
+        assert rig.unit._load_inner(lane, rig.extruder, gcmd=GCMD) is True
         # the extruder reversed tool_stn_unload 100 + short_move_dis 10 before anything else
         assert rig.afc.move_e_pos.calls == [
             ((-110.0, 25.0, "BMCU parked swap back out"), {"wait_tool": True}),
@@ -16174,7 +16266,7 @@ class TestAfcBMCULoadInner:
         rig = make_unit(monkeypatch)
         self._gripped(rig, "lane2", 20.0)
         lane = rig.lane("lane1")
-        assert rig.unit._load_inner(lane, rig.extruder) is False
+        assert rig.unit._load_inner(lane, rig.extruder, gcmd=GCMD) is False
         assert rig.errors() == [
             "lane2 was fed to the toolhead of extruder by a parked lane swap and could not be "
             "pulled back before loading lane1: it is 20mm into the gears of extruder and that "
@@ -16674,7 +16766,7 @@ class TestAfcBMCUPrinterSequences:
         rig.wire.pullback = {"polls": 1, "meters": 0.1, "present": None}
         _script(rig, reason=TARGET, measured_mm=100.0)
         monkeypatch.setattr(rig.unit, "_is_printing", lambda: False)
-        rig.unit._move_lane(lane1)
+        rig.unit._move_lane(lane1, gcmd=GCMD)
         assert len(rig.wire.sent(MSG_FEED_DISTANCE)) == 1
         # the feed back began a route change; PREP commits the route as it was
         assert rig.wire.route[0] == ROUTE_EMPTY
@@ -16782,7 +16874,7 @@ class TestAfcBMCUPrinterSequences:
         lane2 = _in_tool(rig, "lane2")
         _afc_set_tool_unloaded(rig, lane2)
         rig.afc.current = "lane2"
-        assert rig.unit.system_Test(lane2, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane2, 0.0, False, False, gcmd=GCMD) is True
         rig.afc.current = None
         rig.wire.received.clear()
         return rig
@@ -16863,7 +16955,7 @@ class TestAfcBMCURequireExclusiveRoute:
     def _run(self, rig: Any, name: str = "lane2") -> bool:
         lane = rig.lane(name)
         result: bool = rig.unit._require_exclusive_route(connection_of(rig), lane, rig.extruder,
-                                                         rig.unit._channel(lane))
+                                                         rig.unit._channel(lane), gcmd=GCMD)
         return result
 
     def test_no_other_route_loaded(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -16911,7 +17003,7 @@ class TestAfcBMCURequireExclusiveRoute:
                    "end.\nTo resolve, load lane1 with its own tool change (it feeds from where "
                    "it is), or eject it with LANE_UNLOAD LANE=lane1." + tail)
         rig.afc.error.handle_lane_failure.assert_called_once_with(rig.lane("lane2"), message,
-                                                                 pause=in_print)
+                                                                 pause=in_print, gcmd=GCMD)
         assert rig.wire.received == []
 
     def test_every_occupying_route_is_named(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -16934,7 +17026,7 @@ class TestAfcBMCURequireExclusiveRoute:
         self._occupy(rig, 0)
         # LANE_UNLOAD reaches eject_lane for a lane not in the toolhead (AFC.py:1514-1527)
         rig.wire.op_script = [{"state": OP_STATE_DONE, "reason": 1}]
-        rig.unit.eject_lane(rig.lane("lane1"))
+        rig.unit.eject_lane(rig.lane("lane1"), gcmd=GCMD)
         assert rig.wire.route[0] == ROUTE_EMPTY
         # the BMCU sends its status on a route change (bmcu_protocol.cpp:1784-1796)
         push_status(rig)
@@ -16947,7 +17039,7 @@ class TestAfcBMCURequireExclusiveRoute:
         self._occupy(rig, 0)
         lane = rig.lane("lane2")
         rig.wire.op_script = [{"state": OP_STATE_DONE, "reason": 10, "measured_mm": 120.0}]
-        assert rig.unit.unit_load_lane(lane, rig.extruder) is False
+        assert rig.unit.unit_load_lane(lane, rig.extruder, gcmd=GCMD) is False
         assert rig.errors()[0].startswith("extruder is already occupied by lane1 (BMCU "
                                           "channel 1 reads LOADED)")
         assert (rig.wire.received, rig.afc.move_e_pos.calls) == ([], [])
@@ -16960,7 +17052,7 @@ class TestAfcBMCURequireExclusiveRoute:
         lane = rig.lane("lane2")
         lane.sensor = True
         monkeypatch.setattr(rig.unit, "_find_head_strand", Recorder(result=None))
-        assert rig.unit._load_inner(lane, rig.extruder) is False
+        assert rig.unit._load_inner(lane, rig.extruder, gcmd=GCMD) is False
         assert len(rig.errors()) == 1
         assert rig.errors()[0].startswith("The head sensor of extruder detects filament before "
                                           "lane2 loads, and it still does after each lane")
@@ -16973,7 +17065,7 @@ class TestAfcBMCULoadFollow:
         # the lane being loaded has filament in its channel
         rig.wire.present[2] = 1
         lane = rig.lane("lane3")
-        assert rig.unit._load_follow(connection_of(rig), lane, rig.extruder, 2) is True
+        assert rig.unit._load_follow(connection_of(rig), lane, rig.extruder, 2, gcmd=GCMD) is True
         assert [item[0] for item in rig.wire.received] == [MSG_MARK_LOADED, MSG_SET_MOTION,
                                                            MSG_GET_STATUS]
         assert rig.wire.received[1][3] == bytes([2, MOTION_ON_USE])
@@ -16984,13 +17076,27 @@ class TestAfcBMCULoadFollow:
         assert rig.logger.messages == [("info", "BMCU load: advancing tool_stn 72mm to nozzle "
                                                 "for lane3")]
 
+    def test_a_gear_only_load_follows_without_the_tool_stn_move(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        rig.wire.present[2] = 1
+        lane = rig.lane("lane3")
+        assert rig.unit._load_follow(connection_of(rig), lane, rig.extruder, 2,
+                                     load_to_gears=True, gcmd=GCMD) is True
+        assert rig.wire.received[1][3] == bytes([2, MOTION_ON_USE])
+        assert (rig.wire.route[2], lane.loaded_to_hub, lane._load_state) == (
+            ROUTE_LOADED, True, True)
+        assert lane.activate_toolhead_extruder.call_count == 0
+        assert rig.afc.move_e_pos.calls == []
+        assert rig.logger.messages == []
+
     @pytest.mark.parametrize("tool_stn", [0.0, None])
     def test_no_tool_stn_skips_the_nozzle_move(self, monkeypatch: pytest.MonkeyPatch,
                                                tool_stn: Any) -> None:
         rig = make_unit(monkeypatch)
         lane = rig.lane("lane1")
         rig.extruder.tool_stn = tool_stn
-        assert rig.unit._load_follow(connection_of(rig), lane, rig.extruder, 0) is True
+        assert rig.unit._load_follow(connection_of(rig), lane, rig.extruder, 0, gcmd=GCMD) is True
         assert (rig.afc.move_e_pos.calls, rig.logger.messages) == ([], [])
         assert lane._load_state is True
 
@@ -17003,7 +17109,7 @@ class TestAfcBMCULoadFollow:
         rig = make_unit(monkeypatch)
         lane = rig.lane("lane1")
         assert rig.unit._load_follow(connection_of(rig), lane, rig.extruder, 0,
-                                     self._record(False, 0.0)) is True
+                                     self._record(False, 0.0), gcmd=GCMD) is True
         assert [item[0] for item in rig.wire.received] == [MSG_MARK_LOADED, MSG_SET_MOTION,
                                                            MSG_GET_STATUS]
         assert rig.afc.move_e_pos.calls == [((72.0, 25.0, "tool stn"), {})]
@@ -17016,7 +17122,7 @@ class TestAfcBMCULoadFollow:
         lane = rig.lane("lane1")
         rig.wire.route[0] = ROUTE_LOADED
         assert rig.unit._load_follow(connection_of(rig), lane, rig.extruder, 0,
-                                     self._record(True, 30.0)) is True
+                                     self._record(True, 30.0), gcmd=GCMD) is True
         assert [item[0] for item in rig.wire.received] == [MSG_GET_STATUS, MSG_MARK_LOADED,
                                                            MSG_SET_MOTION, MSG_GET_STATUS]
         assert rig.afc.move_e_pos.calls == [((42.0, 25.0, "tool stn"), {})]
@@ -17028,7 +17134,7 @@ class TestAfcBMCULoadFollow:
         rig.wire.route[0] = ROUTE_LOADED
         rig.wire.motion[0] = MOTION_ON_USE
         assert rig.unit._load_follow(connection_of(rig), lane, rig.extruder, 0,
-                                     self._record(True, 80.0)) is True
+                                     self._record(True, 80.0), gcmd=GCMD) is True
         assert rig.afc.move_e_pos.calls == []
         assert rig.logger.messages == [
             ("info", "BMCU load: lane1 is already 80mm into the gears from a parked lane "
@@ -17040,10 +17146,11 @@ class TestAfcBMCULoadFollow:
         rig.afc.function.in_print.return_value = True
         lane = rig.lane("lane1")
         rig.wire.refuse = {MSG_SET_MOTION: 7}
-        assert rig.unit._load_follow(connection_of(rig), lane, rig.extruder, 0) is False
+        assert rig.unit._load_follow(connection_of(rig), lane, rig.extruder, 0, gcmd=GCMD) is False
         message = ("BMCU could not start following the extruder for lane1: BMCU BMCU_1: "
                    "command rejected, error 7")
-        rig.afc.error.handle_lane_failure.assert_called_once_with(lane, message, pause=True)
+        rig.afc.error.handle_lane_failure.assert_called_once_with(lane, message, pause=True,
+                                                                  gcmd=GCMD)
         assert rig.afc.move_e_pos.calls == []
         assert (lane.loaded_to_hub, lane._load_state) == (True, False)
 
@@ -17068,7 +17175,7 @@ class TestAfcBMCUClearToolheadSensor:
         rig = make_unit(monkeypatch, tool_start=None)
         lane = rig.lane("lane1")
         lane.sensor_readings = [True]
-        assert rig.unit._clear_toolhead_sensor(lane, rig.extruder) is True
+        assert rig.unit._clear_toolhead_sensor(lane, rig.extruder, gcmd=GCMD) is True
         assert lane.sensor_readings == [True]
         assert rig.afc.move_e_pos.calls == []
         assert rig.logger.messages == []
@@ -17077,7 +17184,7 @@ class TestAfcBMCUClearToolheadSensor:
         rig = make_unit(monkeypatch)
         lane = rig.lane("lane1")
         lane.sensor = False
-        assert rig.unit._clear_toolhead_sensor(lane, rig.extruder) is True
+        assert rig.unit._clear_toolhead_sensor(lane, rig.extruder, gcmd=GCMD) is True
         assert rig.afc.move_e_pos.calls == []
         assert rig.logger.messages == []
         assert _failures(rig) == []
@@ -17086,7 +17193,7 @@ class TestAfcBMCUClearToolheadSensor:
         rig = make_unit(monkeypatch)
         lane = rig.lane("lane1")
         lane.sensor_readings = [True, True, False]
-        assert rig.unit._clear_toolhead_sensor(lane, rig.extruder) is True
+        assert rig.unit._clear_toolhead_sensor(lane, rig.extruder, gcmd=GCMD) is True
         assert rig.afc.move_e_pos.calls == [
             ((-10.0, 25.0, "BMCU STN unload retry"), {"wait_tool": True}),
             ((-10.0, 25.0, "BMCU STN unload retry"), {"wait_tool": True}),
@@ -17103,7 +17210,7 @@ class TestAfcBMCUClearToolheadSensor:
         lane.short_move_dis = 4.5
         rig.extruder.tool_unload_speed = 33.0
         lane.sensor_readings = [True, False]
-        assert rig.unit._clear_toolhead_sensor(lane, rig.extruder) is True
+        assert rig.unit._clear_toolhead_sensor(lane, rig.extruder, gcmd=GCMD) is True
         assert rig.afc.move_e_pos.calls == [
             ((-4.5, 33.0, "BMCU STN unload retry"), {"wait_tool": True})]
 
@@ -17113,7 +17220,7 @@ class TestAfcBMCUClearToolheadSensor:
         lane = rig.lane("lane1")
         lane.sensor = True
         rig.afc.function.in_print.return_value = True
-        assert rig.unit._clear_toolhead_sensor(lane, rig.extruder) is False
+        assert rig.unit._clear_toolhead_sensor(lane, rig.extruder, gcmd=GCMD) is False
         assert _failures(rig) == [(
             "filament of lane1 is still detected at the toolhead sensor after retracting "
             "tool_stn_unload (100mm) and 2 extra moves, the unload failed. Check the toolhead "
@@ -17131,7 +17238,7 @@ class TestAfcBMCUClearToolheadSensor:
         lane.sensor = True
         lane.tool_max_unload_attempts = 1
         rig.extruder.tool_stn_unload = 85.6
-        assert rig.unit._clear_toolhead_sensor(lane, rig.extruder) is False
+        assert rig.unit._clear_toolhead_sensor(lane, rig.extruder, gcmd=GCMD) is False
         assert _failures(rig) == [(
             "filament of lane1 is still detected at the toolhead sensor after retracting "
             "tool_stn_unload (86mm) and 1 extra moves, the unload failed. Check the toolhead "
@@ -17146,7 +17253,7 @@ class TestAfcBMCUClearToolheadSensor:
         lane = rig.lane("lane1")
         lane.sensor = True
         lane.tool_max_unload_attempts = attempts  # type: ignore[assignment]
-        assert rig.unit._clear_toolhead_sensor(lane, rig.extruder) is False
+        assert rig.unit._clear_toolhead_sensor(lane, rig.extruder, gcmd=GCMD) is False
         assert _failures(rig) == [(
             "filament of lane1 is still detected at the toolhead sensor after retracting "
             "tool_stn_unload (100mm) and 0 extra moves, the unload failed. Check the toolhead "
@@ -17588,7 +17695,7 @@ class TestAfcBMCUUnitUnloadLane:
               seen: List[Any]) -> None:
         lane = rig.lane("lane1")
 
-        def unload_inner(cur_lane: Any, cur_extruder: Any) -> bool:
+        def unload_inner(cur_lane: Any, cur_extruder: Any, *, gcmd: Any) -> bool:
             seen.append((cur_lane, cur_extruder, lane.status, rig.unit._operation_active,
                          lane.disable_buffer.call_count, lane.sync_to_extruder.call_count,
                          lane.select_lane.call_count, list(rig.afc.move_e_pos.calls)))
@@ -17602,10 +17709,10 @@ class TestAfcBMCUUnitUnloadLane:
         lane._load_state = True
         seen: List[Any] = []
         self._stub(rig, monkeypatch, True, seen)
-        assert rig.unit.unit_unload_lane(lane, rig.extruder) is True
+        assert rig.unit.unit_unload_lane(lane, rig.extruder, gcmd=GCMD) is True
         assert seen == [(lane, rig.extruder, AFCLaneState.TOOL_UNLOADING, True, 1, 1, 1,
                          [((-2, 25.0, "Quick Pull"), {"wait_tool": False})])]
-        assert lane.set_tool_unloaded.calls == [((), {"normal_toolchange": True})]
+        assert lane.set_tool_unloaded.calls == [((), {"normal_toolchange": True, "gcmd": GCMD})]
         assert lane.status == AFCLaneState.NONE
         assert lane._load_state is False
         assert rig.afc.save_vars.call_count == 1
@@ -17617,7 +17724,7 @@ class TestAfcBMCUUnitUnloadLane:
         rig = make_unit(monkeypatch)
         rig.extruder.tool_unload_speed = 42.0
         self._stub(rig, monkeypatch, True, [])
-        rig.unit.unit_unload_lane(rig.lane("lane1"), rig.extruder)
+        rig.unit.unit_unload_lane(rig.lane("lane1"), rig.extruder, gcmd=GCMD)
         assert rig.afc.move_e_pos.calls == [((-2, 42.0, "Quick Pull"), {"wait_tool": False})]
 
     def test_a_post_unload_macro_runs_after_a_good_unload(
@@ -17627,7 +17734,7 @@ class TestAfcBMCUUnitUnloadLane:
         scripts: List[str] = []
         rig.unit.gcode.run_script_from_command = scripts.append  # type: ignore[method-assign]
         self._stub(rig, monkeypatch, True, [])
-        assert rig.unit.unit_unload_lane(rig.lane("lane1"), rig.extruder) is True
+        assert rig.unit.unit_unload_lane(rig.lane("lane1"), rig.extruder, gcmd=GCMD) is True
         assert scripts == ["AFTER_UNLOAD"]
 
     def test_no_post_unload_macro_runs_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -17635,7 +17742,7 @@ class TestAfcBMCUUnitUnloadLane:
         scripts: List[str] = []
         rig.unit.gcode.run_script_from_command = scripts.append  # type: ignore[method-assign]
         self._stub(rig, monkeypatch, True, [])
-        assert rig.unit.unit_unload_lane(rig.lane("lane1"), rig.extruder) is True
+        assert rig.unit.unit_unload_lane(rig.lane("lane1"), rig.extruder, gcmd=GCMD) is True
         assert scripts == []
 
     def test_a_failed_unload_leaves_the_lane_unloading(
@@ -17646,7 +17753,7 @@ class TestAfcBMCUUnitUnloadLane:
         scripts: List[str] = []
         rig.unit.gcode.run_script_from_command = scripts.append  # type: ignore[method-assign]
         self._stub(rig, monkeypatch, False, [])
-        assert rig.unit.unit_unload_lane(lane, rig.extruder) is False
+        assert rig.unit.unit_unload_lane(lane, rig.extruder, gcmd=GCMD) is False
         assert lane.status == AFCLaneState.TOOL_UNLOADING
         assert lane.set_tool_unloaded.called is False
         assert scripts == []
@@ -17657,11 +17764,11 @@ class TestAfcBMCUUnitUnloadLane:
     def test_an_error_still_ends_the_operation(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
 
-        def unload_inner(cur_lane: Any, cur_extruder: Any) -> bool:
+        def unload_inner(cur_lane: Any, cur_extruder: Any, *, gcmd: Any) -> bool:
             raise RuntimeError("boom")
         monkeypatch.setattr(rig.unit, "_unload_inner", unload_inner)
         with pytest.raises(RuntimeError):
-            rig.unit.unit_unload_lane(rig.lane("lane1"), rig.extruder)
+            rig.unit.unit_unload_lane(rig.lane("lane1"), rig.extruder, gcmd=GCMD)
         assert rig.unit._operation_active is False
         assert rig.unit._prev_states_stale is True
         assert rig.lane("lane1").set_tool_unloaded.called is False
@@ -17694,7 +17801,7 @@ def _unload(rig: UnitRig, lane: str = "lane1") -> bool:
         runs it
     """
     with rig.unit._operation():
-        return rig.unit._unload_inner(rig.lane(lane), rig.extruder)
+        return rig.unit._unload_inner(rig.lane(lane), rig.extruder, gcmd=GCMD)
 
 
 def _delta(rig: UnitRig) -> _DeltaTime:
@@ -17728,8 +17835,8 @@ class TestAfcBMCUUnloadInner:
         connection_of(rig).refresh()
         rig.wire.received.clear()
         order: List[str] = []
-        rig.afc.do_tool_cut_tip_form = lambda *args: order.append("tip")  # type: ignore
-        lane.unsync_to_extruder = lambda: order.append("unsync")  # type: ignore
+        rig.afc.do_tool_cut_tip_form = lambda *args, **_kwargs: order.append("tip")  # type: ignore
+        lane.unsync_to_extruder = lambda **_kwargs: order.append("unsync")  # type: ignore
         assert _unload(rig) is True
         assert order == ["tip", "unsync"]
         # the channel is brought to rest so the pull-back's length counts from its start
@@ -17745,7 +17852,7 @@ class TestAfcBMCUUnloadInner:
         assert rig.wire.route[0] == ROUTE_EMPTY
         assert rig.unit._strand_of(lane) == "staged"
         assert lane.loaded_to_hub is True
-        assert led.calls == [((lane,), {})]
+        assert led.calls == [((lane,), {"gcmd": GCMD})]
         assert _failures(rig) == []
         assert rig.logger.messages == []
 
@@ -17754,7 +17861,8 @@ class TestAfcBMCUUnloadInner:
         rig = make_unit(monkeypatch)
         _unload_stubs(rig, monkeypatch)
         assert _unload(rig) is True
-        assert rig.afc.do_tool_cut_tip_form.calls == [((rig.lane("lane1"), rig.extruder), {})]
+        assert rig.afc.do_tool_cut_tip_form.calls == [
+            ((rig.lane("lane1"), rig.extruder), {"gcmd": GCMD})]
 
     def test_the_real_pull_back_hands_the_filament_to_the_bmcu(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -18167,8 +18275,8 @@ class TestAfcBMCUUnloadInner:
         connection_of(rig).refresh()
         rig.wire.received.clear()
         order: List[str] = []
-        rig.afc.do_tool_cut_tip_form = lambda *args: order.append("tip")  # type: ignore
-        lane.unsync_to_extruder = lambda: order.append("unsync")  # type: ignore
+        rig.afc.do_tool_cut_tip_form = lambda *args, **_kwargs: order.append("tip")  # type: ignore
+        lane.unsync_to_extruder = lambda **_kwargs: order.append("unsync")  # type: ignore
         assert _unload(rig) is True
         assert order == ["tip", "unsync"]
         assert _motions(rig) == [bytes([0, MOTION_BEFORE_PULL_BACK]), bytes([0, MOTION_IDLE])]
@@ -18181,7 +18289,7 @@ class TestAfcBMCUUnloadInner:
         assert rig.wire.sent(MSG_FEED_DISTANCE) == []
         assert lane.loaded_to_hub is True
         assert rig.unit._unretracted == {"lane1"}
-        assert led.calls == [((lane,), {})]
+        assert led.calls == [((lane,), {"gcmd": GCMD})]
         assert delta.logged == ["BMCU unload: retracting tool_stn_unload",
                                 "BMCU unload: rewind off, tip left just out of the head"]
         assert _failures(rig) == []
@@ -18288,7 +18396,7 @@ class TestAfcBMCUUnloadInner:
             return real_park(extruder)
         monkeypatch.setattr(rig.unit, "_park_head", park)
         rig.afc.do_tool_cut_tip_form = (  # type: ignore[method-assign]
-            lambda *args: rig.wire.meters.__setitem__(0, rig.wire.meters[0] - 0.2))
+            lambda *args, **_kwargs: rig.wire.meters.__setitem__(0, rig.wire.meters[0] - 0.2))
         assert _unload(rig) is True
         assert motion_at_park == [MOTION_IDLE]
         assert pulls.called is False
@@ -18307,7 +18415,7 @@ class TestAfcBMCUUnloadInner:
         rig.wire.route[0] = ROUTE_LOADED
         connection_of(rig).refresh()
         rig.afc.do_tool_cut_tip_form = (  # type: ignore[method-assign]
-            lambda *args: rig.wire.meters.__setitem__(0, rig.wire.meters[0] - 0.047))
+            lambda *args, **_kwargs: rig.wire.meters.__setitem__(0, rig.wire.meters[0] - 0.047))
         assert _unload(rig) is True
         assert rig.unit._unload_past_head_mm == {}
 
@@ -19255,8 +19363,8 @@ class TestAfcBMCURestoredStateBeforePrep:
         for _ in range(3):
             _script(rig, reason=TARGET, measured_mm=60.0)
         for name in ("lane1", "lane2", "lane3", "lane4"):
-            rig.unit.prep_post_load(rig.lane(name))
-        rig.unit.on_filament_insert(rig.lane("lane2"))
+            rig.unit.prep_post_load(rig.lane(name), gcmd=GCMD)
+        rig.unit.on_filament_insert(rig.lane("lane2"), gcmd=GCMD)
         feeds = rig.wire.sent(MSG_FEED_DISTANCE)
         assert [struct.unpack("<BfBI", item[3])[0] for item in feeds] == [0, 2, 3]
         assert [rig.lane(name).loaded_to_hub for name in ("lane1", "lane2", "lane3", "lane4")
@@ -19393,7 +19501,7 @@ class TestAfcBMCUClearSharedPath:
         rig = make_unit(monkeypatch)
         retract = Recorder()
         monkeypatch.setattr(rig.unit, "_retract_lane", retract)
-        assert rig.unit._clear_shared_path(connection_of(rig), rig.lane("lane1")) is True
+        assert rig.unit._clear_shared_path(connection_of(rig), rig.lane("lane1"), gcmd=GCMD) is True
         assert retract.called is False
         assert rig.logger.messages == []
         assert _failures(rig) == []
@@ -19407,7 +19515,7 @@ class TestAfcBMCUClearSharedPath:
         retract = Recorder(result=None)
         monkeypatch.setattr(rig.unit, "_retract_lane", retract)
         conn = connection_of(rig)
-        assert rig.unit._clear_shared_path(conn, rig.lane("lane1")) is True
+        assert rig.unit._clear_shared_path(conn, rig.lane("lane1"), gcmd=GCMD) is True
         assert retract.calls == [((conn, rig.lane("lane2")), {}),
                                  ((conn, rig.lane("lane3")), {})]
         assert rig.logger.messages == []
@@ -19419,7 +19527,7 @@ class TestAfcBMCUClearSharedPath:
         rig.unit._unretracted.add("lane2")
         monkeypatch.setattr(rig.unit, "_retract_lane", Recorder(result=None))
         rig.wire.received.clear()
-        assert rig.unit._clear_shared_path(connection_of(rig), rig.lane("lane1")) is True
+        assert rig.unit._clear_shared_path(connection_of(rig), rig.lane("lane1"), gcmd=GCMD) is True
         assert [item[0] for item in rig.wire.received] == [MSG_GET_STATUS]
 
     def test_a_failed_read_after_the_retracts_is_only_logged(
@@ -19429,7 +19537,7 @@ class TestAfcBMCUClearSharedPath:
         monkeypatch.setattr(rig.unit, "_retract_lane", Recorder(result=None))
         conn = connection_of(rig)
         monkeypatch.setattr(conn, "refresh", Recorder(raises=BMCUError("no reply")))
-        assert rig.unit._clear_shared_path(conn, rig.lane("lane1")) is True
+        assert rig.unit._clear_shared_path(conn, rig.lane("lane1"), gcmd=GCMD) is True
         assert rig.logger.messages == [
             ("debug", "BMCU BMCU_1: status refresh after the retract failed: no reply")]
 
@@ -19440,7 +19548,7 @@ class TestAfcBMCUClearSharedPath:
         rig.unit._unretracted.add("lane2")
         retract = Recorder(result=None)
         monkeypatch.setattr(rig.unit, "_retract_lane", retract)
-        assert rig.unit._clear_shared_path(connection_of(rig), rig.lane("lane1")) is True
+        assert rig.unit._clear_shared_path(connection_of(rig), rig.lane("lane1"), gcmd=GCMD) is True
         assert retract.call_count == 1
         assert rig.logger.messages == []
 
@@ -19451,7 +19559,8 @@ class TestAfcBMCUClearSharedPath:
         rig.unit._unretracted.add("lane3")
         retract = Recorder(result="BMCU BMCU_1: could not retract lane2: jammed")
         monkeypatch.setattr(rig.unit, "_retract_lane", retract)
-        assert rig.unit._clear_shared_path(connection_of(rig), rig.lane("lane1")) is False
+        assert rig.unit._clear_shared_path(connection_of(rig), rig.lane("lane1"),
+                                           gcmd=GCMD) is False
         assert retract.call_count == 1
         assert _failures(rig) == [("BMCU BMCU_1: could not retract lane2: jammed", False)]
 
@@ -19460,7 +19569,8 @@ class TestAfcBMCUClearSharedPath:
         rig.afc.function.in_print.return_value = True
         rig.unit._unretracted.add("lane2")
         monkeypatch.setattr(rig.unit, "_retract_lane", Recorder(result="no"))
-        assert rig.unit._clear_shared_path(connection_of(rig), rig.lane("lane1")) is False
+        assert rig.unit._clear_shared_path(connection_of(rig), rig.lane("lane1"),
+                                           gcmd=GCMD) is False
         assert _failures(rig) == [("no", True)]
 
     def test_ask_shows_the_prompt_and_fails_without_a_pause_outside_a_print(
@@ -19470,7 +19580,8 @@ class TestAfcBMCUClearSharedPath:
         rig.unit._unretracted.add("lane3")
         retract = Recorder()
         monkeypatch.setattr(rig.unit, "_retract_lane", retract)
-        assert rig.unit._clear_shared_path(connection_of(rig), rig.lane("lane1")) is False
+        assert rig.unit._clear_shared_path(connection_of(rig), rig.lane("lane1"),
+                                           gcmd=GCMD) is False
         assert retract.called is False
         raw = [msg for kind, msg in rig.logger.messages if kind == "raw"]
         assert raw[0] == "// action:prompt_begin BMCU_1 lane change"
@@ -19480,14 +19591,15 @@ class TestAfcBMCUClearSharedPath:
         assert rig.afc.error.AFC_error.call_args_list[0].args == (
             "BMCU BMCU_1: tip past the merger of lane2, lane3, retract before loading lane1 "
             "(see the prompt)",)
-        assert rig.afc.error.AFC_error.call_args_list[0].kwargs == {"pause": False}
+        assert rig.afc.error.AFC_error.call_args_list[0].kwargs == {"pause": False, "gcmd": GCMD}
         assert rig.afc.error.handle_lane_failure.called is False
 
     def test_ask_pauses_in_a_print(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         rig.afc.function.in_print.return_value = True
         rig.unit._unretracted.add("lane2")
-        assert rig.unit._clear_shared_path(connection_of(rig), rig.lane("lane1")) is False
+        assert rig.unit._clear_shared_path(connection_of(rig), rig.lane("lane1"),
+                                           gcmd=GCMD) is False
         assert _failures(rig) == [(self.BLOCKED, True)]
         assert rig.afc.error.AFC_error.called is False
         assert rig.afc.error.handle_lane_failure.call_args.args[0] is rig.lane("lane1")
@@ -20336,7 +20448,7 @@ class TestAfcBMCULoadInnerCarry:
         rig = make_unit(monkeypatch)
         _on_head(rig)
         rig.unit._in_tool.add("lane1")
-        assert rig.unit.unit_load_lane(rig.lane("lane1"), rig.extruder) is True
+        assert rig.unit.unit_load_lane(rig.lane("lane1"), rig.extruder, gcmd=GCMD) is True
         assert rig.unit._in_tool == set()
         assert rig.lane("lane1").status == AFCLaneState.TOOL_LOADED
 
@@ -20441,7 +20553,7 @@ class TestAfcBMCULoadFromHead:
         monkeypatch.setattr(rig.unit, "_u1_load_to_nozzle", steps)
         conn = connection_of(rig)
         assert rig.unit._load_from_head(conn, rig.lane("lane1"), rig.extruder, 0,
-                                        feed="arrival target 9mm") is True
+                                        feed="arrival target 9mm", gcmd=GCMD) is True
         assert steps.calls == [((conn, rig.lane("lane1"), rig.extruder, 0),
                                 {"feed": "arrival target 9mm"})]
 
@@ -20451,7 +20563,8 @@ class TestAfcBMCULoadFromHead:
         _coil(rig, [1000.0, 1100.0, 1100.0, 1000.0, 1100.0, 1100.0])
         lane = _on_head(rig)
         rig.afc.function.in_print.return_value = True
-        assert rig.unit._load_from_head(connection_of(rig), lane, rig.extruder, 0) is False
+        assert rig.unit._load_from_head(connection_of(rig), lane, rig.extruder, 0,
+                                        gcmd=GCMD) is False
         assert _failures(rig) == [(_no_coil_text("72.0", "100.0", "400.0", "2 of 2"), True)]
         assert rig.wire.motion[0] == MOTION_IDLE
         assert rig.unit._strand_of(lane) == "at_head"
@@ -20462,11 +20575,26 @@ class TestAfcBMCULoadFromHead:
         lane = rig.lane("lane1")
         lane._load_state = False
         lane.tool_loaded = True
-        assert rig.unit._load_from_head(connection_of(rig), lane, rig.extruder, 0) is True
+        assert rig.unit._load_from_head(connection_of(rig), lane, rig.extruder, 0,
+                                        gcmd=GCMD) is True
         assert len(rig.wire.sent(MSG_MARK_LOADED)) == 1
         assert _motions(rig) == [bytes([0, MOTION_ON_USE])]
         assert connection_of(rig).channel_route(0) == ROUTE_LOADED
         assert rig.afc.move_e_pos.calls == [((72.0, 25.0, "tool stn"), {})]
+        assert lane._load_state is True
+
+    def test_a_gear_only_load_follows_the_extruder_without_the_tool_stn_move(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        lane = rig.lane("lane1")
+        lane._load_state = False
+        lane.tool_loaded = True
+        assert rig.unit._load_from_head(connection_of(rig), lane, rig.extruder, 0,
+                                        load_to_gears=True, gcmd=GCMD) is True
+        assert len(rig.wire.sent(MSG_MARK_LOADED)) == 1
+        assert _motions(rig) == [bytes([0, MOTION_ON_USE])]
+        assert connection_of(rig).channel_route(0) == ROUTE_LOADED
+        assert rig.afc.move_e_pos.calls == []
         assert lane._load_state is True
 
     def test_a_refused_status_after_the_follow_start_fails(
@@ -20477,7 +20605,7 @@ class TestAfcBMCULoadFromHead:
             raise BMCUError("no status")
         connection_of(rig).refresh = refresh  # type: ignore[method-assign]
         assert rig.unit._load_from_head(connection_of(rig), rig.lane("lane1"), rig.extruder,
-                                        0) is False
+                                        0, gcmd=GCMD) is False
         assert _failures(rig) == [(
             "BMCU could not start following the extruder for lane1: no status", False)]
         assert rig.afc.move_e_pos.calls == []
@@ -20517,7 +20645,7 @@ class TestAfcBMCULaneToolLoaded:
         rig.wire.motion[0] = MOTION_ON_USE
         _fresh(rig)
         lane.loaded_to_hub = False
-        rig.unit.lane_tool_loaded(lane)
+        rig.unit.lane_tool_loaded(lane, gcmd=GCMD)
         assert rig.wire.received == []
         assert lane.need_purge is False
         assert lane.loaded_to_hub is False
@@ -20532,7 +20660,7 @@ class TestAfcBMCULaneToolLoaded:
         lane._load_state = False
         rig.wire.route[0] = ROUTE_UNCERTAIN
         _fresh(rig)
-        rig.unit.lane_tool_loaded(lane)
+        rig.unit.lane_tool_loaded(lane, gcmd=GCMD)
         assert [item[0] for item in rig.wire.received] == [MSG_MARK_LOADED, MSG_SET_MOTION,
                                                           MSG_GET_STATUS]
         assert rig.wire.route[0] == ROUTE_LOADED
@@ -20551,7 +20679,7 @@ class TestAfcBMCULaneToolLoaded:
         rig = make_unit(monkeypatch)
         lane = self._lane(rig)
         _fresh(rig)
-        rig.unit.lane_tool_loaded(lane)
+        rig.unit.lane_tool_loaded(lane, gcmd=GCMD)
         assert rig.wire.route[0] == ROUTE_LOADED
         assert lane.need_purge is True
 
@@ -20561,7 +20689,7 @@ class TestAfcBMCULaneToolLoaded:
         lane = self._lane(rig)
         rig.wire.route[0] = ROUTE_LOADED
         _fresh(rig)
-        rig.unit.lane_tool_loaded(lane)
+        rig.unit.lane_tool_loaded(lane, gcmd=GCMD)
         assert rig.wire.motion[0] == MOTION_ON_USE
         assert rig.wire.sent(MSG_MARK_LOADED) == []
         assert lane.need_purge is False
@@ -20575,7 +20703,7 @@ class TestAfcBMCULaneToolLoaded:
         rig.wire.route[0] = ROUTE_UNCERTAIN
         rig.wire.route[1] = ROUTE_LOADED
         _fresh(rig)
-        rig.unit.lane_tool_loaded(lane)
+        rig.unit.lane_tool_loaded(lane, gcmd=GCMD)
         assert rig.wire.sent(MSG_MARK_LOADED) == []
         assert ("warning", "BMCU BMCU_1: lane1 not committed as loaded on the BMCU, lane2 "
                            "still holds extruder") in rig.logger.messages
@@ -20589,7 +20717,7 @@ class TestAfcBMCULaneToolLoaded:
         rig.wire.route[0] = ROUTE_LOADED
         rig.wire.motion[0] = MOTION_ON_USE
         _fresh(rig)
-        rig.unit.lane_tool_loaded(lane)
+        rig.unit.lane_tool_loaded(lane, gcmd=GCMD)
         assert [item[0] for item in rig.wire.received] == [MSG_MARK_LOADED, MSG_SET_MOTION,
                                                           MSG_GET_STATUS]
         assert getattr(rig.unit, record) == set()
@@ -20601,7 +20729,7 @@ class TestAfcBMCULaneToolLoaded:
         rig.unit._in_tool.add("lane1")
         rig.unit._staged.add("lane2")
         _fresh(rig)
-        rig.unit.lane_tool_loaded(lane)
+        rig.unit.lane_tool_loaded(lane, gcmd=GCMD)
         assert rig.unit._staged == {"lane2"}
         assert rig.unit._in_tool == set()
 
@@ -20611,7 +20739,7 @@ class TestAfcBMCULaneToolLoaded:
         lane = self._lane(rig)
         rig.wire.present = [0, 1, 0, 0]
         _fresh(rig)
-        rig.unit.lane_tool_loaded(lane)
+        rig.unit.lane_tool_loaded(lane, gcmd=GCMD)
         assert rig.wire.received == []
         assert rig.logger.messages == [
             ("warning", "BMCU BMCU_1: lane1 not committed as loaded on the BMCU, its channel "
@@ -20625,7 +20753,7 @@ class TestAfcBMCULaneToolLoaded:
         rig.wire.present = [0, 1, 0, 0]
         rig.wire.route[0] = ROUTE_UNCERTAIN
         _fresh(rig)
-        rig.unit.lane_tool_loaded(lane)
+        rig.unit.lane_tool_loaded(lane, gcmd=GCMD)
         assert rig.wire.route[0] == ROUTE_LOADED
         assert rig.logger.messages == [("raw", MARKED_TEXT)]
 
@@ -20635,7 +20763,7 @@ class TestAfcBMCULaneToolLoaded:
         lane = self._lane(rig)
         rig.wire.cal_mask = 0b1110
         _fresh(rig)
-        rig.unit.lane_tool_loaded(lane)
+        rig.unit.lane_tool_loaded(lane, gcmd=GCMD)
         assert rig.wire.received == []
         assert rig.logger.messages == [
             ("warning", "BMCU BMCU_1: lane1 not committed as loaded on the BMCU, its buffer "
@@ -20648,7 +20776,7 @@ class TestAfcBMCULaneToolLoaded:
         lane = self._lane(rig)
         rig.wire.refuse[MSG_MARK_LOADED] = 35
         _fresh(rig)
-        rig.unit.lane_tool_loaded(lane)
+        rig.unit.lane_tool_loaded(lane, gcmd=GCMD)
         assert rig.wire.sent(MSG_SET_MOTION) == []
         assert rig.logger.messages == [
             ("warning", "BMCU BMCU_1: could not commit lane1 as loaded on the BMCU: BMCU "
@@ -20661,7 +20789,7 @@ class TestAfcBMCULaneToolLoaded:
         lane = self._lane(rig)
         rig.wire.refuse[MSG_SET_MOTION] = 3
         _fresh(rig)
-        rig.unit.lane_tool_loaded(lane)
+        rig.unit.lane_tool_loaded(lane, gcmd=GCMD)
         assert rig.logger.messages == [
             ("warning", "BMCU BMCU_1: could not commit lane1 as loaded on the BMCU: BMCU "
                         "BMCU_1: command rejected, error 3")]
@@ -20672,7 +20800,7 @@ class TestAfcBMCULaneToolLoaded:
         rig = make_unit(monkeypatch, connected=False)
         lane = self._lane(rig)
         rig.unit._in_tool.add("lane1")
-        rig.unit.lane_tool_loaded(lane)
+        rig.unit.lane_tool_loaded(lane, gcmd=GCMD)
         assert rig.logger.messages == [("warning", (
             "BMCU BMCU_1: not connected, lane1 not committed as loaded on the BMCU"))]
         assert lane.need_purge is False
@@ -20685,7 +20813,7 @@ class TestAfcBMCULaneToolLoaded:
         lane = rig.lane("lane2")
         # as set_tool_loaded calls it: tool_loaded first, then the hook
         lane.tool_loaded = True
-        rig.unit.lane_tool_loaded(lane)
+        rig.unit.lane_tool_loaded(lane, gcmd=GCMD)
         assert (lane.current_led_state, lane._load_state) == ("tool_loaded", True)
         assert afc_hub.state.fget(rig.hub) is True
 
@@ -20695,7 +20823,7 @@ class TestAfcBMCULaneToolLoaded:
         lane = rig.lane("lane2")
         lane.current_led_state = "tool_loaded"
         lane.tool_loaded = True
-        rig.unit.lane_tool_loaded(lane)
+        rig.unit.lane_tool_loaded(lane, gcmd=GCMD)
         assert lane._load_state is True
 
 
@@ -20706,7 +20834,7 @@ class TestAfcBMCULaneToolUnloaded:
         rig.wire.route[0] = ROUTE_LOADED
         rig.wire.motion[0] = MOTION_ON_USE
         _fresh(rig)
-        rig.unit.lane_tool_unloaded(rig.lane("lane1"))
+        rig.unit.lane_tool_unloaded(rig.lane("lane1"), gcmd=GCMD)
         assert _motions(rig) == [bytes([0, MOTION_IDLE])]
         assert rig.wire.motion[0] == MOTION_IDLE
         assert rig.wire.route[0] == ROUTE_LOADED
@@ -20726,7 +20854,7 @@ class TestAfcBMCULaneToolUnloaded:
         rig = make_unit(monkeypatch)
         rig.wire.motion[0] = motion
         _fresh(rig)
-        rig.unit.lane_tool_unloaded(rig.lane("lane1"))
+        rig.unit.lane_tool_unloaded(rig.lane("lane1"), gcmd=GCMD)
         assert rig.wire.received == []
         assert rig.logger.messages == []
         assert rig.unit._prev_states_stale is False
@@ -20736,7 +20864,7 @@ class TestAfcBMCULaneToolUnloaded:
         rig.wire.motion[0] = MOTION_ON_USE
         rig.wire.refuse[MSG_SET_MOTION] = 3
         _fresh(rig)
-        rig.unit.lane_tool_unloaded(rig.lane("lane1"))
+        rig.unit.lane_tool_unloaded(rig.lane("lane1"), gcmd=GCMD)
         assert rig.logger.messages == [("warning", (
             "BMCU BMCU_1: could not stop lane1 following the extruder: BMCU BMCU_1: command "
             "rejected, error 3")), ("raw", ("lane1 set unloaded with its tip still in the shared path (Unloaded); its "
@@ -20745,7 +20873,7 @@ class TestAfcBMCULaneToolUnloaded:
 
     def test_without_a_link_it_warns(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, connected=False)
-        rig.unit.lane_tool_unloaded(rig.lane("lane1"))
+        rig.unit.lane_tool_unloaded(rig.lane("lane1"), gcmd=GCMD)
         assert rig.logger.messages == [("warning", (
             "BMCU BMCU_1: not connected, lane1 still follows the extruder on the BMCU"))]
 
@@ -20756,7 +20884,7 @@ class TestAfcBMCULaneToolUnloaded:
         lane._load_state = True
         lane.tool_loaded = False
         _fresh(rig)
-        rig.unit.lane_tool_unloaded(lane)
+        rig.unit.lane_tool_unloaded(lane, gcmd=GCMD)
         assert lane._load_state is False
         assert afc_hub.state.fget(rig.hub) is False
 
@@ -20765,7 +20893,7 @@ class TestAfcBMCULaneToolUnloaded:
         rig = make_unit(monkeypatch, connected=False)
         lane = rig.lane("lane1")
         lane._load_state = True
-        rig.unit.lane_tool_unloaded(lane)
+        rig.unit.lane_tool_unloaded(lane, gcmd=GCMD)
         assert lane._load_state is False
 
     def test_a_following_lane_set_unloaded_with_filament_at_the_head_is_at_the_head_sensor(
@@ -20776,7 +20904,7 @@ class TestAfcBMCULaneToolUnloaded:
         rig.wire.motion[0] = MOTION_ON_USE
         lane.sensor = True
         _fresh(rig)
-        rig.unit.lane_tool_unloaded(lane)
+        rig.unit.lane_tool_unloaded(lane, gcmd=GCMD)
         assert rig.unit._strand_of(lane) == "at_head"
         assert (rig.wire.route[0], rig.wire.motion[0]) == (ROUTE_LOADED, MOTION_IDLE)
         assert rig.logger.messages == [("raw", (
@@ -20790,7 +20918,7 @@ class TestAfcBMCULaneToolUnloaded:
         rig.wire.motion[0] = MOTION_IDLE
         lane.sensor = True
         _fresh(rig)
-        rig.unit.lane_tool_unloaded(lane)
+        rig.unit.lane_tool_unloaded(lane, gcmd=GCMD)
         assert rig.unit._strand_of(lane) is None
 
 
@@ -20804,7 +20932,7 @@ class TestAfcBMCUUnsetLaneLoadedThenLoad:
         """Load lane1 through the unit, then do what AFC's unset_lane_loaded does."""
         lane = rig.lane("lane1")
         _arm_load(rig, lane)
-        assert rig.unit.unit_load_lane(lane, rig.extruder) is True
+        assert rig.unit.unit_load_lane(lane, rig.extruder, gcmd=GCMD) is True
         lane.tool_loaded = True
         lane._load_state = True
         rig.extruder.lane_loaded = "lane1"
@@ -20814,7 +20942,7 @@ class TestAfcBMCUUnsetLaneLoadedThenLoad:
         lane.sensor_readings = []
         lane.tool_loaded = False
         rig.extruder.lane_loaded = None
-        rig.unit.lane_tool_unloaded(lane)
+        rig.unit.lane_tool_unloaded(lane, gcmd=GCMD)
         rig.wire.received.clear()
         rig.logger.messages.clear()
         return lane
@@ -20833,7 +20961,7 @@ class TestAfcBMCUUnsetLaneLoadedThenLoad:
         rig = make_unit(monkeypatch)
         lane = self._unset(rig)
         _arm_load(rig, lane)
-        assert rig.unit.unit_load_lane(lane, rig.extruder) is True
+        assert rig.unit.unit_load_lane(lane, rig.extruder, gcmd=GCMD) is True
         assert _feed_payload(rig, MSG_FEED_TO_CONTACT)[1] == 1056.0
         assert rig.unit._strand_of(lane) is None
         assert rig.errors() == []
@@ -20846,7 +20974,7 @@ class TestAfcBMCUUnsetLaneLoadedThenLoad:
         monkeypatch.setattr(rig.unit, "_pull_back", pulls)
         other = rig.lane("lane2")
         _arm_load(rig, other)
-        assert rig.unit.unit_load_lane(other, rig.extruder) is True
+        assert rig.unit.unit_load_lane(other, rig.extruder, gcmd=GCMD) is True
         # lane1 was pulled back behind the merger, then lane2 fed: nothing typed
         assert pulls.calls[0][0][1] == 0
         assert rig.unit._strand_of(lane) == "staged"
@@ -20858,7 +20986,7 @@ class TestAfcBMCUUnsetLaneLoadedThenLoad:
         rig = make_unit(monkeypatch)
         self._unset(rig)
         other = rig.lane("lane2")
-        assert rig.unit.unit_load_lane(other, rig.extruder) is False
+        assert rig.unit.unit_load_lane(other, rig.extruder, gcmd=GCMD) is False
         assert rig.wire.sent(MSG_FEED_TO_CONTACT) == []
         assert rig.afc.error.AFC_error.call_args[0][0] == (
             "BMCU BMCU_1: tip past the merger of lane1, retract before loading lane2 (see the "
@@ -20870,7 +20998,7 @@ class TestAfcBMCUUnsetLaneLoadedThenLoad:
         lane = self._unset(rig, sensor=True)
         assert rig.unit._strand_of(lane) == "at_head"
         # its own next load carries on from the head: no BMCU feed
-        assert rig.unit.unit_load_lane(lane, rig.extruder) is True
+        assert rig.unit.unit_load_lane(lane, rig.extruder, gcmd=GCMD) is True
         assert rig.wire.sent(MSG_FEED_TO_CONTACT) == []
         assert rig.errors() == []
 
@@ -20884,7 +21012,7 @@ class TestAfcBMCULaneNotReady:
         rig.unit._unretracted.add("lane1")
         rig.unit._staged.add("lane2")
         _fresh(rig)
-        rig.unit.lane_not_ready(rig.lane("lane1"))
+        rig.unit.lane_not_ready(rig.lane("lane1"), gcmd=GCMD)
         assert [item[3] for item in rig.wire.sent(MSG_MARK_UNLOADED)] == [bytes([0])]
         assert rig.wire.route[0] == ROUTE_EMPTY
         assert rig.unit._unretracted == set()
@@ -20898,7 +21026,7 @@ class TestAfcBMCULaneNotReady:
         rig.wire.present = [0, 1, 0, 0]
         rig.wire.route[0] = ROUTE_UNCERTAIN
         _fresh(rig)
-        rig.unit.lane_not_ready(rig.lane("lane1"))
+        rig.unit.lane_not_ready(rig.lane("lane1"), gcmd=GCMD)
         assert rig.wire.route[0] == ROUTE_EMPTY
 
     def test_a_channel_with_filament_is_left_alone(self, monkeypatch: pytest.MonkeyPatch
@@ -20907,7 +21035,7 @@ class TestAfcBMCULaneNotReady:
         rig.wire.route[0] = ROUTE_LOADED
         rig.unit._unretracted.add("lane1")
         _fresh(rig)
-        rig.unit.lane_not_ready(rig.lane("lane1"))
+        rig.unit.lane_not_ready(rig.lane("lane1"), gcmd=GCMD)
         assert rig.wire.received == []
         assert rig.unit._unretracted == {"lane1"}
         assert rig.unit._prev_states_stale is False
@@ -20918,7 +21046,7 @@ class TestAfcBMCULaneNotReady:
         rig.wire.present = [0, 1, 0, 0]
         rig.unit._unretracted.add("lane1")
         _fresh(rig)
-        rig.unit.lane_not_ready(rig.lane("lane1"))
+        rig.unit.lane_not_ready(rig.lane("lane1"), gcmd=GCMD)
         assert rig.wire.received == []
         assert rig.unit._unretracted == {"lane1"}
 
@@ -20930,7 +21058,7 @@ class TestAfcBMCULaneNotReady:
         rig.wire.refuse[MSG_MARK_UNLOADED] = 35
         rig.unit._at_head.add("lane1")
         _fresh(rig)
-        rig.unit.lane_not_ready(rig.lane("lane1"))
+        rig.unit.lane_not_ready(rig.lane("lane1"), gcmd=GCMD)
         assert rig.logger.messages == [("warning", (
             "BMCU BMCU_1: could not mark lane1 unloaded on the BMCU: BMCU BMCU_1: command "
             "rejected, error 35"))]
@@ -20940,7 +21068,7 @@ class TestAfcBMCULaneNotReady:
     def test_without_a_link_it_warns(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, connected=False)
         rig.unit._unretracted.add("lane1")
-        rig.unit.lane_not_ready(rig.lane("lane1"))
+        rig.unit.lane_not_ready(rig.lane("lane1"), gcmd=GCMD)
         assert rig.logger.messages == [("warning", (
             "BMCU BMCU_1: not connected, lane1 not marked unloaded on the BMCU"))]
         assert rig.unit._unretracted == {"lane1"}
@@ -20965,21 +21093,21 @@ class TestAfcBMCUSyncChannelStatesLoadState:
     def test_a_present_channel_is_loaded_to_the_hub_for_afc(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, connected=False)
-        rig.unit._sync_channel_states({"present": [1, 0, 1, 0]})
+        rig.unit._sync_channel_states({"present": [1, 0, 1, 0]}, gcmd=GCMD)
         assert [lane.loaded_to_hub for lane in rig.lanes] == [True, False, True, False]
 
     def test_a_lane_in_the_toolhead_stays_loaded_whatever_its_channel_reads(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, connected=False)
         rig.lane("lane2").tool_loaded = True
-        rig.unit._sync_channel_states({"present": [0, 0, 0, 0]})
+        rig.unit._sync_channel_states({"present": [0, 0, 0, 0]}, gcmd=GCMD)
         assert [lane.loaded_to_hub for lane in rig.lanes] == [False, True, False, False]
 
     def test_the_records_do_not_decide_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch, connected=False)
         rig.unit._unretracted.add("lane1")
         rig.unit._staged.add("lane2")
-        rig.unit._sync_channel_states({"present": [1, 0, 0, 0]})
+        rig.unit._sync_channel_states({"present": [1, 0, 0, 0]}, gcmd=GCMD)
         assert rig.lane("lane1").loaded_to_hub is True
         assert rig.lane("lane2").loaded_to_hub is False
 
@@ -21035,7 +21163,7 @@ class TestAfcBMCUCarryForward:
     def _carry(rig: UnitRig, where: str) -> bool:
         with rig.unit._operation():
             return rig.unit._carry_forward(connection_of(rig), rig.lane("lane1"), rig.extruder,
-                                           0, where)
+                                           0, where, gcmd=GCMD)
 
     def test_from_the_nozzle_it_commits_and_goes_to_the_purge(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -21051,7 +21179,19 @@ class TestAfcBMCUCarryForward:
         steps = Recorder(result=True)
         monkeypatch.setattr(rig.unit, "_load_from_head", steps)
         assert self._carry(rig, "at_head") is True
-        assert steps.calls == [((connection_of(rig), rig.lane("lane1"), rig.extruder, 0), {})]
+        assert steps.calls == [((connection_of(rig), rig.lane("lane1"), rig.extruder, 0),
+                                {"load_to_gears": False, "gcmd": GCMD})]
+
+    def test_from_the_head_a_gear_only_load_stays_gear_only(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rig = make_unit(monkeypatch)
+        steps = Recorder(result=True)
+        monkeypatch.setattr(rig.unit, "_load_from_head", steps)
+        with rig.unit._operation():
+            assert rig.unit._carry_forward(connection_of(rig), rig.lane("lane1"), rig.extruder,
+                                           0, "at_head", True, gcmd=GCMD) is True
+        assert steps.calls == [((connection_of(rig), rig.lane("lane1"), rig.extruder, 0),
+                                {"load_to_gears": True, "gcmd": GCMD})]
         assert rig.lane("lane1").loaded_to_hub is True
         assert ("raw", AT_HEAD_TEXT) in rig.logger.messages
 
@@ -21155,7 +21295,7 @@ class TestAfcBMCUMigrateStagedRecord:
         rig = self._rig(monkeypatch, tmp_path, self.OLD_FILE)
         rig.lane("lane1").loaded_to_hub = False
         rig.unit._migrate_staged.discard("lane2")
-        rig.unit._sync_channel_states({"present": [1, 1, 0, 0]})
+        rig.unit._sync_channel_states({"present": [1, 1, 0, 0]}, gcmd=GCMD)
         assert rig.lane("lane1").loaded_to_hub is False
         assert rig.lane("lane2").loaded_to_hub is True
 
@@ -21168,7 +21308,7 @@ class TestAfcBMCUMigrateStagedRecord:
         lane = rig.lane("lane1")
         lane.loaded_to_hub = True
         rig.wire.route[0] = ROUTE_UNCERTAIN
-        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is True
         assert rig.unit._staged == {"lane1"}
         assert rig.wire.route[0] == ROUTE_EMPTY
 
@@ -21179,7 +21319,7 @@ class TestAfcBMCUMigrateStagedRecord:
         monkeypatch.setattr(rig.unit, "_wait_first_connect", lambda: None)
         lane = rig.lane("lane1")
         lane.loaded_to_hub = True
-        assert rig.unit.system_Test(lane, 0.0, False, False) is False
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is False
         assert rig.unit._staged == set()
         assert "lane1" not in rig.unit._migrate_staged
 
@@ -21190,7 +21330,7 @@ class TestAfcBMCUOnFilamentRemoveRecords:
                                             record: str) -> None:
         rig = make_unit(monkeypatch)
         getattr(rig.unit, record).update({"lane1", "lane2"})
-        rig.unit.on_filament_remove(rig.lane("lane1"))
+        rig.unit.on_filament_remove(rig.lane("lane1"), gcmd=GCMD)
         assert getattr(rig.unit, record) == {"lane2"}
 
 
@@ -21203,7 +21343,7 @@ class TestAfcBMCUSystemTestRecords:
         lane.loaded_to_hub = False
         getattr(rig.unit, record).add("lane1")
         rig.wire.route[0] = ROUTE_LOADED
-        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is True
         assert _card(lane) == {"load": True, "prep": True, "tool_loaded": False,
                                "loaded_to_hub": True, "status": AFCLaneState.LOADED}
         assert getattr(rig.unit, record) == {"lane1"}
@@ -21217,7 +21357,7 @@ class TestAfcBMCUSystemTestRecords:
         lane = rig.lane("lane3")
         lane.loaded_to_hub = True
         rig.unit._at_head.add("lane3")
-        rig.unit.system_Test(lane, 0.0, False, False)
+        rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD)
         assert rig.unit._at_head == set()
         assert (lane.loaded_to_hub, lane.prep_state) == (False, False)
 
@@ -21227,7 +21367,7 @@ class TestAfcBMCUSystemTestRecords:
         lane = rig.lane("lane1")
         rig.unit._staged.add("lane1")
         rig.wire.route[0] = ROUTE_UNCERTAIN
-        rig.unit.system_Test(lane, 0.0, False, False)
+        rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD)
         assert [item[3] for item in rig.wire.sent(MSG_MARK_UNLOADED)] == [bytes([0])]
         assert rig.wire.route[0] == ROUTE_EMPTY
         assert rig.unit._staged == {"lane1"}
@@ -21239,7 +21379,7 @@ class TestAfcBMCUSystemTestRecords:
         rig = make_unit(monkeypatch)
         rig.unit._staged.add("lane1")
         rig.wire.route[0] = route
-        rig.unit.system_Test(rig.lane("lane1"), 0.0, False, False)
+        rig.unit.system_Test(rig.lane("lane1"), 0.0, False, False, gcmd=GCMD)
         assert rig.wire.sent(MSG_MARK_UNLOADED) == []
         assert rig.wire.route[0] == route
 
@@ -21249,7 +21389,7 @@ class TestAfcBMCUSystemTestRecords:
         rig = make_unit(monkeypatch)
         getattr(rig.unit, record).add("lane1")
         rig.wire.route[0] = ROUTE_UNCERTAIN
-        rig.unit.system_Test(rig.lane("lane1"), 0.0, False, False)
+        rig.unit.system_Test(rig.lane("lane1"), 0.0, False, False, gcmd=GCMD)
         assert rig.wire.sent(MSG_MARK_UNLOADED) == []
         assert rig.wire.route[0] == ROUTE_UNCERTAIN
 
@@ -21257,7 +21397,7 @@ class TestAfcBMCUSystemTestRecords:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         rig.wire.route[0] = ROUTE_UNCERTAIN
-        rig.unit.system_Test(rig.lane("lane1"), 0.0, False, False)
+        rig.unit.system_Test(rig.lane("lane1"), 0.0, False, False, gcmd=GCMD)
         assert rig.wire.sent(MSG_MARK_UNLOADED) == []
 
     def test_a_staged_lane_in_the_toolhead_keeps_its_route(
@@ -21267,7 +21407,7 @@ class TestAfcBMCUSystemTestRecords:
         lane.tool_loaded = True
         rig.unit._staged.add("lane1")
         rig.wire.route[0] = ROUTE_UNCERTAIN
-        rig.unit.system_Test(lane, 0.0, False, False)
+        rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD)
         assert rig.wire.sent(MSG_MARK_UNLOADED) == []
 
     @pytest.mark.parametrize("record", ["_staged", "_unretracted", "_at_head", "_in_tool"])
@@ -21277,7 +21417,7 @@ class TestAfcBMCUSystemTestRecords:
         getattr(rig.unit, record).add("lane1")
         rig.wire.route[0] = ROUTE_LOADED
         rig.afc.current = "lane1"
-        rig.unit.system_Test(rig.lane("lane1"), 0.0, False, False)
+        rig.unit.system_Test(rig.lane("lane1"), 0.0, False, False, gcmd=GCMD)
         assert rig.wire.sent(MSG_SET_MOTION) == []
         assert rig.wire.motion[0] == MOTION_IDLE
 
@@ -21364,7 +21504,7 @@ class TestAfcBMCUCardFields:
         lane = _stage(rig)
         lane.loaded_to_hub = False
         _script(rig, reason=TARGET, measured_mm=60.0)
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert _card(lane)["load"] is True
 
     def test_an_eject_reads_not_loaded_once_the_channel_is_empty(
@@ -21373,7 +21513,7 @@ class TestAfcBMCUCardFields:
         lane = _stage(rig)
         lane.loaded_to_hub = True
         _script(rig, reason=CONTACT)
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         rig.wire.present = [0, 1, 0, 0]
         push_status(rig)
         assert _card(lane)["load"] is False
@@ -21394,7 +21534,7 @@ class TestAfcBMCUCardFields:
         rig.unit._staged.add("lane2")
         rig.wire.present = [1, 0, 0, 0]
         push_status(rig)
-        rig.unit.on_filament_remove(lane)
+        rig.unit.on_filament_remove(lane, gcmd=GCMD)
         assert _card(lane)["load"] is False
         assert _card(lane)["prep"] is False
         assert rig.unit._staged == set()
@@ -21456,8 +21596,9 @@ class TestAfcBMCUCmdAFCSetLaneAtHead:
         lane = rig.lane("lane1")
         lane.tool_loaded = True
         rig.extruder.lane_loaded = "lane1"
-        rig.unit.cmd_AFC_SET_LANE_AT_HEAD(FakeGcmd(LANE="lane1"))
-        assert lane.set_tool_unloaded.calls == [((), {})]
+        gcmd = FakeGcmd(LANE="lane1")
+        rig.unit.cmd_AFC_SET_LANE_AT_HEAD(gcmd)
+        assert lane.set_tool_unloaded.calls == [((), {"gcmd": gcmd})]
         assert rig.unit._at_head == {"lane1"}
 
     def test_a_channel_without_filament_is_refused(self, monkeypatch: pytest.MonkeyPatch
@@ -21680,7 +21821,7 @@ class TestAfcBMCUEjectLaneStrand:
             getattr(rig.unit, record).discard("lane1")
         monkeypatch.setattr(rig.unit, "_retract_lane", retract_lane)
         _script(rig, reason=CONTACT)
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert order == ["retract"]
         assert len(rig.wire.sent(MSG_CHANNEL_RETRACT)) == 1
         assert lane.loaded_to_hub is False
@@ -21695,7 +21836,7 @@ class TestAfcBMCUEjectLaneStrand:
         monkeypatch.setattr(rig.unit, "_retract_lane", Recorder(
             result="BMCU BMCU_1: pulled lane1 back 2000mm of 2000mm; the tip is still in the "
                    "tube"))
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert rig.logger.messages == [("error", (
             "BMCU BMCU_1: pulled lane1 back 2000mm of 2000mm; the tip is still in the tube"))]
         assert rig.wire.sent(MSG_CHANNEL_RETRACT) == []
@@ -21713,7 +21854,7 @@ class TestAfcBMCUEjectLaneStrand:
         retract = Recorder(result=None)
         monkeypatch.setattr(rig.unit, "_retract_lane", retract)
         _script(rig, reason=CONTACT)
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert retract.called is False
         assert getattr(rig.unit, record) == set()
 
@@ -21722,7 +21863,7 @@ class TestAfcBMCUEjectLaneStrand:
         rig = make_unit(monkeypatch)
         lane = _stage(rig, name="lane3", loaded_to_hub=True)
         rig.unit._in_tool.add("lane3")
-        rig.unit.eject_lane(lane)
+        rig.unit.eject_lane(lane, gcmd=GCMD)
         assert rig.unit._in_tool == set()
 
 
@@ -21753,7 +21894,7 @@ class TestAfcBMCUUnitLoadLaneFromAnywhere:
             getattr(rig.unit, record).add("lane1")
         assert lane.loaded_to_hub is True
         _arrive(rig)
-        assert rig.unit.unit_load_lane(lane, rig.extruder) is True
+        assert rig.unit.unit_load_lane(lane, rig.extruder, gcmd=GCMD) is True
         assert _feed_payload(rig, MSG_FEED_TO_CONTACT)[1] == 1056.0
         assert rig.unit._strand_of(lane) is None
         assert lane.status == AFCLaneState.TOOL_LOADED
@@ -21765,7 +21906,7 @@ class TestAfcBMCUUnitLoadLaneFromAnywhere:
         rig = make_unit(monkeypatch)
         lane = _on_head(rig)
         getattr(rig.unit, record).add("lane1")
-        assert rig.unit.unit_load_lane(lane, rig.extruder) is True
+        assert rig.unit.unit_load_lane(lane, rig.extruder, gcmd=GCMD) is True
         assert rig.wire.sent(MSG_FEED_TO_CONTACT) == []
         assert rig.wire.sent(MSG_FEED_DISTANCE) == []
         assert rig.unit._strand_of(lane) is None
@@ -21777,8 +21918,8 @@ class TestAfcBMCUUnitLoadLaneFromAnywhere:
             self, monkeypatch: pytest.MonkeyPatch, record: str) -> None:
         rig = make_unit(monkeypatch)
         getattr(rig.unit, record).update({"lane1", "lane2"})
-        monkeypatch.setattr(rig.unit, "_load_inner", lambda cur_lane, cur_extruder: True)
-        assert rig.unit.unit_load_lane(rig.lane("lane1"), rig.extruder) is True
+        monkeypatch.setattr(rig.unit, "_load_inner", lambda cur_lane, cur_extruder, **_kwargs: True)
+        assert rig.unit.unit_load_lane(rig.lane("lane1"), rig.extruder, gcmd=GCMD) is True
         assert getattr(rig.unit, record) == {"lane2"}
 
     def test_the_lane_afc_left_in_error_after_a_nozzle_check_loads_with_a_plain_retry(
@@ -21796,7 +21937,7 @@ class TestAfcBMCUUnitLoadLaneFromAnywhere:
         assert lane.loaded_to_hub is True
         assert rig.unit._strand_of(lane) is None
         _arrive(rig, 10, OP_STATE_DONE, 205.0)
-        assert rig.unit.unit_load_lane(lane, rig.extruder) is True
+        assert rig.unit.unit_load_lane(lane, rig.extruder, gcmd=GCMD) is True
         assert _feed_payload(rig, MSG_FEED_DISTANCE) == (0, 1056.0, 98, 100000)
         assert _failures(rig) == []
         assert rig.afc.error.AFC_error.called is False
@@ -21823,7 +21964,7 @@ class TestAfcBMCUUnitLoadLaneFromAnywhere:
 
 def _afc_set_tool_unloaded(rig: UnitRig, lane: Any) -> None:
     """Give a fake lane AFCLane.set_tool_unloaded's body (AFC_lane.py set_tool_unloaded)."""
-    def set_tool_unloaded(normal_toolchange: bool = False) -> None:
+    def set_tool_unloaded(normal_toolchange: bool = False, *, gcmd: Any) -> None:
         lane.set_tool_unloaded_calls.append(normal_toolchange)
         lane.tool_loaded = False
         lane.extruder_obj.lane_loaded = None
@@ -21831,7 +21972,7 @@ def _afc_set_tool_unloaded(rig: UnitRig, lane: Any) -> None:
         if normal_toolchange:
             rig.afc.current_loading = None  # type: ignore[attr-defined]
             rig.afc.spool.set_active_spool(None)
-        lane.unit_obj.lane_tool_unloaded(lane)
+        lane.unit_obj.lane_tool_unloaded(lane, gcmd=GCMD)
     lane.set_tool_unloaded_calls = []
     lane.set_tool_unloaded = set_tool_unloaded
 
@@ -21946,7 +22087,7 @@ class TestAfcBMCUResumeRemoved:
         rig.afc.current = "lane1"
         rig.unit._idle_stopped.add("lane1")
         rig.unit._set_strand(lane, "unretracted")
-        rig.unit._resume_removed(connection_of(rig), lane)
+        rig.unit._resume_removed(connection_of(rig), lane, gcmd=GCMD)
         assert _motions(rig) == [bytes([0, MOTION_IDLE])]
         assert lane.set_tool_unloaded_calls == [True]
         assert rig.afc.spool.set_active_spool.call_args_list == [((None,), {})]
@@ -21963,7 +22104,7 @@ class TestAfcBMCUResumeRemoved:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, lane = self._rig(monkeypatch)
         rig.afc.current = "lane2"
-        rig.unit._resume_removed(connection_of(rig), lane)
+        rig.unit._resume_removed(connection_of(rig), lane, gcmd=GCMD)
         assert lane.set_tool_unloaded_calls == [False]
         assert rig.afc.spool.set_active_spool.called is False
 
@@ -21972,7 +22113,7 @@ class TestAfcBMCUResumeRemoved:
         rig, lane = self._rig(monkeypatch, motion=MOTION_IDLE)
         connection_of(rig).refresh = Recorder(  # type: ignore[method-assign]
             raises=BMCUError("link busy"))
-        rig.unit._resume_removed(connection_of(rig), lane)
+        rig.unit._resume_removed(connection_of(rig), lane, gcmd=GCMD)
         assert lane.tool_loaded is False
         assert rig.logger.messages == [
             ("debug", "BMCU BMCU_1: status refresh failed: link busy"), ("raw", REMOVED_LINE)]
@@ -21994,7 +22135,7 @@ class TestAfcBMCUResumeUnloaded:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, lane = self._rig(monkeypatch)
         rig.afc.current = "lane1"
-        rig.unit._resume_unloaded(connection_of(rig), lane)
+        rig.unit._resume_unloaded(connection_of(rig), lane, gcmd=GCMD)
         assert [item[3] for item in rig.wire.sent(MSG_SET_MOTION)] == [
             bytes([0, MOTION_IDLE])]
         assert rig.wire.sent(MSG_MARK_LOADED) == []
@@ -22014,14 +22155,14 @@ class TestAfcBMCUResumeUnloaded:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, lane = self._rig(monkeypatch)
         rig.afc.current = "lane2"
-        rig.unit._resume_unloaded(connection_of(rig), lane)
+        rig.unit._resume_unloaded(connection_of(rig), lane, gcmd=GCMD)
         assert lane.set_tool_unloaded_calls == [False]
         assert rig.afc.spool.set_active_spool.called is False
 
     def test_an_idle_channel_is_not_sent_a_motion(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, lane = self._rig(monkeypatch, motion=MOTION_IDLE)
-        rig.unit._resume_unloaded(connection_of(rig), lane)
+        rig.unit._resume_unloaded(connection_of(rig), lane, gcmd=GCMD)
         assert rig.wire.sent(MSG_SET_MOTION) == []
         assert rig.unit._strand_of(lane) == "unretracted"
 
@@ -22029,7 +22170,7 @@ class TestAfcBMCUResumeUnloaded:
     def test_a_route_not_committed_loaded_is_committed_occupied(
             self, monkeypatch: pytest.MonkeyPatch, route: int) -> None:
         rig, lane = self._rig(monkeypatch, route=route, motion=MOTION_IDLE)
-        rig.unit._resume_unloaded(connection_of(rig), lane)
+        rig.unit._resume_unloaded(connection_of(rig), lane, gcmd=GCMD)
         assert len(rig.wire.sent(MSG_MARK_LOADED)) == 1
         assert (rig.wire.route[0], rig.wire.motion[0]) == (ROUTE_LOADED, MOTION_IDLE)
 
@@ -22037,7 +22178,7 @@ class TestAfcBMCUResumeUnloaded:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, lane = self._rig(monkeypatch)
         rig.wire.refuse[MSG_SET_MOTION] = 3
-        rig.unit._resume_unloaded(connection_of(rig), lane)
+        rig.unit._resume_unloaded(connection_of(rig), lane, gcmd=GCMD)
         assert rig.logger.messages[0] == (
             "warning", "BMCU BMCU_1: could not stop lane1 following the extruder: "
                        "BMCU BMCU_1: command rejected, error 3")
@@ -22050,7 +22191,7 @@ class TestAfcBMCUResumeUnloaded:
         rig, lane = self._rig(monkeypatch)
         connection_of(rig).refresh = Recorder(  # type: ignore[method-assign]
             raises=BMCUError("link busy"))
-        rig.unit._resume_unloaded(connection_of(rig), lane)
+        rig.unit._resume_unloaded(connection_of(rig), lane, gcmd=GCMD)
         assert ("debug", "BMCU BMCU_1: status refresh failed: link busy") in rig.logger.messages
         assert rig.unit._strand_of(lane) == "unretracted"
 
@@ -22072,7 +22213,7 @@ class TestAfcBMCUSystemTestRemoved:
     def test_a_lane_taken_out_by_hand_preps_as_empty(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, lane = self._rig(monkeypatch)
-        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is True
         assert rig.logger.messages == [("raw", REMOVED_LINE)] + _log(EMPTY)
         assert (lane.tool_loaded, lane.extruder_obj.lane_loaded) == (False, None)
         assert lane.current_led_state == "not_ready"
@@ -22083,7 +22224,7 @@ class TestAfcBMCUSystemTestRemoved:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, lane = self._rig(monkeypatch)
         lane.sensor = True
-        assert rig.unit.system_Test(lane, 0.0, False, False) is False
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is False
         assert rig.logger.messages == _log(self.FAULT)
         assert (lane.tool_loaded, lane.extruder_obj.lane_loaded) == (True, "lane1")
         assert lane.current_led_state == "fault"
@@ -22091,7 +22232,7 @@ class TestAfcBMCUSystemTestRemoved:
     def test_a_head_without_a_sensor_keeps_the_fault(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, lane = self._rig(monkeypatch, tool_start=None)
-        assert rig.unit.system_Test(lane, 0.0, False, False) is False
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is False
         assert rig.logger.messages == _log(self.FAULT)
         assert lane.tool_loaded is True
 
@@ -22099,7 +22240,7 @@ class TestAfcBMCUSystemTestRemoved:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, lane = self._rig(monkeypatch)
         lane.extruder_obj.lane_loaded = "lane2"
-        assert rig.unit.system_Test(lane, 0.0, False, False) is False
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is False
         assert lane.set_tool_unloaded_calls == []
         assert lane.extruder_obj.lane_loaded == "lane2"
         assert rig.logger.messages == _log(self.FAULT)
@@ -22108,7 +22249,7 @@ class TestAfcBMCUSystemTestRemoved:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, lane = self._rig(monkeypatch)
         lane.tool_loaded = False
-        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is True
         assert lane.set_tool_unloaded_calls == []
         assert rig.logger.messages == _log(EMPTY)
 
@@ -22116,7 +22257,7 @@ class TestAfcBMCUSystemTestRemoved:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, lane = self._rig(monkeypatch, hub_virtual=False)
         lane._load_state = True
-        assert rig.unit.system_Test(lane, 0.0, False, False) is False
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is False
         assert lane.tool_loaded is False
         assert rig.logger.messages == [("raw", REMOVED_LINE)] + _log(self.FAULT)
 
@@ -22132,7 +22273,7 @@ class TestAfcBMCUSystemTestHeadClear:
         rig.afc.current = "lane1"
         events: List[Any] = []
         rig.printer.register_event_handler("afc:tool_loaded", events.append)
-        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is True
         assert rig.logger.messages == [("raw", UNLOADED_LINE)] + _log(
             LOCKED + "<span class=warning--text> UNLOADED, head sensor clear</span>")
         assert lane.status == AFCLaneState.LOADED
@@ -22154,7 +22295,7 @@ class TestAfcBMCUSystemTestHeadClear:
         rig.unit._toolhead_active = True
         lane = _in_tool(rig)
         rig.afc.current = "lane1"
-        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is True
         assert lane.status == AFCLaneState.TOOLED
         assert rig.wire.motion[0] == MOTION_ON_USE
         assert rig.unit._strand_of(lane) is None
@@ -22165,7 +22306,7 @@ class TestAfcBMCUSystemTestHeadClear:
         rig.unit._parked_swap_held.add(0)
         lane = _in_tool(rig)
         rig.afc.current = "lane1"
-        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is True
         assert lane.status == AFCLaneState.TOOLED
         assert rig.unit._strand_of(lane) is None
 
@@ -22176,7 +22317,7 @@ class TestAfcBMCUSystemTestHeadClear:
         rig = make_unit(monkeypatch)
         lane = rig.lane("lane1")
         lane.sensor = True
-        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is True
         assert rig.logger.messages == _log(LOCKED)
         assert lane.status == AFCLaneState.LOADED
         assert rig.unit._strand_of(lane) is None
@@ -22198,7 +22339,7 @@ class TestAfcBMCUPrepPostLoadHead:
         # clear as the feed begins, reading once it ended
         lane.sensor_readings = [False, True]
         _script(rig, reason=TARGET, measured_mm=60.0)
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert len(back_off.calls) == 1
         args, kwargs = back_off.calls[0]
         assert (args[0], args[1], kwargs) == (connection_of(rig), lane, {})
@@ -22219,7 +22360,7 @@ class TestAfcBMCUPrepPostLoadHead:
         rig.wire.abort_measured_mm = 412.0
         # clear as the feed begins, then the tip reaches the head while the feed runs
         lane.sensor_readings = [False, True]
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert len(rig.wire.sent(MSG_ABORT_OP)) == 1
         assert len(back_off.calls) == 1
         result = back_off.calls[0][0][2]
@@ -22232,7 +22373,7 @@ class TestAfcBMCUPrepPostLoadHead:
         back_off = Recorder()
         monkeypatch.setattr(rig.unit, "_back_off_head", back_off)
         _script(rig, reason=TARGET, measured_mm=60.0)
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert back_off.calls == []
         assert rig.unit._strand_of(lane) == "staged"
         assert rig.logger.messages == [
@@ -22247,7 +22388,7 @@ class TestAfcBMCUPrepPostLoadHead:
         back_off = Recorder()
         monkeypatch.setattr(rig.unit, "_back_off_head", back_off)
         _script(rig, reason=TARGET, measured_mm=60.0)
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         assert back_off.calls == []
         assert rig.unit._strand_of(lane) == "staged"
 
@@ -22259,7 +22400,7 @@ class TestAfcBMCUPrepPostLoadHead:
         monkeypatch.setattr(rig.unit, "_pull_back", pulls)
         rig.wire.abort_measured_mm = 412.0
         lane.sensor_readings = [False, True]
-        rig.unit.prep_post_load(lane)
+        rig.unit.prep_post_load(lane, gcmd=GCMD)
         # the hub's 900mm from the merger to the head and its 30mm clear move, whatever
         # the feed measured
         assert struct.unpack("<14f3B4B", rig.wire.runtime_payloads[0])[6] == (
@@ -22669,7 +22810,8 @@ class TestAfcBMCUClearHeadSensor:
 
     @staticmethod
     def _clear(rig: UnitRig) -> bool:
-        return rig.unit._clear_head_sensor(connection_of(rig), rig.lane("lane1"), rig.extruder)
+        return rig.unit._clear_head_sensor(connection_of(rig), rig.lane("lane1"), rig.extruder,
+                                           gcmd=GCMD)
 
     def test_a_lane_in_the_toolhead_is_refused_without_a_pull(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -22732,7 +22874,7 @@ class TestAfcBMCUClearHeadSensor:
         rig, _find, _retracts = self._rig(monkeypatch, found="lane4")
         conn = connection_of(rig)
         monkeypatch.setattr(conn, "refresh", Recorder(raises=BMCUError("no reply")))
-        assert rig.unit._clear_head_sensor(conn, rig.lane("lane1"), rig.extruder) is True
+        assert rig.unit._clear_head_sensor(conn, rig.lane("lane1"), rig.extruder, gcmd=GCMD) is True
         assert rig.logger.messages == [
             ("raw", "lane4, not lane1, was at the head sensor of extruder; retracting lane4 "
                     "to the merger"),
@@ -23338,14 +23480,15 @@ class TestAfcBMCUPauseForJam:
         rig.afc.error.pause_resume.send_pause_command.side_effect = (
             lambda: steps.append("stop file"))
         rig.afc.error.AFC_error.side_effect = (
-            lambda message, pause: steps.append((message, pause, rig.unit._jam_pausing)))
+            lambda message, pause, gcmd: steps.append(
+                (message, pause, gcmd, rig.unit._jam_pausing)))
         return rig, steps
 
     def test_the_running_command_finishes_before_the_pause(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, steps = self._rig(monkeypatch, held=[True, True, False])
         rig.unit._pause_for_jam("held")
-        assert steps == ["stop file", "wait", "wait", ("held", True, True)]
+        assert steps == ["stop file", "wait", "wait", ("held", True, "force_acquire", True)]
         assert rig.unit._jam_pausing is False
 
     def test_a_print_that_already_stopped_is_left_alone(
@@ -23359,7 +23502,7 @@ class TestAfcBMCUPauseForJam:
     def test_a_shutdown_ends_the_wait(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, steps = self._rig(monkeypatch, held=[True, True], shutdown=True)
         rig.unit._pause_for_jam("held")
-        assert steps == ["stop file", ("held", True, True)]
+        assert steps == ["stop file", ("held", True, "force_acquire", True)]
 
     def test_a_failed_pause_leaves_the_watch_on(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig, _ = self._rig(monkeypatch, held=[])
@@ -23448,7 +23591,7 @@ class TestAfcBMCUSystemTestFollow:
         lane = _in_tool(rig)
         lane.sensor = True
         rig.afc.current = "lane1"
-        assert rig.unit.system_Test(lane, 0.0, False, False) is True
+        assert rig.unit.system_Test(lane, 0.0, False, False, gcmd=GCMD) is True
         return lane
 
     def test_with_the_toolhead_still_following_waits_for_the_next_activity(
@@ -23834,7 +23977,7 @@ class TestAfcBMCUConnectRest:
         rig = make_unit(monkeypatch)
         updates = _rest_schedules(rig, monkeypatch)
         rig.unit._resting.add(2)
-        rig.unit._finish_connect()
+        rig.unit._finish_connect(gcmd=GCMD)
         assert rig.unit._resting == set()
         assert updates.calls == _rest_due(rig)
 
@@ -23881,7 +24024,7 @@ class TestAfcBMCULaneToolLoadedStopped:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = make_unit(monkeypatch)
         lane = _idle_stopped_lane(rig)
-        rig.unit.lane_tool_loaded(lane)
+        rig.unit.lane_tool_loaded(lane, gcmd=GCMD)
         assert rig.wire.received == []
         assert rig.wire.motion[0] == MOTION_IDLE
         assert rig.unit._idle_stopped == {"lane1"}
@@ -23891,7 +24034,7 @@ class TestAfcBMCULaneToolLoadedStopped:
         rig = make_unit(monkeypatch)
         lane = _idle_stopped_lane(rig)
         rig.unit._idle_stopped.clear()
-        rig.unit.lane_tool_loaded(lane)
+        rig.unit.lane_tool_loaded(lane, gcmd=GCMD)
         assert rig.wire.motion[0] == MOTION_ON_USE
 
 
@@ -23903,7 +24046,7 @@ class TestAfcBMCULaneToolUnloadedStopped:
         rig.unit._resting.add(0)
         _fresh(rig)
         lane.sensor = True
-        rig.unit.lane_tool_unloaded(lane)
+        rig.unit.lane_tool_unloaded(lane, gcmd=GCMD)
         assert rig.wire.motion[0] == MOTION_IDLE
         assert rig.unit._idle_stopped == set()
         assert rig.unit._strand_of(lane) == "at_head"
@@ -23914,7 +24057,7 @@ class TestAfcBMCULaneToolUnloadedStopped:
         lane = rig.lane("lane1")
         lane.sensor = True
         _fresh(rig)
-        rig.unit.lane_tool_unloaded(lane)
+        rig.unit.lane_tool_unloaded(lane, gcmd=GCMD)
         assert rig.wire.received == []
         assert rig.unit._strand_of(lane) is None
 
@@ -23925,7 +24068,7 @@ class TestAfcBMCUUnloadInnerStopped:
         rig = make_unit(monkeypatch)
         rig.unit._idle_stopped.update({"lane1", "lane2"})
         rig.unit._conn = None
-        assert rig.unit._unload_inner(rig.lane("lane1"), rig.extruder) is False
+        assert rig.unit._unload_inner(rig.lane("lane1"), rig.extruder, gcmd=GCMD) is False
         assert rig.unit._idle_stopped == {"lane2"}
 
 
@@ -23950,7 +24093,8 @@ class TestAfcBMCUResumeFollowFullCheck:
         message = (f"BMCU {UNIT}: lane1 is loaded in its toolhead but channel 1 reads EMPTY "
                    "after the reconnect, so the BMCU does not follow the extruder. Check the "
                    "filament path before resuming.")
-        assert rig.afc.error.AFC_error.call_args_list == [((message,), {"pause": False})]
+        assert rig.afc.error.AFC_error.call_args_list == [
+            ((message,), {"pause": False, "gcmd": "callback"})]
         assert rig.wire.sent(MSG_SET_MOTION) == []
 
     def test_outside_a_print_a_lane_in_the_head_is_left_as_it_is(
@@ -23971,7 +24115,8 @@ class TestAfcBMCUResumeFollowFullCheck:
         message = (f"BMCU {UNIT}: lane1 is recorded in {rig.extruder.name} but the head's "
                    "sensors read no filament after the reconnect. Check the filament path "
                    "and run PREP.")
-        assert rig.afc.error.AFC_error.call_args_list == [((message,), {"pause": in_print})]
+        assert rig.afc.error.AFC_error.call_args_list == [
+            ((message,), {"pause": in_print, "gcmd": "callback"})]
         assert rig.wire.sent(MSG_SET_MOTION) == []
 
     def test_before_prep_a_head_that_reads_filament_with_no_lane_in_it_is_not_reported(
@@ -23994,7 +24139,8 @@ class TestAfcBMCUResumeFollowFullCheck:
         message = (f"BMCU {UNIT}: {rig.extruder.name} reads filament after the reconnect "
                    "while AFC has no lane loaded in it (lane1's channel holds filament). "
                    "Check the filament path and run PREP.")
-        assert rig.afc.error.AFC_error.call_args_list == [((message,), {"pause": False})]
+        assert rig.afc.error.AFC_error.call_args_list == [
+            ((message,), {"pause": False, "gcmd": "callback"})]
 
     def test_a_head_that_reads_filament_with_no_lane_in_it_is_reported_once(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -24006,7 +24152,8 @@ class TestAfcBMCUResumeFollowFullCheck:
         message = (f"BMCU {UNIT}: {rig.extruder.name} reads filament after the reconnect "
                    "while AFC has no lane loaded in it (lane1's channel holds filament). "
                    "Check the filament path and run PREP.")
-        assert rig.afc.error.AFC_error.call_args_list == [((message,), {"pause": True})]
+        assert rig.afc.error.AFC_error.call_args_list == [
+            ((message,), {"pause": True, "gcmd": "callback"})]
 
     def test_a_head_that_reads_clear_with_no_lane_in_it_is_fine(
             self, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -30,7 +30,7 @@ def tree_text(result: Result, relative: str) -> str:
 
 
 def _sensor_presses(index: int) -> List[str]:
-    """Types without a toolhead sensor / ramming toggle (ACE, BMCU: always a sensor) skip it."""
+    """Types without a toolhead sensor / ramming toggle (ACE, BMCU, CFS: always a sensor) skip it."""
     return [SENSOR_ROW] if UNIT_TYPES[index].ramming_supported else []
 
 

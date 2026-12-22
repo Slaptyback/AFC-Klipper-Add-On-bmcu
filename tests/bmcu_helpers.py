@@ -1102,6 +1102,10 @@ class FakeGcmd:
         self.responses.append(msg)
 
 
+# The command context the tests pass where the unit only hands it on
+GCMD = FakeGcmd()
+
+
 # Unit builder
 
 class UnitRig:

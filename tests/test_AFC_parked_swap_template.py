@@ -90,8 +90,10 @@ def _render(script: str, commandline: str) -> List[str]:
     :return list: the rendered lines, stripped, without the empty ones
     """
     env = jinja2.Environment("{%", "%}", "{", "}")
-    printer: Dict[str, Any] = {"toolhead": {"extruder": "extruder2"},
-                               "extruder2": {"printing_e_pos": 0.0}}
+    printer: Dict[str, Any] = {
+        "toolhead": {"extruder": "extruder2"},
+        "extruder2": {"printing_e_pos": 0.0},
+        "configfile": {"settings": {"extruder2": {"max_extrude_only_distance": 200.0}}}}
     context = {"printer": printer, "params": _params(commandline),
                "rawparams": commandline.split(" ", 1)[1] if " " in commandline else ""}
     text = str(env.from_string(script).render(context))
@@ -122,13 +124,17 @@ def _afc_call(macro: str, purge_length: float) -> str:
     return f"{macro} PURGE_LENGTH={purge_length} EXTRUDER=extruder2"
 
 
-class TestTheU1PurgeIgnoresTheLength:
-    """The U1 template's purge, as it is: the reason for the module's own."""
+class TestTheU1PurgeHonoursTheLength:
+    """The U1 template's purge, as it is: the length in blobs of at most 80 mm."""
 
-    @pytest.mark.parametrize("length", [0.0, 12.3, 150.0])
-    def test_it_purges_60_mm_whatever_it_is_given(self, length: float) -> None:
+    @pytest.mark.parametrize("length, moves", [
+        (0.0, []),
+        (12.3, ["G1 E12.3 F360"]),
+        (150.0, ["G1 E75.0 F360", "G1 E75.0 F360"]),
+    ])
+    def test_it_purges_the_length_it_is_given(self, length: float, moves: List[str]) -> None:
         lines = _render(_macro(U1_MACROS, U1_PURGE), _afc_call(U1_PURGE, length))
-        assert _extrusion(lines) == "G1 E60.0 F360"
+        assert [line for line in lines if line.endswith("F360")] == moves
 
 
 class TestTheModulePurgeHonoursTheLength:
@@ -149,13 +155,14 @@ class TestTheModulePurgeHonoursTheLength:
         lines = _render(_macro(MODULE_TEMPLATE, MODULE_PURGE), commandline)
         assert _extrusion(lines) == "G1 E60.0 F360"
 
-    @pytest.mark.parametrize("extra", ["", "SOFT=1", "SPEED=500", "SOFT=1 SPEED=240"])
-    def test_it_is_the_u1_purge_but_for_the_length(self, extra: str) -> None:
-        """With no length both render the same lines, so the port changed only the read."""
+    @pytest.mark.parametrize("extra, line", [
+        ("", "G1 E60.0 F360"), ("SOFT=1", "G1 E60.0 F200"), ("SPEED=500", "G1 E60.0 F500"),
+        ("SOFT=1 SPEED=240", "G1 E60.0 F240"),
+    ])
+    def test_it_purges_in_one_move_at_the_speed_asked_for(self, extra: str, line: str) -> None:
         tail = f" EXTRUDER=extruder2 {extra}".rstrip()
-        mine = _render(_macro(MODULE_TEMPLATE, MODULE_PURGE), f"{MODULE_PURGE}{tail}")
-        u1 = _render(_macro(U1_MACROS, U1_PURGE), f"{U1_PURGE}{tail}")
-        assert mine == u1
+        lines = _render(_macro(MODULE_TEMPLATE, MODULE_PURGE), f"{MODULE_PURGE}{tail}")
+        assert _extrusion(lines) == line
 
     def test_the_example_section_names_it(self) -> None:
         fileconfig = _read_config(MODULE_TEMPLATE)

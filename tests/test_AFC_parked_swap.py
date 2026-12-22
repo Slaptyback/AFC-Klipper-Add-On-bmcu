@@ -32,6 +32,7 @@ from extras.AFC_parked_swap import (
 )
 from tests.conftest import MockConfig, MockLogger, MockPrinter
 from tests.parked_swap_helpers import (
+    GCMD,
     AbleUnit, DockedTipUnit, FakeDeltaTime, FakeEntangleDetect, FakeExtruder, FakeGcmd,
     FakeHeater, FakeHub, FakeLane, FakeMcuStepper, FakeTip, FakeUnit, FollowerUnit,
     FollowingUnit,
@@ -838,7 +839,7 @@ class TestHandleActivateExtruder:
 
     def test_a_refusal_record_has_no_head_to_look_at(self) -> None:
         rig = make_swap({"enabled": True})
-        rig.swap._refuse("why", "extruder2", rig.new)  # type: ignore[arg-type]
+        rig.swap._refuse("why", "extruder2", rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         rig.clear()
         rig.printer.send_event("extruder:activate_extruder")
         assert rig.job().result == "refused"
@@ -857,7 +858,7 @@ class TestPickedWhileRunning:
         rig = released()
         job = rig.job()
         job_ends_at(rig, 103.0)
-        rig.swap._picked_while_running(job)
+        rig.swap._picked_while_running(job, gcmd=GCMD)
         assert rig.reactor.pauses == [0.25] * 12
         # The lanes left out of the head are unsynced again, as AFC's handler does
         assert rig.events == PULL_BACK_EVENTS + FEED_EVENTS + [LED_EVENT] + UNSYNC_EVENTS
@@ -876,13 +877,13 @@ class TestPickedWhileRunning:
         assert (rig.old.status, rig.old.tool_loaded) == (AFCLaneState.NONE, False)
         assert (rig.new.status, rig.new.tool_loaded) == (AFCLaneState.LOADED, False)
         assert (rig.old.need_purge, rig.new.need_purge) == (False, False)
-        assert rig.swap._active_job("extruder2") is None
+        assert rig.swap._active_job("extruder2", gcmd=GCMD) is None
 
     def test_waits_then_closes_after_a_pull_back_only(self) -> None:
         rig = released({"feed_position": "forward"})
         job = rig.job()
         job_ends_at(rig, 100.5)
-        rig.swap._picked_while_running(job)
+        rig.swap._picked_while_running(job, gcmd=GCMD)
         assert rig.reactor.pauses == [0.25, 0.25]
         assert rig.events == PULL_BACK_EVENTS + [LED_EVENT] + UNSYNC_EVENTS
         assert rig.logger.messages == [WAIT_LOG, READY_LOG, closed_log(waited_pick(0))]
@@ -898,7 +899,7 @@ class TestPickedWhileRunning:
         rig.unit.pull_back_result = (False, "timeout")
         job = rig.job()
         job_ends_at(rig, 100.25)
-        rig.swap._picked_while_running(job)
+        rig.swap._picked_while_running(job, gcmd=GCMD)
         unsyncs = [event for event in rig.events if event[0] == "lane.unsync_to_extruder"]
         assert unsyncs == UNSYNC_EVENTS
         assert rig.extruder.lane_loaded is None
@@ -911,7 +912,7 @@ class TestPickedWhileRunning:
         job_ends_at(rig, 100.25)
         # Loaded by hand while the job ran
         rig.extruder.lane_loaded = "lane4"
-        rig.swap._picked_while_running(job)
+        rig.swap._picked_while_running(job, gcmd=GCMD)
         unsyncs = [event for event in rig.events if event[0] == "lane.unsync_to_extruder"]
         assert unsyncs == [("lane.unsync_to_extruder", "lane5")]
 
@@ -920,7 +921,7 @@ class TestPickedWhileRunning:
         rig.unit.feed_result = (False, "contact")
         job = rig.job()
         job_ends_at(rig, 100.25)
-        rig.swap._picked_while_running(job)
+        rig.swap._picked_while_running(job, gcmd=GCMD)
         assert rig.reactor.pauses == [0.25]
         assert (job.phase, job.result, job.error) == ("failed", "failed",
                                                       "feed of lane5: contact")
@@ -946,7 +947,7 @@ class TestPickedWhileRunning:
 
         rig.unit.pull_back_script = stop_aware((True, ""), lambda: None)
         rig.reactor.on_pause = step
-        rig.swap._picked_while_running(job)
+        rig.swap._picked_while_running(job, gcmd=GCMD)
         assert rig.reactor.pauses == [0.25, 0.25, 0.25, 0.25, 0.05]
         assert (job.phase, job.result, job.error) == ("failed", "failed", reason)
         assert rig.logger.messages == [WAIT_LOG, failed_log(reason),
@@ -958,7 +959,7 @@ class TestPickedWhileRunning:
     def test_a_unit_that_never_stops_is_logged_while_still_running(self) -> None:
         rig = released({"job_timeout": 1.0})
         job = rig.job()
-        rig.swap._picked_while_running(job)
+        rig.swap._picked_while_running(job, gcmd=GCMD)
         assert job.running is True
         assert job.phase == "failed"
         assert (job.report_at_finish, job.reported) == (False, True)
@@ -984,7 +985,7 @@ class TestPickedWhileRunning:
 
         rig.unit.pull_back_script = stop_aware((True, ""), lambda: None)
         rig.reactor.on_pause = cancel_then_end
-        rig.swap._picked_while_running(job)
+        rig.swap._picked_while_running(job, gcmd=GCMD)
         assert rig.reactor.pauses == [0.25, 0.05]
         assert (job.phase, job.result) == ("cancelled", "cancelled")
         assert job.print_cancelled is True
@@ -997,7 +998,7 @@ class TestPickedWhileRunning:
 class TestCloseReadyJob:
     def test_closes_the_record_and_leaves_afcs_state(self) -> None:
         rig = ready()
-        rig.swap._close_ready_job(rig.job(), "because")
+        rig.swap._close_ready_job(rig.job(), "because", gcmd=GCMD)
         job = rig.job()
         assert (job.phase, job.result, job.error) == ("cancelled", "cancelled", "because")
         assert rig.logger.messages == [closed_log("because")]
@@ -1016,20 +1017,20 @@ class TestFlushLeds:
         rig = ready()
         job = rig.job()
         assert job.led_pending is True
-        rig.swap._flush_leds(job)
-        rig.swap._flush_leds(job)
+        rig.swap._flush_leds(job, gcmd=GCMD)
+        rig.swap._flush_leds(job, gcmd=GCMD)
         assert rig.events == [LED_EVENT]
         assert job.led_pending is False
 
     def test_nothing_owed(self) -> None:
         rig = released()
-        rig.swap._flush_leds(rig.job())
+        rig.swap._flush_leds(rig.job(), gcmd=GCMD)
         assert rig.events == []
 
     def test_a_lane_loaded_again_since_keeps_its_own_light(self) -> None:
         rig = ready()
         rig.old.tool_loaded = True
-        rig.swap._flush_leds(rig.job())
+        rig.swap._flush_leds(rig.job(), gcmd=GCMD)
         assert rig.events == []
         assert rig.job().led_pending is False
 
@@ -1084,7 +1085,7 @@ class TestCloseWithoutFinish:
     def test_a_prestage_behind_a_clear_hub_is_closed_as_it_is(self) -> None:
         rig = ready()
         assert rig.job().prestaged is True
-        rig.swap._close_without_finish(rig.job(), "because", True)
+        rig.swap._close_without_finish(rig.job(), "because", True, gcmd=GCMD)
         assert rig.job().result == "cancelled"
         assert rig.logger.messages == [closed_log("because")]
         assert "unit.pull_back" not in rig.names()
@@ -1093,13 +1094,13 @@ class TestCloseWithoutFinish:
         rig = ready({"feed_position": "forward"})
         rig.hub.state = True
         assert rig.job().prestaged is False
-        rig.swap._close_without_finish(rig.job(), "because", True)
+        rig.swap._close_without_finish(rig.job(), "because", True, gcmd=GCMD)
         assert rig.logger.messages == [closed_log("because")]
         assert "unit.pull_back" not in rig.names()
 
     def test_inline_the_lane_is_pulled_back_then_the_job_closed(self) -> None:
         rig = occupied()
-        rig.swap._close_without_finish(rig.job(), "because", True)
+        rig.swap._close_without_finish(rig.job(), "because", True, gcmd=GCMD)
         job = rig.job()
         assert (job.phase, job.result, job.error) == ("cancelled", "cancelled",
                                                       "because" + PULLED_BACK)
@@ -1112,7 +1113,7 @@ class TestCloseWithoutFinish:
         rig = occupied()
         rig.unit.pull_back_script = None
         rig.unit.pull_back_result = (False, "jam")
-        rig.swap._close_without_finish(rig.job(), "because", True)
+        rig.swap._close_without_finish(rig.job(), "because", True, gcmd=GCMD)
         job = rig.job()
         assert (job.phase, job.result) == ("failed", "failed")
         assert job.error == "lane5 could not be pulled back: jam"
@@ -1120,7 +1121,7 @@ class TestCloseWithoutFinish:
 
     def test_otherwise_the_lane_is_pulled_back_in_the_background(self) -> None:
         rig = occupied()
-        rig.swap._close_without_finish(rig.job(), "because", False)
+        rig.swap._close_without_finish(rig.job(), "because", False, gcmd=GCMD)
         job = rig.job()
         assert (job.running, job.phase, job.close_reason) == (True, "pull_back", "because")
         assert rig.events == [("register_callback",)]
@@ -1174,7 +1175,7 @@ class TestUnstage:
 class TestUnstageFailed:
     def test_records_it_and_says_the_hub_stays_occupied(self) -> None:
         rig = occupied()
-        rig.swap._unstage_failed(rig.job(), "jam")
+        rig.swap._unstage_failed(rig.job(), "jam", gcmd=GCMD)
         job = rig.job()
         assert (job.phase, job.result, job.error) == ("failed", "failed",
                                                       "lane5 could not be pulled back: jam")
@@ -1198,7 +1199,7 @@ class TestStartUnstage:
         assert rig.logger.messages == [
             ("info", "Parked swap on extruder2: because, pulling lane5 back to its unit")]
         # A later swap on the head or the unit is refused while it runs
-        assert rig.swap._active_job("extruder2") is job
+        assert rig.swap._active_job("extruder2", gcmd=GCMD) is job
 
 
 class TestRunUnstage:
@@ -1298,7 +1299,7 @@ class TestClosingAJobWithALaneBehindAnOccupiedHub:
         rig = SwapRig()
         lane6 = rig.add_lane("lane6", "T6")
         occupied(rig=rig)
-        rig.swap.finish(lane6)  # type: ignore[arg-type]
+        rig.swap.finish(lane6, gcmd=GCMD)  # type: ignore[arg-type]
         job = rig.job()
         assert (job.running, job.phase) == (True, "pull_back")
         assert rig.logger.messages[-1] == (
@@ -1413,31 +1414,31 @@ class TestUnitAble:
 class TestActiveJob:
     def test_no_record(self) -> None:
         rig = make_swap()
-        assert rig.swap._active_job("extruder2") is None
+        assert rig.swap._active_job("extruder2", gcmd=GCMD) is None
 
     def test_a_running_job(self) -> None:
         rig = released()
-        assert rig.swap._active_job("extruder2") is rig.job()
+        assert rig.swap._active_job("extruder2", gcmd=GCMD) is rig.job()
 
     def test_a_running_job_is_active_whatever_its_phase_says(self) -> None:
         rig = released()
         rig.job().phase = "failed"
-        assert rig.swap._active_job("extruder2") is rig.job()
+        assert rig.swap._active_job("extruder2", gcmd=GCMD) is rig.job()
 
     def test_a_ready_job_with_its_head_docked(self) -> None:
         rig = ready()
-        assert rig.swap._active_job("extruder2") is rig.job()
+        assert rig.swap._active_job("extruder2", gcmd=GCMD) is rig.job()
         assert rig.logger.messages == []
 
     def test_a_job_that_ended_is_not_active(self) -> None:
         rig = ready()
         rig.job().phase = "done"
-        assert rig.swap._active_job("extruder2") is None
+        assert rig.swap._active_job("extruder2", gcmd=GCMD) is None
 
     def test_a_ready_job_overtaken_by_a_pick_is_closed(self) -> None:
         rig = ready()
         rig.extruder.park_detector_obj.state = "ACTIVATE"
-        assert rig.swap._active_job("extruder2") is None
+        assert rig.swap._active_job("extruder2", gcmd=GCMD) is None
         job = rig.job()
         assert (job.phase, job.result, job.error) == ("cancelled", "cancelled", NO_FINISH_USE)
         assert rig.logger.messages == [closed_log(NO_FINISH_USE)]
@@ -1446,28 +1447,28 @@ class TestActiveJob:
 class TestUnitBusy:
     def test_no_jobs(self) -> None:
         rig = make_swap()
-        assert rig.swap._unit_busy(rig.unit) is False
+        assert rig.swap._unit_busy(rig.unit, gcmd=GCMD) is False
 
     def test_the_unit_of_a_jobs_outgoing_lane(self) -> None:
         rig = released()
         other_unit = AbleUnit(rig.events, "BMCU_9")
         rig.new.unit_obj = other_unit
-        assert rig.swap._unit_busy(rig.unit) is True
+        assert rig.swap._unit_busy(rig.unit, gcmd=GCMD) is True
 
     def test_the_unit_of_a_jobs_incoming_lane(self) -> None:
         rig = released()
         other_unit = AbleUnit(rig.events, "BMCU_9")
         rig.old.unit_obj = other_unit
-        assert rig.swap._unit_busy(rig.unit) is True
+        assert rig.swap._unit_busy(rig.unit, gcmd=GCMD) is True
 
     def test_a_unit_no_job_touches(self) -> None:
         rig = released()
-        assert rig.swap._unit_busy(AbleUnit(rig.events, "BMCU_9")) is False
+        assert rig.swap._unit_busy(AbleUnit(rig.events, "BMCU_9"), gcmd=GCMD) is False
 
     def test_a_job_that_ended_frees_its_unit(self) -> None:
         rig = ready()
         rig.job().phase = "done"
-        assert rig.swap._unit_busy(rig.unit) is False
+        assert rig.swap._unit_busy(rig.unit, gcmd=GCMD) is False
 
 
 class TestLaneFromGcmd:
@@ -1672,9 +1673,9 @@ class TestCmdAfcParkedSwapCancel:
         assert rig.new.tool_loaded is False
         # The stock tool change takes over: the finish is a no-op and the extruder is free
         rig.clear()
-        rig.swap.finish(rig.new)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.logger.messages == [NOTHING_TO_FINISH_LOG]
-        assert rig.swap._active_job("extruder2") is None
+        assert rig.swap._active_job("extruder2", gcmd=GCMD) is None
 
     def test_a_job_that_ended_is_not_cancelled(self) -> None:
         rig = ready()
@@ -1754,13 +1755,13 @@ class TestGetStatus:
 class TestRefuse:
     def test_without_an_extruder_it_only_logs(self) -> None:
         rig = make_swap()
-        rig.swap._refuse("no reason")
+        rig.swap._refuse("no reason", gcmd=GCMD)
         assert rig.logger.messages == [refused("no reason")]
         assert rig.swap.jobs == {}
 
     def test_notes_the_refusal_in_the_extruders_status(self) -> None:
         rig = make_swap({"feed_position": "forward"})
-        rig.swap._refuse("some reason", "extruder2", rig.new)  # type: ignore[arg-type]
+        rig.swap._refuse("some reason", "extruder2", rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.logger.messages == [refused("some reason")]
         assert rig.job().get_status() == {"phase": "idle", "outgoing": None,
                                           "incoming": "lane5", "result": "refused",
@@ -1772,7 +1773,7 @@ class TestRefuse:
     def test_does_not_overwrite_an_active_job(self) -> None:
         rig = released()
         job = rig.job()
-        rig.swap._refuse("busy", "extruder2", rig.new)  # type: ignore[arg-type]
+        rig.swap._refuse("busy", "extruder2", rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.logger.messages == [refused("busy")]
         assert rig.job() is job
         assert job.result == ""
@@ -1784,7 +1785,7 @@ class TestReleaseRefusal:
         :param rig: the rig
         :return tuple: what `_release_refusal` says about loading lane5
         """
-        return rig.swap._release_refusal(rig.new)  # type: ignore[arg-type]
+        return rig.swap._release_refusal(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
 
     def test_nothing_in_the_way(self) -> None:
         rig = make_swap()
@@ -1959,7 +1960,7 @@ class TestHubRefusal:
 class TestRelease:
     def test_releases_docks_and_starts_the_job(self) -> None:
         rig = make_swap()
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.events == RELEASE_EVENTS
         assert rig.logger.messages == [RELEASE_LOG]
         job = rig.job()
@@ -1992,7 +1993,7 @@ class TestRelease:
         rig.afc.gcode_move.last_position = [120.0, 80.0, 12.4, 33.0]
         rig.afc.toolhead_z_offset = 0.25
         rig.afc.z_hop = 2.0
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert ("afc.move_z_pos", 12.4 + 2.0, "Parked swap quick pull", True) in rig.events
         # restore_pos lifts to the saved Z plus z_hop and comes down to the saved Z: with
         # the lifted height saved it ends 2 mm above the print, not on it
@@ -2005,18 +2006,18 @@ class TestRelease:
         rig.afc.gcode_move.last_position = [1.0, 2.0, 269.8, 0.0]
         # As move_z_pos stops one millimetre under the axis maximum
         rig.afc.move_z_pos = lambda z, text, wait_moves=False: 269.0  # type: ignore[method-assign]
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.afc.last_gcode_position[2] == 269.0
         assert rig.afc.last_toolhead_position[2] == pytest.approx(269.0)
 
     def test_a_step_that_raises_is_caught_as_change_tool_catches_it(self) -> None:
         rig = make_swap()
 
-        def tip_macro_error(cur_lane: Any, cur_extruder: Any) -> None:
+        def tip_macro_error(cur_lane: Any, cur_extruder: Any, *, gcmd: Any) -> None:
             raise RuntimeError("tip forming macro failed")
 
         rig.afc.do_tool_cut_tip_form = tip_macro_error  # type: ignore[method-assign]
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         afc = rig.afc
         job = rig.job()
         assert (job.phase, job.result, job.error) == (
@@ -2044,19 +2045,19 @@ class TestRelease:
         assert afc.position_saved is True
         # AFC still has the old lane in the head, and the extruder and unit are free again
         assert rig.extruder.lane_loaded == "lane4"
-        assert rig.swap._active_job("extruder2") is None
-        assert rig.swap._unit_busy(rig.unit) is False
+        assert rig.swap._active_job("extruder2", gcmd=GCMD) is None
+        assert rig.swap._unit_busy(rig.unit, gcmd=GCMD) is False
         assert_no_heater_write(rig)
 
     def test_a_step_that_raises_outside_a_print_gives_afc_back_whole(self) -> None:
         rig = make_swap()
         rig.afc.function.printing = False
 
-        def dock_error(extruder: Any) -> str:
+        def dock_error(extruder: Any, *, gcmd: Any) -> str:
             raise ValueError("dock went wrong")
 
         rig.swap._dock = dock_error  # type: ignore[method-assign]
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         afc = rig.afc
         assert rig.job().phase == "failed"
         assert afc.error.afc_errors == [
@@ -2070,19 +2071,19 @@ class TestRelease:
         # So a later swap is not refused
         rig.clear()
         rig.swap._dock = AFCParkedSwap._dock.__get__(rig.swap)  # type: ignore[method-assign]
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.logger.messages == [RELEASE_LOG]
         assert rig.job().phase == "pull_back"
 
     def test_the_job_takes_the_extruders_feed_position(self) -> None:
         rig = make_swap({"feed_position_extruder2": "forward"})
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.job().feed_position == "forward"
 
     def test_a_refusal_moves_nothing_and_changes_no_afc_state(self) -> None:
         rig = make_swap()
         rig.new.load_state = False
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.events == []
         assert rig.logger.messages == [refused("lane5 is not ready to load")]
         assert rig.job().get_status() == {"phase": "idle", "outgoing": None,
@@ -2096,7 +2097,7 @@ class TestRelease:
 
     def test_a_refusal_for_an_extruder_that_is_not_ours_leaves_no_record(self) -> None:
         rig = make_swap({"extruders": "extruder3"})
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.logger.messages == [
             refused("extruder2 is not listed in [AFC_parked_swap] extruders")]
         assert rig.swap.jobs == {}
@@ -2104,7 +2105,7 @@ class TestRelease:
     def test_a_position_that_cannot_be_saved_is_a_refusal(self) -> None:
         rig = make_swap()
         rig.afc.can_save_pos = False
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         reason = ("AFC could not save the toolhead position (not homed, paused or in an error "
                   "state)")
         assert rig.events == [("delta.set_start_time",), ("afc.save_pos",)]
@@ -2118,7 +2119,7 @@ class TestRelease:
     def test_a_failed_step_raises_the_lane_error_and_starts_no_job(self) -> None:
         rig = make_swap()
         rig.extruder.heater.temp = 150.0
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.events == [
             ("delta.set_start_time",),
             ("afc.save_pos",),
@@ -2150,7 +2151,7 @@ class TestUnexpectedError:
         try:
             raise RuntimeError("boom")
         except RuntimeError:
-            rig.swap._unexpected_error(job, "SOME_COMMAND")
+            rig.swap._unexpected_error(job, "SOME_COMMAND", gcmd=GCMD)
 
     def test_stops_the_unit_closes_the_job_and_reports_through_afcs_error(self) -> None:
         rig = released()
@@ -2202,14 +2203,14 @@ class TestReleaseSteps:
 
     def test_all_steps_in_afcs_unload_order(self) -> None:
         rig = make_swap()
-        assert rig.swap._release_steps(self.job(rig)) == ""
+        assert rig.swap._release_steps(self.job(rig), gcmd=GCMD) == ""
         assert rig.events == RELEASE_EVENTS[4:27]
         assert rig.logger.messages == []
 
     def test_a_cold_nozzle_stops_before_anything_moves(self) -> None:
         rig = make_swap()
         rig.extruder.heater.temp = 150.0
-        assert rig.swap._release_steps(self.job(rig)) == (
+        assert rig.swap._release_steps(self.job(rig), gcmd=GCMD) == (
             "extruder2 is at 150.0C with a target of 220.0C, too cold to form the tip. The "
             "parked swap sets no temperature.")
         assert rig.events == []
@@ -2220,21 +2221,21 @@ class TestReleaseSteps:
         rig.old.unit_obj = rig.unit
         rig.new.unit_obj = rig.unit
         make_swap(rig=rig)
-        assert rig.swap._release_steps(self.job(rig)) == ""
+        assert rig.swap._release_steps(self.job(rig), gcmd=GCMD) == ""
         expected = [event for event in RELEASE_EVENTS[4:27] if event[0] != "unit.pre_tip"]
         assert rig.events == expected
 
     def test_a_failed_pre_tip_stops_before_the_tip(self) -> None:
         rig = make_swap()
         rig.unit.pre_tip_result = (False, "BMCU not connected")
-        assert rig.swap._release_steps(self.job(rig)) == (
+        assert rig.swap._release_steps(self.job(rig), gcmd=GCMD) == (
             "BMCU_1 could not prepare the tip: BMCU not connected")
         assert rig.events == RELEASE_EVENTS[4:13]
 
     def test_no_tool_stn_unload_means_no_extruder_retract(self) -> None:
         rig = make_swap()
         rig.extruder.tool_stn_unload = 0
-        assert rig.swap._release_steps(self.job(rig)) == ""
+        assert rig.swap._release_steps(self.job(rig), gcmd=GCMD) == ""
         assert rig.events == RELEASE_EVENTS[4:14] + RELEASE_EVENTS[19:27]
 
     @staticmethod
@@ -2245,7 +2246,7 @@ class TestReleaseSteps:
         :param rig: the rig
         :param result: what the method returns
         """
-        def method(lane: Any, extruder: Any) -> Any:
+        def method(lane: Any, extruder: Any, *, gcmd: Any) -> Any:
             rig.events.append(("unit.clear_head", lane.name, extruder.name))
             return result
         rig.unit.parked_swap_clear_head = method  # type: ignore[attr-defined]
@@ -2253,7 +2254,7 @@ class TestReleaseSteps:
     def test_a_unit_that_clears_the_head_itself_replaces_tool_stn_unload(self) -> None:
         rig = make_swap()
         self.clear_head(rig, (True, ""))
-        assert rig.swap._release_steps(self.job(rig)) == ""
+        assert rig.swap._release_steps(self.job(rig), gcmd=GCMD) == ""
         assert rig.events == (RELEASE_EVENTS[4:14]
                               + [("unit.clear_head", "lane4", "extruder2")]
                               + RELEASE_EVENTS[19:27])
@@ -2261,7 +2262,7 @@ class TestReleaseSteps:
     def test_a_unit_that_leaves_the_head_to_afc_gets_tool_stn_unload(self) -> None:
         rig = make_swap()
         self.clear_head(rig, None)
-        assert rig.swap._release_steps(self.job(rig)) == ""
+        assert rig.swap._release_steps(self.job(rig), gcmd=GCMD) == ""
         assert rig.events == (RELEASE_EVENTS[4:14]
                               + [("unit.clear_head", "lane4", "extruder2")]
                               + RELEASE_EVENTS[14:27])
@@ -2269,7 +2270,8 @@ class TestReleaseSteps:
     def test_a_unit_that_cannot_clear_the_head_stops_before_the_dock(self) -> None:
         rig = make_swap()
         self.clear_head(rig, (False, "the head sensor still reads filament"))
-        assert rig.swap._release_steps(self.job(rig)) == "the head sensor still reads filament"
+        assert rig.swap._release_steps(self.job(rig),
+                                       gcmd=GCMD) == "the head sensor still reads filament"
         assert rig.events == (RELEASE_EVENTS[4:14]
                               + [("unit.clear_head", "lane4", "extruder2")])
         assert rig.scripts() == []
@@ -2279,7 +2281,7 @@ class TestReleaseSteps:
         rig = make_swap()
         rig.old.sensor = True
         rig.old.tool_max_unload_attempts = 0
-        reason = rig.swap._release_steps(self.job(rig))
+        reason = rig.swap._release_steps(self.job(rig), gcmd=GCMD)
         assert reason == ("filament of lane4 is still detected at the toolhead sensor after "
                           "retracting tool_stn_unload (60mm) and 0 extra moves. Check the "
                           "toolhead for a jam before resuming.")
@@ -2289,7 +2291,7 @@ class TestReleaseSteps:
     def test_a_dock_that_is_not_confirmed(self) -> None:
         rig = make_swap({"dock_timeout": 1.0})
         del rig.gcode.hooks["PARK_EXTRUDER2"]
-        reason = rig.swap._release_steps(self.job(rig))
+        reason = rig.swap._release_steps(self.job(rig), gcmd=GCMD)
         assert reason == ("extruder2 did not read PARKED within 1.0s after PARK_EXTRUDER2 (park "
                           "detector reads ACTIVATE)")
         assert rig.events == RELEASE_EVENTS[4:24]
@@ -2316,7 +2318,7 @@ class TestReleaseFail:
         rig = make_swap()
         job = ParkedSwapJob("extruder2", rig.extruder, rig.old, rig.new,  # type: ignore[arg-type]
                             "docked")
-        rig.swap._release_fail(job, "it broke")
+        rig.swap._release_fail(job, "it broke", gcmd=GCMD)
         assert (job.phase, job.result, job.error) == ("failed", "failed", "it broke")
         assert job.report_at_finish is False
         assert rig.events == [("unit.abort", "lane4"),
@@ -2334,7 +2336,7 @@ class TestReleaseFail:
         rig.afc.function.printing = False
         job = ParkedSwapJob("extruder2", rig.extruder, rig.old, rig.new,  # type: ignore[arg-type]
                             "docked")
-        rig.swap._release_fail(job, "it broke")
+        rig.swap._release_fail(job, "it broke", gcmd=GCMD)
         assert [failure[2] for failure in rig.afc.error.lane_failures] == [False]
 
 
@@ -2395,7 +2397,7 @@ class TestDock:
         :param rig: the rig
         :return str: the dock's answer for the rig's extruder
         """
-        return rig.swap._dock(rig.extruder)  # type: ignore[arg-type]
+        return rig.swap._dock(rig.extruder, gcmd=GCMD)  # type: ignore[arg-type]
 
     def test_docks_and_confirms_parked(self) -> None:
         rig = make_swap()
@@ -2653,7 +2655,7 @@ class TestRunJob:
         assert [name for name in rig.names() if name.startswith("unit.lane_")] == []
         assert rig.job().led_pending is True
         # The lights catch up at the finish, in the foreground
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.scripts()[0] == "SET_LED_EFFECT EFFECT=lane4_lane_tool_unloaded"
         assert "SET_LED_EFFECT EFFECT=lane5_lane_loading" in rig.scripts()
         assert rig.job().result == "ok"
@@ -2793,7 +2795,7 @@ class TestDoFeed:
     def test_feeds_and_writes_the_prestaged_state(self) -> None:
         rig = self.fed()
         rig.new.status = AFCLaneState.NONE
-        assert rig.swap._do_feed(rig.job()) == ""
+        assert rig.swap._do_feed(rig.job(), gcmd=GCMD) == ""
         assert rig.events == [
             saved(None, "None", "Tool Loading", []),
             ("unit.feed", "lane5", "extruder2"),
@@ -2809,40 +2811,40 @@ class TestDoFeed:
     def test_in_the_foreground_the_loading_light_is_set(self) -> None:
         rig = self.fed()
         rig.job().docked = False
-        assert rig.swap._do_feed(rig.job()) == ""
+        assert rig.swap._do_feed(rig.job(), gcmd=GCMD) == ""
         assert rig.events == FORWARD_FEED_EVENTS
 
     def test_a_stop_before_the_feed_moves_nothing(self) -> None:
         rig = self.fed()
         rig.job().stop_reason = "told to stop"
-        assert rig.swap._do_feed(rig.job()) == "told to stop"
+        assert rig.swap._do_feed(rig.job(), gcmd=GCMD) == "told to stop"
         assert rig.events == []
         assert rig.new.status == AFCLaneState.LOADED
 
     def test_a_lane_that_is_no_longer_ready(self) -> None:
         rig = self.fed()
         rig.new.load_state = False
-        assert rig.swap._do_feed(rig.job()) == "lane5 is not ready to load"
+        assert rig.swap._do_feed(rig.job(), gcmd=GCMD) == "lane5 is not ready to load"
         assert rig.events == []
         assert rig.new.status == AFCLaneState.LOADED
 
     def test_a_hub_that_did_not_clear_after_the_pull_back(self) -> None:
         rig = self.fed()
         rig.hub.state = True
-        assert rig.swap._do_feed(rig.job()) == "the hub of lane5 is not clear"
+        assert rig.swap._do_feed(rig.job(), gcmd=GCMD) == "the hub of lane5 is not clear"
         assert rig.events == []
         assert rig.new.status == AFCLaneState.LOADED
 
     def test_a_unit_that_lost_its_method(self) -> None:
         rig = self.fed()
         rig.new.unit_obj = FakeUnit(rig.events, "Other_1", "Other")
-        assert rig.swap._do_feed(rig.job()) == "unit Other_1 lost its parked swap feed"
+        assert rig.swap._do_feed(rig.job(), gcmd=GCMD) == "unit Other_1 lost its parked swap feed"
         assert rig.events == []
 
     def test_a_failure_names_the_units_reason_and_leaves_the_lane_tool_loading(self) -> None:
         rig = self.fed()
         rig.unit.feed_result = (False, "distance_limit")
-        assert rig.swap._do_feed(rig.job()) == "feed of lane5: distance_limit"
+        assert rig.swap._do_feed(rig.job(), gcmd=GCMD) == "feed of lane5: distance_limit"
         assert rig.events == FEED_EVENTS[:2]
         assert rig.new.status == AFCLaneState.TOOL_LOADING
         assert rig.extruder.lane_loaded is None
@@ -2853,7 +2855,7 @@ class TestDoFeed:
         job = rig.job()
         rig.unit.feed_script = stop_aware(
             (True, ""), lambda: rig.swap._request_stop(job, "stop now"))
-        assert rig.swap._do_feed(job) == "stop now"
+        assert rig.swap._do_feed(job, gcmd=GCMD) == "stop now"
         assert rig.new.status == AFCLaneState.TOOL_LOADING
 
 
@@ -3014,7 +3016,7 @@ class TestPrintCancelled:
 class TestFinish:
     def test_finishes_a_ready_job(self) -> None:
         rig = ready()
-        rig.swap.finish(rig.new, 35.5)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 35.5, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.events == [LED_EVENT] + docked_finish_events(35.5)
         assert rig.logger.messages == [FINISH_LOG]
         job = rig.job()
@@ -3023,22 +3025,22 @@ class TestFinish:
 
     def test_no_record_is_a_logged_no_op(self) -> None:
         rig = make_swap()
-        rig.swap.finish(rig.new, 10.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 10.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.logger.messages == [NOTHING_TO_FINISH_LOG]
         assert rig.events == []
 
     def test_an_extruder_that_is_not_ours_is_a_logged_no_op(self) -> None:
         rig = make_swap({"extruders": "extruder3"})
-        rig.swap.finish(rig.new)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.logger.messages == [NOTHING_TO_FINISH_LOG]
         assert rig.events == []
 
     def test_a_refused_swap_is_a_logged_no_op(self) -> None:
         rig = make_swap()
         rig.new.load_state = False
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         rig.clear()
-        rig.swap.finish(rig.new)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.logger.messages == [NOTHING_TO_FINISH_LOG]
         assert rig.events == []
         assert rig.job().result == "refused"
@@ -3046,24 +3048,24 @@ class TestFinish:
     def test_a_failed_release_is_not_raised_a_second_time(self) -> None:
         rig = make_swap()
         rig.extruder.heater.temp = 150.0
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         rig.clear()
-        rig.swap.finish(rig.new)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.logger.messages == [NOTHING_TO_FINISH_LOG]
         assert rig.events == []
 
     def test_a_finished_job_is_not_finished_twice(self) -> None:
         rig = ready()
-        rig.swap.finish(rig.new)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         rig.clear()
-        rig.swap.finish(rig.new)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.logger.messages == [NOTHING_TO_FINISH_LOG]
         assert rig.events == []
 
     def test_waits_for_a_running_job_then_finishes_it(self) -> None:
         rig = released()
         rig.reactor.on_pause = rig.reactor.run_callbacks
-        rig.swap.finish(rig.new, 5.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 5.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.reactor.pauses == [0.25]
         assert rig.events == (PULL_BACK_EVENTS + FEED_EVENTS + [LED_EVENT]
                               + docked_finish_events(5.0))
@@ -3075,7 +3077,7 @@ class TestFinish:
         rig.unit.pull_back_result = (False, "timeout")
         rig.reactor.run_callbacks()
         rig.clear()
-        rig.swap.finish(rig.new)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.events == [("error.handle_lane_failure", "lane4", True)]
         assert rig.logger.messages == []
         assert rig.job().phase == "failed"
@@ -3083,7 +3085,7 @@ class TestFinish:
 
     def test_a_job_still_running_after_the_wait_gets_no_light_set(self) -> None:
         rig = released({"job_timeout": 1.0})
-        rig.swap.finish(rig.new)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.job().running is True
         assert LED_EVENT not in rig.events
         assert [failure[0] for failure in rig.afc.error.lane_failures] == ["lane4"]
@@ -3092,7 +3094,7 @@ class TestFinish:
         rig = SwapRig()
         lane6 = rig.add_lane("lane6", "T6")
         ready(rig=rig)
-        rig.swap.finish(lane6)  # type: ignore[arg-type]
+        rig.swap.finish(lane6, gcmd=GCMD)  # type: ignore[arg-type]
         reason = "the job prepared lane5 but the finish was asked for lane6"
         job = rig.job()
         assert (job.phase, job.result, job.error) == ("cancelled", "cancelled", reason)
@@ -3110,7 +3112,7 @@ class TestFinish:
         rig = ready()
         # A stock tool change loaded another lane into the head and docked it again
         rig.extruder.lane_loaded = "lane4"
-        rig.swap.finish(rig.new)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.logger.messages == [closed_log(NO_FINISH_USE), NOTHING_TO_FINISH_LOG]
         assert rig.events == [LED_EVENT]
         assert rig.job().result == "cancelled"
@@ -3301,7 +3303,7 @@ class TestReportJobFailure:
 
     def test_a_failed_pull_back_is_the_outgoing_lanes_error(self) -> None:
         rig = self.failed(feed=False)
-        rig.swap._report_job_failure(rig.job(), True)
+        rig.swap._report_job_failure(rig.job(), True, gcmd=GCMD)
         assert rig.afc.error.lane_failures == [
             ("lane4", "parked swap failed in the background: pull-back of lane4: timeout\n"
                       + PULL_BACK_FAILED_TEXT, True)]
@@ -3315,7 +3317,7 @@ class TestReportJobFailure:
     def test_a_unit_with_its_own_advice_gives_it(self) -> None:
         rig = self.failed(feed=False)
         rig.unit.parked_swap_clear_advice = lambda lane: UNIT_ADVICE  # type: ignore[attr-defined]
-        rig.swap._report_job_failure(rig.job(), True)
+        rig.swap._report_job_failure(rig.job(), True, gcmd=GCMD)
         assert rig.afc.error.lane_failures == [
             ("lane4", "parked swap failed in the background: pull-back of lane4: timeout\n"
                       "lane4 is not set as loaded in extruder2: its tip was formed and its "
@@ -3327,7 +3329,7 @@ class TestReportJobFailure:
 
     def test_a_failed_feed_is_the_incoming_lanes_error(self) -> None:
         rig = self.failed(feed=True)
-        rig.swap._report_job_failure(rig.job(), True)
+        rig.swap._report_job_failure(rig.job(), True, gcmd=GCMD)
         assert rig.afc.error.lane_failures == [
             ("lane5", "parked swap failed in the background: feed of lane5: contact\n"
                       "lane4 was pulled back and lane5 did not reach extruder2. Check the "
@@ -3339,12 +3341,12 @@ class TestReportJobFailure:
     def test_outside_a_print_the_lane_error_does_not_pause(self) -> None:
         rig = self.failed(feed=False)
         rig.afc.function.printing = False
-        rig.swap._report_job_failure(rig.job(), True)
+        rig.swap._report_job_failure(rig.job(), True, gcmd=GCMD)
         assert [failure[2] for failure in rig.afc.error.lane_failures] == [False]
 
     def test_in_a_pick_it_is_only_logged(self) -> None:
         rig = self.failed(feed=True)
-        rig.swap._report_job_failure(rig.job(), False)
+        rig.swap._report_job_failure(rig.job(), False, gcmd=GCMD)
         assert rig.afc.error.lane_failures == []
         assert rig.logger.messages == [pick_report("feed of lane5: contact", FEED_FAILED_TEXT)]
         assert rig.afc.afc_stats.load_errors == [rig.afc]
@@ -3353,7 +3355,7 @@ class TestReportJobFailure:
     def test_after_a_cancelled_print_it_is_only_logged_and_counts_nothing(self) -> None:
         rig = self.failed(feed=True)
         rig.job().print_cancelled = True
-        rig.swap._report_job_failure(rig.job(), True)
+        rig.swap._report_job_failure(rig.job(), True, gcmd=GCMD)
         assert rig.afc.error.lane_failures == []
         assert rig.afc.afc_stats.load_errors == []
         assert rig.logger.messages == [
@@ -3366,7 +3368,7 @@ class TestReportJobFailure:
         rig.swap._request_stop(rig.job(), "cancelled by AFC_PARKED_SWAP_CANCEL")
         rig.reactor.run_callbacks()
         rig.clear()
-        rig.swap._report_job_failure(rig.job(), True)
+        rig.swap._report_job_failure(rig.job(), True, gcmd=GCMD)
         assert rig.afc.error.lane_failures == [
             ("lane4", "parked swap cancelled in the background: cancelled by "
                       "AFC_PARKED_SWAP_CANCEL\n" + PULL_BACK_FAILED_TEXT, True)]
@@ -3378,7 +3380,7 @@ class TestReportJobFailure:
         rig.reactor.run_callbacks()
         assert rig.job().error == "the hub of lane5 is not clear"
         rig.clear()
-        rig.swap._report_job_failure(rig.job(), True)
+        rig.swap._report_job_failure(rig.job(), True, gcmd=GCMD)
         assert rig.afc.error.lane_failures == []
         assert rig.logger.messages == [
             ("info", "CHANGE_TOOL_PARKED_FINISH: the parked swap on extruder2 failed (the hub of "
@@ -3417,7 +3419,7 @@ class TestClearAdvice:
 class TestFinishFail:
     def test_raises_the_lane_error_and_claims_nothing_is_in_the_head(self) -> None:
         rig = ready()
-        rig.swap._finish_fail(rig.job(), "too cold")
+        rig.swap._finish_fail(rig.job(), "too cold", gcmd=GCMD)
         job = rig.job()
         assert (job.phase, job.result, job.error) == ("failed", "failed", "too cold")
         assert rig.afc.error.lane_failures == [
@@ -3433,13 +3435,13 @@ class TestFinishFail:
     def test_outside_a_print_the_lane_error_does_not_pause(self) -> None:
         rig = ready({"feed_position": "forward"})
         rig.afc.function.printing = False
-        rig.swap._finish_fail(rig.job(), "feed failed")
+        rig.swap._finish_fail(rig.job(), "feed failed", gcmd=GCMD)
         assert [failure[2] for failure in rig.afc.error.lane_failures] == [False]
 
     def test_after_the_engage_the_message_says_the_unit_holds_the_filament(self) -> None:
         rig = ready()
         rig.job().engaged = True
-        rig.swap._finish_fail(rig.job(), "sensor")
+        rig.swap._finish_fail(rig.job(), "sensor", gcmd=GCMD)
         assert rig.afc.error.lane_failures == [
             ("lane5", "parked swap finish failed: sensor\nlane5 is not set as loaded, but its "
                       "unit has taken it up and follows extruder2: the tool change cannot load "
@@ -3453,7 +3455,7 @@ class TestFinishFail:
         rig = ready()
         rig.afc.function.printing = False
         rig.job().engaged = True
-        rig.swap._finish_fail(rig.job(), "sensor")
+        rig.swap._finish_fail(rig.job(), "sensor", gcmd=GCMD)
         text = rig.afc.error.lane_failures[0][1]
         assert text.endswith("until the color fully changes.")
         assert "resume" not in text
@@ -3463,7 +3465,7 @@ class TestFinishReady:
     def test_frames_the_finish_as_a_tool_change(self) -> None:
         rig = ready()
         rig.afc.position_saved = False
-        rig.swap._finish_ready(finishing(rig), 20.0)
+        rig.swap._finish_ready(finishing(rig), 20.0, gcmd=GCMD)
         assert rig.events == docked_finish_events(20.0)
         assert rig.logger.messages == [FINISH_LOG]
         afc = rig.afc
@@ -3489,7 +3491,7 @@ class TestFinishReady:
     def test_outside_a_print_the_toolhead_stays_where_the_load_ended(self) -> None:
         rig = ready()
         rig.afc.function.printing = False
-        rig.swap._finish_ready(finishing(rig), 20.0)
+        rig.swap._finish_ready(finishing(rig), 20.0, gcmd=GCMD)
         # AFC's default on a Snapmaker: the gcode state is restored, nothing moves back
         assert ("afc.restore_pos", False) in rig.events
         assert ("afc.restore_pos",) not in rig.events
@@ -3500,7 +3502,7 @@ class TestFinishReady:
         rig = ready()
         rig.afc.function.printing = False
         rig.afc.restore_position_outside_print = True
-        rig.swap._finish_ready(finishing(rig), 20.0)
+        rig.swap._finish_ready(finishing(rig), 20.0, gcmd=GCMD)
         assert ("afc.restore_pos",) in rig.events
         assert ("afc.restore_pos", False) not in rig.events
 
@@ -3508,7 +3510,7 @@ class TestFinishReady:
         rig = ready()
         assert rig.afc.function.in_print() is True
         assert rig.afc.restore_position_outside_print is False
-        rig.swap._finish_ready(finishing(rig), 20.0)
+        rig.swap._finish_ready(finishing(rig), 20.0, gcmd=GCMD)
         assert ("afc.restore_pos",) in rig.events
         assert ("afc.restore_pos", False) not in rig.events
 
@@ -3516,7 +3518,7 @@ class TestFinishReady:
         rig = ready()
         rig.afc.number_of_toolchanges = 12
         rig.afc.current_toolchange = 3
-        rig.swap._finish_ready(finishing(rig), None)
+        rig.swap._finish_ready(finishing(rig), None, gcmd=GCMD)
         assert rig.afc.current_toolchange == 4
         assert rig.logger.messages == [FINISH_LOG, ("raw", "//      Change 4 out of 12")]
 
@@ -3524,7 +3526,7 @@ class TestFinishReady:
         rig = ready()
         rig.afc.number_of_toolchanges = 12
         rig.afc.current_toolchange = 12
-        rig.swap._finish_ready(finishing(rig), None)
+        rig.swap._finish_ready(finishing(rig), None, gcmd=GCMD)
         assert rig.afc.current_toolchange == 12
         assert rig.logger.messages == [FINISH_LOG]
 
@@ -3533,14 +3535,14 @@ class TestFinishReady:
         rig.afc.number_of_toolchanges = 12
         rig.afc.current_toolchange = 3
         rig.afc.error_state = True
-        rig.swap._finish_ready(finishing(rig), None)
+        rig.swap._finish_ready(finishing(rig), None, gcmd=GCMD)
         assert rig.afc.current_toolchange == 3
         assert rig.logger.messages == [FINISH_LOG]
 
     def test_a_failed_step_raises_the_lane_error_and_keeps_the_position_saved(self) -> None:
         rig = ready()
         rig.extruder.heater._target = 0.0
-        rig.swap._finish_ready(finishing(rig), None)
+        rig.swap._finish_ready(finishing(rig), None, gcmd=GCMD)
         job = rig.job()
         assert (job.phase, job.result) == ("failed", "failed")
         assert job.error.startswith("extruder2 has a target of 0.0C, too low to extrude")
@@ -3560,7 +3562,7 @@ class TestFinishReady:
     def test_an_error_state_raised_by_a_macro_skips_the_restore_as_change_tool_does(self) -> None:
         rig = ready()
         rig.afc.on_poop = lambda: setattr(rig.afc, "error_state", True)
-        rig.swap._finish_ready(finishing(rig), None)
+        rig.swap._finish_ready(finishing(rig), None, gcmd=GCMD)
         job = rig.job()
         assert (job.phase, job.result) == ("done", "ok")
         assert rig.afc.error.lane_failures == []
@@ -3575,14 +3577,14 @@ class TestFinishReady:
             raise RuntimeError("macro error")
 
         rig.afc.on_poop = explode
-        rig.swap._finish_ready(finishing(rig), None)
+        rig.swap._finish_ready(finishing(rig), None, gcmd=GCMD)
         afc = rig.afc
         assert afc.next_lane_load is None
         job = rig.job()
         assert (job.phase, job.result, job.error) == (
             "failed", "failed", "unexpected error during CHANGE_TOOL_PARKED_FINISH")
         assert job.report_at_finish is False
-        assert rig.swap._active_job("extruder2") is None
+        assert rig.swap._active_job("extruder2", gcmd=GCMD) is None
         level, text = rig.logger.messages[-1]
         assert (level, text) == ("error", "Unexpected error during CHANGE_TOOL_PARKED_FINISH:\n")
         assert afc.error.afc_errors == [
@@ -3607,7 +3609,7 @@ class TestFinishReady:
         rig = ready({"feed_position": "forward"})
         rig.afc.function.printing = False
         rig.afc.gcode_move.move_raises = RuntimeError("move out of range")
-        rig.swap._finish_ready(finishing(rig), None)
+        rig.swap._finish_ready(finishing(rig), None, gcmd=GCMD)
         afc = rig.afc
         job = rig.job()
         assert (job.phase, job.result) == ("failed", "failed")
@@ -3630,7 +3632,7 @@ class TestFinishReady:
 class TestFinishSteps:
     def test_all_steps_in_tool_loads_order(self) -> None:
         rig = ready()
-        assert rig.swap._finish_steps(finishing(rig), 7.5) == ""
+        assert rig.swap._finish_steps(finishing(rig), 7.5, gcmd=GCMD) == ""
         assert rig.events == docked_finish_events(7.5)[2:-2]
         assert rig.afc.afc_stats.average_tool_load_time.times == [FakeDeltaTime.LOAD_TIME]
         assert rig.extruder.estats.tc_tool_load.count == 1
@@ -3641,13 +3643,13 @@ class TestFinishSteps:
     def test_a_printer_that_is_not_homed(self) -> None:
         rig = ready()
         rig.afc.function.homed = False
-        assert rig.swap._finish_steps(rig.job(), None) == "the printer is not homed"
+        assert rig.swap._finish_steps(rig.job(), None, gcmd=GCMD) == "the printer is not homed"
         assert rig.events == [("function.check_homed",)]
 
     def test_macro_positions_that_are_not_set(self) -> None:
         rig = ready()
         rig.afc.macro_position_error = "park is set to True\n"
-        assert rig.swap._finish_steps(rig.job(), None) == (
+        assert rig.swap._finish_steps(rig.job(), None, gcmd=GCMD) == (
             "macro positions are not set.\npark is set to True\n")
         assert rig.events == [("function.check_homed",)]
 
@@ -3655,13 +3657,13 @@ class TestFinishSteps:
         rig = ready()
         rig.job().docked = False
         rig.pick(rig.extruder)
-        assert rig.swap._finish_steps(rig.job(), None) == ""
+        assert rig.swap._finish_steps(rig.job(), None, gcmd=GCMD) == ""
         assert "lane.tool_swap" not in rig.names()
 
     def test_a_pick_that_did_not_bring_the_head(self) -> None:
         rig = ready()
         rig.new.on_tool_swap = None
-        assert rig.swap._finish_steps(finishing(rig), None) == (
+        assert rig.swap._finish_steps(finishing(rig), None, gcmd=GCMD) == (
             "extruder2 is not the active head after the tool swap")
         assert rig.events == FINISH_HEAD[2:5]
         assert rig.scripts() == []
@@ -3669,7 +3671,7 @@ class TestFinishSteps:
     def test_a_failed_load_stops_before_the_purge(self) -> None:
         rig = ready()
         rig.extruder.heater._target = 0.0
-        reason = rig.swap._finish_steps(finishing(rig), None)
+        reason = rig.swap._finish_steps(finishing(rig), None, gcmd=GCMD)
         assert reason.startswith("extruder2 has a target of 0.0C")
         assert rig.events == FINISH_HEAD[2:] + LOADING_EVENTS + PARK_EVENTS + [
             ("afc._set_display_status", "pushing", False)]
@@ -3678,7 +3680,7 @@ class TestFinishSteps:
     def test_the_post_load_macro_runs_last(self) -> None:
         rig = ready()
         rig.afc.post_load_macro = "MY_POST_LOAD"
-        assert rig.swap._finish_steps(finishing(rig), None) == ""
+        assert rig.swap._finish_steps(finishing(rig), None, gcmd=GCMD) == ""
         assert rig.events[-1] == ("gcode", "MY_POST_LOAD")
         assert rig.events[:-1] == docked_finish_events(None)[2:-2]
 
@@ -3697,7 +3699,7 @@ class TestFinishLoad:
 
     def test_docked_goes_to_the_chute_then_to_the_nozzle(self) -> None:
         rig = self.picked()
-        assert rig.swap._finish_load(rig.job()) == ""
+        assert rig.swap._finish_load(rig.job(), gcmd=GCMD) == ""
         assert rig.events == LOADING_EVENTS + PARK_EVENTS + TO_NOZZLE_EVENTS
         assert rig.new.status == AFCLaneState.TOOLED
         assert rig.new.tool_loaded is True
@@ -3705,28 +3707,29 @@ class TestFinishLoad:
 
     def test_forward_moves_and_feeds_first(self) -> None:
         rig = self.picked({"feed_position": "forward"})
-        assert rig.swap._finish_load(rig.job()) == ""
+        assert rig.swap._finish_load(rig.job(), gcmd=GCMD) == ""
         assert rig.events == (FORWARD_EVENTS + FORWARD_FEED_EVENTS + LOADING_EVENTS
                               + PARK_EVENTS + TO_NOZZLE_EVENTS)
 
     def test_a_failed_forward_feed_stops_there(self) -> None:
         rig = self.picked({"feed_position": "forward"})
         rig.unit.feed_result = (False, "contact")
-        assert rig.swap._finish_load(rig.job()) == "feed of lane5: contact"
+        assert rig.swap._finish_load(rig.job(), gcmd=GCMD) == "feed of lane5: contact"
         assert rig.events == FORWARD_EVENTS + FORWARD_FEED_EVENTS[:3] + [
             ("unit.abort", "lane5")]
 
     def test_without_afcs_park_the_head_is_not_sent_to_the_chute(self) -> None:
         rig = self.picked()
         rig.afc.park = False
-        assert rig.swap._finish_load(rig.job()) == ""
+        assert rig.swap._finish_load(rig.job(), gcmd=GCMD) == ""
         assert rig.events == LOADING_EVENTS + TO_NOZZLE_EVENTS
         assert rig.scripts() == []
 
     def test_a_nozzle_with_no_target_moves_no_filament(self) -> None:
         rig = self.picked()
         rig.extruder.heater._target = 0.0
-        assert rig.swap._finish_load(rig.job()).startswith("extruder2 has a target of 0.0C")
+        assert rig.swap._finish_load(rig.job(),
+                                     gcmd=GCMD).startswith("extruder2 has a target of 0.0C")
         # Not even the unit's engage runs before the nozzle is at temperature
         assert rig.events == LOADING_EVENTS + PARK_EVENTS
         assert rig.new.status == AFCLaneState.TOOL_LOADING
@@ -3734,7 +3737,7 @@ class TestFinishLoad:
 
     def test_the_unit_takes_the_prestaged_filament_up_before_the_lane_is_synced(self) -> None:
         rig = self.picked()
-        assert rig.swap._finish_load(rig.job()) == ""
+        assert rig.swap._finish_load(rig.job(), gcmd=GCMD) == ""
         names = rig.names()
         assert names.index("unit.engage") < names.index("lane.sync_to_extruder")
         assert names.index("unit.engage") < names.index("afc.move_e_pos")
@@ -3743,7 +3746,7 @@ class TestFinishLoad:
     def test_a_failed_engage_fails_the_load_before_any_extruder_move(self) -> None:
         rig = self.picked()
         rig.unit.engage_result = (False, "BMCU not connected")
-        assert rig.swap._finish_load(rig.job()) == (
+        assert rig.swap._finish_load(rig.job(), gcmd=GCMD) == (
             "BMCU_1 could not take up lane5: BMCU not connected")
         assert rig.events == LOADING_EVENTS + PARK_EVENTS + [ENGAGE_EVENT]
         assert rig.extruder.lane_loaded is None
@@ -3753,7 +3756,7 @@ class TestFinishLoad:
     def test_a_failed_engage_after_a_forward_feed(self) -> None:
         rig = self.picked({"feed_position": "forward"})
         rig.unit.engage_result = (False, "no_filament")
-        assert rig.swap._finish_load(rig.job()) == (
+        assert rig.swap._finish_load(rig.job(), gcmd=GCMD) == (
             "BMCU_1 could not take up lane5: no_filament")
         assert rig.events == (FORWARD_EVENTS + FORWARD_FEED_EVENTS + LOADING_EVENTS
                               + PARK_EVENTS + [ENGAGE_EVENT])
@@ -3768,13 +3771,13 @@ class TestFinishLoad:
         rig.job().docked = False
         rig.pick(rig.extruder)
         rig.clear()
-        assert rig.swap._finish_load(rig.job()) == ""
+        assert rig.swap._finish_load(rig.job(), gcmd=GCMD) == ""
         assert rig.events == LOADING_EVENTS + PARK_EVENTS + TO_NOZZLE_EVENTS[1:]
 
     def test_less_what_a_feed_into_the_gears_already_moved(self) -> None:
         rig = self.picked()
         rig.job().gear_fed = 12.5
-        assert rig.swap._finish_load(rig.job()) == ""
+        assert rig.swap._finish_load(rig.job(), gcmd=GCMD) == ""
         assert ("afc.move_e_pos", 50.0 - 12.5, 25.0, "tool stn", False) in rig.events
 
     def test_a_post_extruder_sensor_is_moved_to_first(self) -> None:
@@ -3789,7 +3792,7 @@ class TestFinishLoad:
         type(rig.extruder).tool_end_state = property(  # type: ignore[assignment]
             lambda self: read_tool_end())
         try:
-            assert rig.swap._finish_load(rig.job()) == ""
+            assert rig.swap._finish_load(rig.job(), gcmd=GCMD) == ""
         finally:
             del type(rig.extruder).tool_end_state
         step = ("afc.move_e_pos", 10.0, 25.0, "Tool end", True)
@@ -3800,7 +3803,7 @@ class TestFinishLoad:
     def test_a_post_extruder_sensor_that_never_triggers(self) -> None:
         rig = self.picked()
         rig.extruder.tool_end = "PA1"
-        reason = rig.swap._finish_load(rig.job())
+        reason = rig.swap._finish_load(rig.job(), gcmd=GCMD)
         assert reason == ("filament failed to trigger post extruder gear toolhead sensor, CHECK "
                           "FILAMENT PATH\nAlso might be a good idea to verify that post "
                           "extruder gear toolhead sensor is working.")
@@ -3819,7 +3822,7 @@ class TestFinishLoad:
         rig.afc.park = False
         rig.extruder.tool_start = "buffer"
         rig.new.sensor_readings = [True, True, False]
-        assert rig.swap._finish_load(rig.job()) == ""
+        assert rig.swap._finish_load(rig.job(), gcmd=GCMD) == ""
         back = ("lane.move_advanced", "lane5", -10.0, SpeedMode.SHORT)
         assert rig.events == LOADING_EVENTS + TO_NOZZLE_EVENTS[:7] + [
             ("lane.unsync_to_extruder", "lane5"), back, back,
@@ -3831,7 +3834,7 @@ class TestFinishLoad:
         rig = self.picked()
         rig.extruder.tool_start = "buffer"
         rig.new.sensor = True
-        assert rig.swap._finish_load(rig.job()) == (
+        assert rig.swap._finish_load(rig.job(), gcmd=GCMD) == (
             "Buffer did not become compressed after 2 short moves.\nSetting and increasing "
             "'tool_max_load_checks' in AFC.cfg may improve loading reliability.")
         moves = [event for event in rig.events if event[0] == "lane.move_advanced"]
@@ -3843,7 +3846,7 @@ class TestForwardFeed:
     def test_moves_forward_then_feeds(self) -> None:
         rig = ready({"feed_position": "forward"})
         rig.job().docked = False
-        assert rig.swap._forward_feed(rig.job()) == ""
+        assert rig.swap._forward_feed(rig.job(), gcmd=GCMD) == ""
         assert rig.events == FORWARD_EVENTS + FORWARD_FEED_EVENTS
         assert rig.unit.aborted == []
         assert rig.extruder.lane_loaded is None
@@ -3853,7 +3856,7 @@ class TestForwardFeed:
         rig = ready({"feed_position": "forward"})
         rig.job().docked = False
         rig.unit.feed_result = (False, "contact")
-        assert rig.swap._forward_feed(rig.job()) == "feed of lane5: contact"
+        assert rig.swap._forward_feed(rig.job(), gcmd=GCMD) == "feed of lane5: contact"
         assert rig.unit.aborted == ["lane5"]
         assert rig.new.status == AFCLaneState.TOOL_LOADING
 
@@ -4020,7 +4023,7 @@ class TestFailureTable:
         # After the restart the module remembers no job, the finish is a no-op
         fresh = make_swap(rig=rig)
         rig.clear()
-        fresh.swap.finish(rig.new)  # type: ignore[arg-type]
+        fresh.swap.finish(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.logger.messages == [NOTHING_TO_FINISH_LOG]
 
     def test_klipper_restart_after_the_pull_back_was_saved(self) -> None:
@@ -4225,7 +4228,7 @@ class TestPickWithoutFinish:
         rig = ready()
         rig.pick(rig.extruder)
         # The stock change put lane4 back into the head
-        rig.old.set_tool_loaded()
+        rig.old.set_tool_loaded(gcmd=GCMD)
         rig.afc.position_saved = False
         rig.clear()
         rig.swap.cmd_CHANGE_TOOL_PARKED(FakeGcmd(TOOL="5"))  # type: ignore[arg-type]
@@ -4237,7 +4240,7 @@ class TestPickWithoutFinish:
         rig = ready()
         # The same state reached with no activate event seen
         rig.extruder.park_detector_obj.state = "ACTIVATE"
-        rig.old.set_tool_loaded()
+        rig.old.set_tool_loaded(gcmd=GCMD)
         rig.afc.position_saved = False
         rig.clear()
         rig.swap.cmd_CHANGE_TOOL_PARKED(FakeGcmd(TOOL="5"))  # type: ignore[arg-type]
@@ -4264,7 +4267,7 @@ class TestPickWithoutFinish:
         assert rig.afc.error.lane_failures == []
         assert rig.unit.aborted == []
         # A later swap on the extruder is not blocked by the closed record
-        assert rig.swap._active_job("extruder2") is None
+        assert rig.swap._active_job("extruder2", gcmd=GCMD) is None
         # And a stray later finish is a logged no-op
         rig.clear()
         rig.swap.cmd_CHANGE_TOOL_PARKED_FINISH(  # type: ignore[arg-type]
@@ -4294,7 +4297,7 @@ class TestStateTable:
 
     def test_after_the_release(self) -> None:
         rig = make_swap()
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert self.state(rig) == (AFCLaneState.TOOL_UNLOADING, False, AFCLaneState.LOADED,
                                    False, None, False, False)
         assert self.last_save(rig) == saved(None, "Tool Unloading", "Loaded", [])
@@ -4329,7 +4332,7 @@ class TestStateTable:
     def test_after_the_finish(self, feed_position: str) -> None:
         rig = ready({"feed_position": feed_position})
         rig.new.need_purge = True
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.job().result == "ok"
         # The purge cleared need_purge, as do_poop_kick_wipe always does
         assert self.state(rig) == (AFCLaneState.NONE, False, AFCLaneState.TOOLED, True,
@@ -4358,7 +4361,7 @@ class TestStateTable:
     def test_a_failed_finish(self, feed_position: str) -> None:
         rig = ready({"feed_position": feed_position})
         rig.unit.engage_result = (False, "no_filament")
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.job().result == "failed"
         assert rig.job().engaged is False
         assert "the tool change for lane5 loads it" in rig.afc.error.lane_failures[0][1]
@@ -4373,7 +4376,7 @@ class TestStateTable:
 class TestFinishFailBehindAnOccupiedHub:
     def test_a_prestaged_lane_is_pulled_back_and_the_message_says_so(self) -> None:
         rig = occupied()
-        rig.swap._finish_fail(rig.job(), "too cold")
+        rig.swap._finish_fail(rig.job(), "too cold", gcmd=GCMD)
         assert rig.afc.error.lane_failures == [
             ("lane5", "parked swap finish failed: too cold\nlane5 was pulled back to its "
                       "unit. Once the issue is resolved the tool change for lane5 loads it.",
@@ -4385,7 +4388,7 @@ class TestFinishFailBehindAnOccupiedHub:
         rig = occupied()
         rig.unit.pull_back_script = None
         rig.unit.pull_back_result = (False, "jam")
-        rig.swap._finish_fail(rig.job(), "too cold")
+        rig.swap._finish_fail(rig.job(), "too cold", gcmd=GCMD)
         assert rig.afc.error.lane_failures == [
             ("lane5", "parked swap finish failed: too cold\nPulling lane5 back to its unit "
                       "failed: jam\nlane5 is not set as loaded in extruder2, but its filament "
@@ -4397,7 +4400,7 @@ class TestFinishFailBehindAnOccupiedHub:
     def test_a_lane_not_prestaged_behind_an_occupied_hub_gets_the_advice_only(self) -> None:
         rig = ready({"feed_position": "forward"})
         rig.hub.state = True
-        rig.swap._finish_fail(rig.job(), "feed failed")
+        rig.swap._finish_fail(rig.job(), "feed failed", gcmd=GCMD)
         text = rig.afc.error.lane_failures[0][1]
         assert text.startswith("parked swap finish failed: feed failed\nlane5 is not set as "
                                "loaded in extruder2, but its filament is past the hub")
@@ -4406,7 +4409,7 @@ class TestFinishFailBehindAnOccupiedHub:
     def test_the_finish_of_a_too_cold_head_ends_with_the_lane_in_its_unit(self) -> None:
         rig = occupied()
         rig.extruder.heater._target = 0.0
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.job().result == "failed"
         assert rig.hub.state is False
         assert (rig.new.status, rig.extruder.lane_loaded) == (AFCLaneState.ERROR, None)
@@ -4455,7 +4458,7 @@ class TestFinishFailsAfterTheEngage:
     def test_the_message_does_not_promise_a_stock_load(self, feed_position: str) -> None:
         rig = ready({"feed_position": feed_position})
         rig.extruder.tool_end = "PA1"
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         job = rig.job()
         assert (job.phase, job.result, job.engaged) == ("failed", "failed", True)
         lane_name, text, pause = rig.afc.error.lane_failures[0]
@@ -4638,7 +4641,7 @@ class TestGearFeedRefusal:
 
     def test_a_docked_swap_over_the_limit_is_refused_cleanly(self) -> None:
         rig = make_swap({"gear_feed_distance": 20})
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.logger.messages == [
             refused("gear_feed_distance 20 for extruder2 must be below its tool_stn (50) less "
                     "45mm short of the hot end")]
@@ -4647,7 +4650,8 @@ class TestGearFeedRefusal:
 
     def test_a_forward_swap_does_not_use_the_distance(self) -> None:
         rig = make_swap({"gear_feed_distance": 20, "feed_position": "forward"})
-        assert rig.swap._release_refusal(rig.new) == ("", "extruder2")  # type: ignore[arg-type]
+        assert rig.swap._release_refusal(rig.new,
+                                         gcmd=GCMD) == ("", "extruder2")  # type: ignore[arg-type]
 
 
 class TestHandleReadyGearFeed:
@@ -4950,7 +4954,7 @@ class TestFinishAfterAGearFeed:
         rig = gear_rig(monkeypatch)
         rig.reactor.run_callbacks()
         rig.clear()
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.job().result == "ok"
         assert "unit.engage" not in rig.names()
         moves = [event for event in rig.events if event[0] == "afc.move_e_pos"]
@@ -4967,7 +4971,7 @@ class TestFinishAfterAGearFeed:
         rig.reactor.run_callbacks()
         rig.clear()
         rig.extruder.heater._target = 0.0
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.job().result == "failed"
         assert "afc.move_e_pos" not in rig.names()
         # The unit holds the filament: the message says so
@@ -4980,7 +4984,7 @@ class TestFinishAfterAGearFeed:
         rig.reactor.run_callbacks()
         rig.clear()
         rig.job().gear_fed = 80.0
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         moves = [event for event in rig.events if event[0] == "afc.move_e_pos"]
         assert moves == [("afc.move_e_pos", 0.0, 25.0, "tool stn", False)]
 
@@ -4992,7 +4996,7 @@ class TestFinishAfterAGearFeed:
             FakeGcmd())
         rig.reactor.run_callbacks()
         rig.clear()
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         # No lane was left half way: the stock tool change takes over from the unit's record
         assert rig.afc.error.lane_failures == []
         assert rig.logger.messages == [
@@ -5267,9 +5271,9 @@ class TestAttachedGolden:
         # The BMCU moves no Klipper stepper: the stop in the MCU changes nothing for it
         rig = make_swap({"sensor_stop": sensor_stop})
         rig.clear()
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         rig.reactor.run_callbacks()
-        rig.swap.finish(rig.new, 12.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 12.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.events == ATTACHED_SWAP_GOLDEN
         assert rig.logger.messages == [RELEASE_LOG, READY_LOG, FINISH_LOG]
         assert rig.job().tip_form == "attached"
@@ -5283,9 +5287,9 @@ class TestAttachedGolden:
         make_swap({"tip_form": "docked", "tip_form_extruder2": "attached"}, rig)
         rig.swap._handle_ready()
         rig.clear()
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         rig.reactor.run_callbacks()
-        rig.swap.finish(rig.new, 12.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 12.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.events == ATTACHED_SWAP_GOLDEN
         assert rig.logger.messages == [RELEASE_LOG, READY_LOG, FINISH_LOG]
 
@@ -5293,9 +5297,9 @@ class TestAttachedGolden:
         # No [AFC_form_tip] and no stepper to drive: the swap falls back to attached
         rig = make_swap({"tip_form": "docked"})
         rig.clear()
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         rig.reactor.run_callbacks()
-        rig.swap.finish(rig.new, 12.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 12.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.events == ATTACHED_SWAP_GOLDEN
         assert rig.logger.messages == [
             RELEASE_LOG,
@@ -5802,7 +5806,7 @@ class TestReleaseDocked:
         rig.afc.last_gcode_position = [100.0, 150.0, 5.0, 0.0]
         rig.afc.last_toolhead_position = [100.0, 150.0, 5.0, 0.0]
         rig.afc.toolhead.commanded_pos = [100.0, 150.0, 5.0, 300.0]
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         job = rig.job()
         assert rig.events == DOCKED_RELEASE_EVENTS
         assert job.tip_form == "docked"
@@ -5823,7 +5827,7 @@ class TestReleaseDocked:
 
     def test_the_status_shows_the_job_docked(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = docked_rig(monkeypatch)
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         entry = rig.swap.get_status()["jobs"]["extruder2"]
         assert entry["tip_form"] == "docked"
         assert entry["tip_form_time"] == rig.job().tip_form_time
@@ -5833,7 +5837,7 @@ class TestReleaseDocked:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = docked_rig(monkeypatch)
         rig.afc.tool_cut = True
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.events == RELEASE_EVENTS
         assert rig.logger.messages == [
             RELEASE_LOG,
@@ -5846,7 +5850,7 @@ class TestReleaseDocked:
 class TestReleaseStepsDocked:
     def test_the_lane_is_written_out_of_the_head(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = docked_rig(monkeypatch)
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.extruder.lane_loaded is None
         assert rig.old.tool_loaded is False
         assert rig.old.status == AFCLaneState.TOOL_UNLOADING
@@ -5856,7 +5860,7 @@ class TestReleaseStepsDocked:
     def test_a_cold_head_moves_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = docked_rig(monkeypatch)
         rig.extruder.heater.temp = 150.0
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert "toolhead.manual_move" not in rig.names()
         assert "afc.move_e_pos" not in rig.names()
         assert rig.afc.error.lane_failures == [
@@ -5869,7 +5873,7 @@ class TestReleaseStepsDocked:
     def test_a_failed_docked_pre_tip(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = docked_rig(monkeypatch)
         rig.unit.pre_tip_docked_result = (False, "no link")
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert "toolhead.manual_move" not in rig.names()
         assert rig.afc.error.lane_failures[0][1].startswith(
             "parked swap release failed: BMCU_1 could not prepare the tip: no link\n")
@@ -5880,7 +5884,7 @@ class TestReleaseStepsDocked:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = docked_rig(monkeypatch)
         del rig.gcode.hooks["PARK_EXTRUDER2"]
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.afc.error.lane_failures[0][1].startswith(
             "parked swap release failed: extruder2 did not read PARKED within 20.0s after "
             "PARK_EXTRUDER2 (park detector reads ACTIVATE)\nlane4 is still set as loaded in "
@@ -5902,7 +5906,7 @@ class TestReleaseStepsDocked:
         rig.printer._objects["AFC_form_tip"] = FakeTip(0.0)
         make_swap({"tip_form": "docked"}, rig)
         rig.clear()
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.job().tip_form == "docked"
         # The docked release without the unit's docked pre-tip
         assert rig.events == [event for event in DOCKED_RELEASE_EVENTS
@@ -6075,7 +6079,7 @@ class TestRunJobDocked:
     def test_the_tip_form_then_the_pull_back_and_the_feed(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = docked_rig(monkeypatch)
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         rig.clear()
         rig.extruder.heater.reads = 0
         calls = record_queue(rig, monkeypatch)
@@ -6097,7 +6101,7 @@ class TestRunJobDocked:
     def test_a_failed_tip_form_leaves_the_pull_back_out(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = docked_rig(monkeypatch)
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         rig.clear()
         rig.extruder.heater.temp = 150.0
         rig.reactor.run_callbacks()
@@ -6428,7 +6432,7 @@ class TestReportJobFailureDocked:
         :return SwapRig: a docked rig whose job failed in its tip form, events cleared
         """
         rig = docked_rig(monkeypatch)
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         rig.extruder.heater.temp = 150.0
         rig.reactor.run_callbacks()
         rig.clear()
@@ -6437,7 +6441,7 @@ class TestReportJobFailureDocked:
     def test_at_the_finish_the_outgoing_lanes_error(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = self.failed(monkeypatch)
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.afc.error.lane_failures == [
             ("lane4", f"parked swap failed in the background: {COLD_TEXT}\n"
                       f"{DOCKED_HALF_WAY_TEXT}", True)]
@@ -6446,14 +6450,14 @@ class TestReportJobFailureDocked:
 
     def test_in_a_pick_it_is_only_logged(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = self.failed(monkeypatch)
-        rig.swap._report_job_failure(rig.job(), False)
+        rig.swap._report_job_failure(rig.job(), False, gcmd=GCMD)
         assert rig.afc.error.lane_failures == []
         assert rig.logger.messages == [pick_report(COLD_TEXT, DOCKED_HALF_WAY_TEXT)]
 
     def test_a_unit_with_its_own_advice_gives_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = self.failed(monkeypatch)
         rig.unit.parked_swap_clear_advice = lambda lane: UNIT_ADVICE  # type: ignore[attr-defined]
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.afc.error.lane_failures == [
             ("lane4", f"parked swap failed in the background: {COLD_TEXT}\n"
                       "lane4 is not set as loaded in extruder2: its filament was taken out of "
@@ -6480,7 +6484,7 @@ class TestDockedFallbackStates:
         :return SwapRig: a docked rig whose tip form failed after its third move
         """
         rig = docked_rig(monkeypatch)
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         rig.extruder.heater.readings = [(220.0, 220.0, True)] * 3 + [(150.0, 220.0, True)]
         rig.reactor.run_callbacks()
         assert rig.job().error == COLD_TEXT
@@ -6519,7 +6523,7 @@ class TestRefusalPull:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = docked_rig(monkeypatch)
         rig.new.load_state = False
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.events == [PULL_EVENT]
         assert rig.logger.messages == [refused("lane5 is not ready to load"), PULL_LOG]
         # Nothing else: AFC's state, the saved position and the tool change are untouched
@@ -6532,7 +6536,7 @@ class TestRefusalPull:
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = docked_rig(monkeypatch)
         rig.afc.can_save_pos = False
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.events == [("delta.set_start_time",), ("afc.save_pos",), PULL_EVENT]
 
     def test_a_command_naming_no_lane_makes_it_for_the_active_head(
@@ -6544,14 +6548,14 @@ class TestRefusalPull:
     def test_a_head_shown_attached_keeps_the_engines_retract(self) -> None:
         rig = make_swap()
         rig.new.load_state = False
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.events == []
 
     def test_a_cold_head_gets_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = docked_rig(monkeypatch)
         rig.new.load_state = False
         rig.extruder.heater.temp = 150.0
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.events == []
         assert rig.logger.messages == [
             refused("lane5 is not ready to load"),
@@ -6562,7 +6566,7 @@ class TestRefusalPull:
     def test_no_head_picked_up_gets_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = docked_rig(monkeypatch)
         rig.dock()
-        rig.swap._refuse("some reason")
+        rig.swap._refuse("some reason", gcmd=GCMD)
         assert rig.events == []
 
     def test_a_head_that_is_not_ours_gets_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -6572,7 +6576,7 @@ class TestRefusalPull:
         rig.dock()
         rig.afc.function.toolhead_extruder = "extruder3"
         rig.clear()
-        rig.swap._refuse("some reason")
+        rig.swap._refuse("some reason", gcmd=GCMD)
         assert rig.events == []
 
 
@@ -6585,7 +6589,7 @@ class TestReleaseDockedRaises:
             raise ZeroDivisionError("float division by zero")
 
         monkeypatch.setattr(rig.swap, "_docked_time", divide)
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         job = rig.job()
         assert (job.phase, job.result) == ("failed", "failed")
         assert job.error == "unexpected error during CHANGE_TOOL_PARKED"
@@ -6695,7 +6699,7 @@ class TestPoopKickWipe:
         :param purge_length: the length the finish was given
         """
         rig.new.need_purge = True
-        rig.swap._poop_kick_wipe(rig.job(), purge_length)
+        rig.swap._poop_kick_wipe(rig.job(), purge_length, gcmd=GCMD)
 
     def test_without_a_purge_cmd_it_is_afcs_own(self) -> None:
         rig = ready()
@@ -6734,7 +6738,8 @@ class TestPoopKickWipe:
         # AFC's own routine with that command as its poop command
         rig.afc.poop_cmd = "AFC_PARKED_SWAP_PURGE"
         afc: Any = rig.afc
-        AFC.do_poop_kick_wipe(afc, rig.new, rig.extruder, purge_length)  # type: ignore[arg-type]
+        AFC.do_poop_kick_wipe(afc, rig.new, rig.extruder, purge_length=purge_length,
+                              gcmd=GCMD)  # type: ignore[arg-type]
         assert ported == rig.events
         assert rig.new.need_purge is False
 
@@ -6742,7 +6747,7 @@ class TestPoopKickWipe:
 class TestFinishWithAPurgeCmd:
     def test_the_finish_purges_the_length_it_is_given_into_the_chute(self) -> None:
         rig = purge_ready()
-        rig.swap.finish(rig.new, 12.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 12.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.job().result == "ok"
         names = rig.names()
         assert "afc.do_poop_kick_wipe" not in names
@@ -6955,7 +6960,7 @@ class TestUnstageFailedInTheGears:
     def test_says_to_retract_it_out_of_the_gears_first(self) -> None:
         rig = occupied()
         rig.job().gear_fed = 4.0
-        rig.swap._unstage_failed(rig.job(), "cut")
+        rig.swap._unstage_failed(rig.job(), "cut", gcmd=GCMD)
         assert rig.logger.messages == [
             ("error", "Parked swap on extruder2: lane5 could not be pulled back: cut. Its "
                       "filament is past the hub, so a tool change through that hub stops "
@@ -6969,7 +6974,7 @@ class TestFinishFailInTheGears:
         job = rig.job()
         job.gear_fed = 4.0
         rig.swap._back_out_of_gears = lambda job: "cut"  # type: ignore[method-assign]
-        rig.swap._finish_fail(job, "too cold")
+        rig.swap._finish_fail(job, "too cold", gcmd=GCMD)
         assert rig.afc.error.lane_failures == [
             ("lane5", "parked swap finish failed: too cold\nPulling lane5 back to its unit "
                       "failed: cut\nlane5 is not set as loaded in extruder2, but its filament "
@@ -7207,7 +7212,7 @@ class TestPastHubText:
 class TestReportJobFailurePastHub:
     def test_at_the_finish_it_is_pulled_back_in_the_background(self) -> None:
         rig = stopped_past_hub()
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         job = rig.job()
         assert job.running is True
         assert rig.afc.error.lane_failures == []
@@ -7226,7 +7231,7 @@ class TestReportJobFailurePastHub:
 
     def test_in_a_pick_it_is_pulled_back_before_the_pick_goes_on(self) -> None:
         rig = stopped_past_hub()
-        rig.swap._report_job_failure(rig.job(), False)
+        rig.swap._report_job_failure(rig.job(), False, gcmd=GCMD)
         assert rig.events == UNSTAGE_EVENTS + [LED_EVENT]
         assert rig.logger.messages == [("info", PAST_HUB_STOPPED + PAST_HUB + PULLS_BACK_NOW),
                                        PAST_HUB_CLOSED]
@@ -7234,7 +7239,7 @@ class TestReportJobFailurePastHub:
 
     def test_after_a_cancelled_print_it_is_only_logged(self) -> None:
         rig = stopped_past_hub(4.0, cancelled_print=True)
-        rig.swap._report_job_failure(rig.job(), True)
+        rig.swap._report_job_failure(rig.job(), True, gcmd=GCMD)
         assert rig.events == []
         assert rig.afc.error.lane_failures == []
         assert rig.logger.messages == [
@@ -7247,7 +7252,7 @@ class TestReportJobFailurePastHub:
         rig = stopped_past_hub()
         job = rig.job()
         job.running = True
-        rig.swap._report_job_failure(job, True)
+        rig.swap._report_job_failure(job, True, gcmd=GCMD)
         assert rig.afc.error.lane_failures == [
             ("lane5", "parked swap cancelled in the background: cancelled by "
                       f"AFC_PARKED_SWAP_CANCEL\n{PAST_HUB} To clear it, {CLEAR_DEFAULT}.", True)]
@@ -7260,7 +7265,7 @@ class TestReportJobFailurePastHub:
         rig = stopped_past_hub()
         job = rig.job()
         job.running = True
-        rig.swap._report_job_failure(job, False)
+        rig.swap._report_job_failure(job, False, gcmd=GCMD)
         assert rig.afc.error.lane_failures == []
         assert rig.logger.messages == [
             ("info", f"{PAST_HUB_STOPPED}{PAST_HUB} To clear it, {CLEAR_DEFAULT}.")]
@@ -7385,7 +7390,7 @@ class TestRecordLostText:
 class TestFinishWithTheRecordLost:
     def test_the_finish_fails_and_loads_nothing(self) -> None:
         rig = holding(False)
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.job().result == "failed"
         assert rig.job().error == ("BMCU_1 no longer holds the record of the parked swap "
                                    "feed of lane5")
@@ -7401,7 +7406,7 @@ class TestFinishWithTheRecordLost:
     def test_a_lane_already_taken_up_is_said_to_be_in_the_gears(self) -> None:
         rig = holding(False, 4.0)
         rig.job().engaged = True
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.afc.error.lane_failures == [
             ("lane5", "parked swap finish failed: BMCU_1 no longer holds the record of the "
                       f"parked swap feed of lane5\n{LOST_IN_GEARS}", True)]
@@ -7409,19 +7414,19 @@ class TestFinishWithTheRecordLost:
 
     def test_a_unit_that_holds_it_loads_as_before(self) -> None:
         rig = holding(True)
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.job().result == "ok"
         assert rig.new.unit_obj.asked == ["lane5"]
 
     def test_another_failure_says_to_clear_the_lane_first(self) -> None:
         rig = holding(False)
-        rig.swap._finish_fail(rig.job(), "too cold")
+        rig.swap._finish_fail(rig.job(), "too cold", gcmd=GCMD)
         assert rig.afc.error.lane_failures == [
             ("lane5", f"parked swap finish failed: too cold\n{LOST}", True)]
 
     def test_another_failure_with_the_record_held_is_as_before(self) -> None:
         rig = holding(True)
-        rig.swap._finish_fail(rig.job(), "too cold")
+        rig.swap._finish_fail(rig.job(), "too cold", gcmd=GCMD)
         assert rig.afc.error.lane_failures == [
             ("lane5", "parked swap finish failed: too cold\nlane5 is not set as loaded in "
                       "extruder2, its filament may be at the toolhead sensor. Once the issue is "
@@ -7446,7 +7451,7 @@ def stopped_with_the_record_lost(holds: bool = False) -> SwapRig:
 class TestReportJobFailureRecordLost:
     def test_at_the_finish_it_is_afcs_lane_error(self) -> None:
         rig = stopped_with_the_record_lost()
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.afc.error.lane_failures == [
             ("lane5", "parked swap cancelled in the background: cancelled by "
                       f"AFC_PARKED_SWAP_CANCEL\n{LOST}", True)]
@@ -7455,7 +7460,7 @@ class TestReportJobFailureRecordLost:
 
     def test_in_a_pick_it_is_logged(self) -> None:
         rig = stopped_with_the_record_lost()
-        rig.swap._report_job_failure(rig.job(), False)
+        rig.swap._report_job_failure(rig.job(), False, gcmd=GCMD)
         assert rig.afc.error.lane_failures == []
         assert rig.logger.messages == [
             ("error", "Parked swap on extruder2: parked swap cancelled in the background: "
@@ -7465,7 +7470,7 @@ class TestReportJobFailureRecordLost:
     def test_after_a_cancelled_print_it_is_only_logged(self) -> None:
         rig = stopped_with_the_record_lost()
         rig.job().print_cancelled = True
-        rig.swap._report_job_failure(rig.job(), True)
+        rig.swap._report_job_failure(rig.job(), True, gcmd=GCMD)
         assert rig.afc.error.lane_failures == []
         assert rig.afc.afc_stats.load_errors == []
         assert rig.logger.messages == [
@@ -7474,7 +7479,7 @@ class TestReportJobFailureRecordLost:
 
     def test_with_the_record_held_no_lane_was_left_half_way(self) -> None:
         rig = stopped_with_the_record_lost(True)
-        rig.swap._report_job_failure(rig.job(), True)
+        rig.swap._report_job_failure(rig.job(), True, gcmd=GCMD)
         assert rig.afc.error.lane_failures == []
         assert rig.logger.messages == [
             ("info", "CHANGE_TOOL_PARKED_FINISH: the parked swap on extruder2 cancelled "
@@ -7509,25 +7514,25 @@ class TestCloseWithoutFinishRecordLost:
 
     def test_a_finish_for_another_lane_says_where_the_lane_is(self) -> None:
         rig = holding(False)
-        rig.swap.finish(rig.old, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.old, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.job().result == "cancelled"
         assert rig.logger.messages == [OTHER_LANE_CLOSED, LOST_LOG]
         assert rig.afc.error.lane_failures == []
 
     def test_a_finish_for_another_lane_with_the_record_held(self) -> None:
         rig = holding(True)
-        rig.swap.finish(rig.old, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.old, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.logger.messages == [OTHER_LANE_CLOSED, OTHER_LANE_SWAP]
 
     def test_a_finish_for_another_lane_on_a_unit_without_the_method(self) -> None:
         rig = ready()
-        rig.swap.finish(rig.old, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.old, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.logger.messages == [OTHER_LANE_CLOSED, OTHER_LANE_SWAP]
 
     @pytest.mark.parametrize("holds", [False, True])
     def test_the_close_returns_whether_it_said_so(self, holds: bool) -> None:
         rig = holding(holds)
-        assert rig.swap._close_without_finish(rig.job(), "closed", True) is not holds
+        assert rig.swap._close_without_finish(rig.job(), "closed", True, gcmd=GCMD) is not holds
 
 
 # A ready job whose head was used without its finish (review finding 5)
@@ -7551,7 +7556,7 @@ class TestCloseStale:
     def test_a_lane_past_its_hub_is_pulled_back_in_the_command(self) -> None:
         rig = occupied()
         on_the_shuttle(rig)
-        assert rig.swap._active_job("extruder2") is None
+        assert rig.swap._active_job("extruder2", gcmd=GCMD) is None
         assert rig.events == UNSTAGE_EVENTS + [LED_EVENT]
         assert rig.logger.messages == [
             closed_log("extruder2 was used without CHANGE_TOOL_PARKED_FINISH" + PULLED_BACK)]
@@ -7560,7 +7565,7 @@ class TestCloseStale:
     def test_the_finish_then_leaves_the_swap_to_the_tool_change(self) -> None:
         rig = occupied()
         on_the_shuttle(rig)
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.logger.messages == [
             closed_log("extruder2 was used without CHANGE_TOOL_PARKED_FINISH" + PULLED_BACK),
             STALE_SWAP]
@@ -7570,7 +7575,7 @@ class TestCloseStale:
         rig.unit.pull_back_script = None
         rig.unit.pull_back_result = (False, "jam")
         on_the_shuttle(rig)
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.job().error == "lane5 could not be pulled back: jam"
         assert rig.logger.messages == [
             ("error", "Parked swap on extruder2: lane5 could not be pulled back: jam. Its "
@@ -7580,14 +7585,14 @@ class TestCloseStale:
     def test_a_unit_that_lost_the_record_is_said(self) -> None:
         rig = holding(False)
         on_the_shuttle(rig)
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.logger.messages == [STALE_CLOSED, LOST_LOG]
 
     def test_the_jobs_own_lane_loaded_since_leaves_nothing_to_clear(self) -> None:
         rig = occupied()
         rig.new.tool_loaded = True
         rig.extruder.lane_loaded = "lane5"
-        assert rig.swap._close_stale(rig.job()) is False
+        assert rig.swap._close_stale(rig.job(), gcmd=GCMD) is False
         assert "unit.pull_back" not in rig.names()
         assert rig.logger.messages == [STALE_CLOSED]
 
@@ -7595,7 +7600,7 @@ class TestCloseStale:
         rig = occupied()
         rig.job().gear_fed = 4.0
         rig.extruder.lane_loaded = "lane4"
-        assert rig.swap._close_stale(rig.job()) is True
+        assert rig.swap._close_stale(rig.job(), gcmd=GCMD) is True
         assert "unit.pull_back" not in rig.names()
         assert rig.logger.messages == [
             STALE_CLOSED,
@@ -7606,7 +7611,7 @@ class TestCloseStale:
     def test_another_lane_loaded_since_with_the_record_lost(self) -> None:
         rig = holding(False)
         rig.extruder.lane_loaded = "lane4"
-        assert rig.swap._close_stale(rig.job()) is True
+        assert rig.swap._close_stale(rig.job(), gcmd=GCMD) is True
         assert rig.logger.messages == [
             STALE_CLOSED,
             ("error", "Parked swap on extruder2: lane4 is loaded in extruder2, so lane5 is left "
@@ -7615,7 +7620,7 @@ class TestCloseStale:
     def test_another_lane_loaded_since_with_nothing_left_to_clear(self) -> None:
         rig = ready()
         rig.extruder.lane_loaded = "lane4"
-        rig.swap.finish(rig.new, 0.0)  # type: ignore[arg-type]
+        rig.swap.finish(rig.new, 0.0, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.logger.messages == [STALE_CLOSED, STALE_SWAP]
 
 
@@ -7623,7 +7628,7 @@ class TestBmcuDockedHeadHeld:
     def test_the_docked_heads_extruder_stepper_is_held_through_the_tip_form(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = docked_rig(monkeypatch)
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         rig.clear()
         stepper = rig.extruder.toolhead_extruder.stepper
         seen: List[bool] = []
@@ -7635,7 +7640,7 @@ class TestBmcuDockedHeadHeld:
 
     def test_a_foreign_move_of_it_stops_the_job(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rig = docked_rig(monkeypatch)
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         rig.clear()
         stepper = rig.extruder.toolhead_extruder.stepper
         done: List[int] = []
@@ -7677,7 +7682,7 @@ class TestHubLoadRefusedForAHeldBmcuLane:
             return True, ""
 
         rig.unit.pull_back_script = pull_back
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         rig.reactor.run_callbacks()
         assert calls == ["lane9"]
         assert rig.afc.error.afc_errors == [
@@ -7691,7 +7696,7 @@ class TestReleaseRefusedWhileAfcIsBusy:
     def test_a_prep_of_a_lane_of_the_unit_refuses_the_swap(self) -> None:
         rig = make_swap()
         rig.old.prep_active = True  # type: ignore[attr-defined]
-        rig.swap.release(rig.new)  # type: ignore[arg-type]
+        rig.swap.release(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert rig.logger.messages[0] == refused("AFC's prep of lane4 is under way")
         assert (rig.job().result, rig.job().error) == ("refused",
                                                        "AFC's prep of lane4 is under way")
@@ -7770,6 +7775,6 @@ class TestOutgoingTemperatureRefusal:
 
     def test_the_release_is_refused_for_it(self) -> None:
         rig = self._rig()
-        reason, key = rig.swap._release_refusal(rig.new)  # type: ignore[arg-type]
+        reason, key = rig.swap._release_refusal(rig.new, gcmd=GCMD)  # type: ignore[arg-type]
         assert key == "extruder2"
         assert reason.startswith("lane4 is not a lane of this print")

@@ -87,9 +87,8 @@ for one extruder by appending its name as written in `extruders`, for example
 
 The finish purges the length it is given (`PURGE_LENGTH`) after the load,
 as AFC's stock load does with its `poop_cmd`. The U1 macros' `SNAPMAKER_PURGE`
-reads that length as `params['purge_length']`, but Klipper hands every
-parameter over with its name in upper case, so the macro never sees it and
-always purges its default 60 mm.
+reads that length too and purges it in blobs of at most 80 mm, each no longer
+than the extruder's `max_extrude_only_distance` allows.
 
 With `purge_cmd` set, the finish runs that command in the place of
 `poop_cmd`: `<purge_cmd> PURGE_LENGTH=<length> EXTRUDER=<extruder>`, or without
@@ -97,10 +96,11 @@ With `purge_cmd` set, the finish runs that command in the place of
 it in AFC's order, under AFC's own `poop`, `wipe` and `kick` settings. Empty,
 the finish calls AFC's own purge exactly as before.
 
-The template defines `AFC_PARKED_SWAP_PURGE`, `SNAPMAKER_PURGE` line for line
-with one change: it reads the length as AFC's own `Poop.cfg` does,
-`params.PURGE_LENGTH`, 60 mm when none is given and no minimum. It uses the U1
-macros' `MOVE_TO_DISCARD_FILAMENT_POSITION` and `SNAPMAKER_BRUSH`.
+The template defines `AFC_PARKED_SWAP_PURGE`, which purges the length in one
+move: it reads the length as AFC's own `Poop.cfg` does, `params.PURGE_LENGTH`,
+60 mm when none is given and no minimum. A length over the extruder's
+`max_extrude_only_distance` is refused by Klipper. It uses the U1 macros'
+`MOVE_TO_DISCARD_FILAMENT_POSITION` and `SNAPMAKER_BRUSH`.
 
 At start-up a `purge_cmd` that names no G-code command is warned about once
 and that extruder purges with AFC's `poop_cmd`. The status object's
@@ -177,7 +177,7 @@ A unit can swap parked when it has the methods `parked_swap_pull_back` and
 `parked_swap_gripped`, `parked_swap_refusal`, `parked_swap_feed_foreground`,
 `parked_swap_gear_follower`, `parked_swap_clear_advice` and `parked_swap_holds`
 are optional.
-`parked_swap_clear_head(lane, extruder)` runs in the release after the tip is
+`parked_swap_clear_head(lane, extruder, gcmd=gcmd)` runs in the release after the tip is
 formed, in place of the `tool_stn_unload` retract: the unit takes the filament
 out of the head as its own unload does and returns `(ok, reason)`, or `None`
 to leave the head to `tool_stn_unload`. The BMCU has it for a U1 head: the

@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from reactor import SelectReactor as Reactor
     from extras.AFC_extruder import AFCExtruder
     from extras.AFC_lane import AFCLane
+    from extras.AFC_utils import AFCGcmd
 
 try: from extras.AFC_utils import ERROR_STR
 except:
@@ -2467,7 +2468,7 @@ class afcBMCU(afcUnit):
             waketime = self.afc.reactor.monotonic() + self._CONNECT_WATCH_INTERVAL
             self.afc.reactor.register_callback(self._watch_for_unit, waketime)
             return
-        self._finish_connect()
+        self._finish_connect(gcmd="callback")
 
     def _watch_for_unit(self, eventtime: float) -> None:
         """
@@ -2489,18 +2490,20 @@ class afcBMCU(afcUnit):
             self.afc.reactor.register_callback(self._watch_for_unit, waketime)
             return
         self.logger.info(f"BMCU {self.name}: found it, connecting late")
-        self._finish_connect()
+        self._finish_connect(gcmd="callback")
 
-    def _finish_connect(self) -> None:
+    def _finish_connect(self, *, gcmd: AFCGcmd) -> None:
         """
         Set the unit up once its link is connected: take the lane states from the snapshot,
         hook the status stream and the reconnect, and send the lanes' colours to the BMCU.
+
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         conn = self._conn
         if conn is None:
             return
         self._prev_states_stale = True
-        self._sync_channel_states(conn.status)
+        self._sync_channel_states(conn.status, gcmd=gcmd)
         conn.status_callback = self._on_status
         conn.reconnect_callback = self._on_reconnect
         self._report_motion_gate(conn)
@@ -2597,7 +2600,7 @@ class afcBMCU(afcUnit):
         for lane in self.lanes.values():
             problem = self._reconnect_problem(lane, conn, checked_heads)
             if problem is not None:
-                self.afc.error.AFC_error(problem, pause=in_print)
+                self.afc.error.AFC_error(problem, pause=in_print, gcmd="callback")
                 continue
             if (not in_print
                 or not lane.tool_loaded
@@ -2607,14 +2610,14 @@ class afcBMCU(afcUnit):
             if self._is_u1_head(lane.extruder_obj):
                 refusal = self._take_over_feeder(lane, lane.extruder_obj)
                 if refusal is not None:
-                    self.afc.error.AFC_error(refusal, pause=True)
+                    self.afc.error.AFC_error(refusal, pause=True, gcmd="callback")
                     continue
             try:
                 conn.set_motion(channel, MOTION_ON_USE)
             except BMCUError as e:
                 message = (f"BMCU {self.name}: could not resume following the extruder for "
                            f"{lane.name} after the reconnect: {e}")
-                self.afc.error.AFC_error(message, pause=True)
+                self.afc.error.AFC_error(message, pause=True, gcmd="callback")
                 continue
             self.logger.info(f"BMCU {self.name}: {lane.name} follows the extruder again after "
                              "the reconnect")
@@ -2914,7 +2917,8 @@ class afcBMCU(afcUnit):
     def _pause_for_jam(self, message: str) -> None:
         """
         Reactor callback: pause the print for a jam. The file is stopped first and the command
-        it is in is let finish, as a PAUSE run inside a homing move shuts Klipper down.
+        it is in is let finish, as a PAUSE run inside a homing move shuts Klipper down. The
+        pause then takes the gcode mutex itself (`force_acquire`), on every Klipper.
 
         :param message: the error to show
         """
@@ -2926,7 +2930,7 @@ class afcBMCU(afcUnit):
             while (self.gcode.get_mutex().test()
                    and not self.printer.is_shutdown()):
                 reactor.pause(reactor.monotonic() + JAM_MUTEX_POLL_S)
-            self.afc.error.AFC_error(message, pause=True)
+            self.afc.error.AFC_error(message, pause=True, gcmd="force_acquire")
         finally:
             self._jam_pausing = False
 
@@ -3153,10 +3157,10 @@ class afcBMCU(afcUnit):
         if self._operation_active:
             self._jam_since.clear()
             return
-        self._sync_channel_states(status)
+        self._sync_channel_states(status, gcmd="callback")
         self._watch_for_jam(status)
 
-    def _sync_channel_states(self, status: Dict[str, Any]) -> None:
+    def _sync_channel_states(self, status: Dict[str, Any], *, gcmd: AFCGcmd) -> None:
         """
         Read each lane's filament-present flag from a status frame, which is also the lane's
         loaded_to_hub (AFC's load state for a virtual hub: filament anywhere from the unit
@@ -3168,6 +3172,7 @@ class afcBMCU(afcUnit):
         is: filament that arrived while the sync was held is not lost.
 
         :param status: parse_status result
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         present = status.get("present")
         if not present:
@@ -3189,12 +3194,14 @@ class afcBMCU(afcUnit):
                 and (not resync
                      or (inserts_only
                          and is_present))):
-                self._dispatch_load_runout(lane, self.afc.reactor.monotonic(), is_present)
+                self._dispatch_load_runout(lane, self.afc.reactor.monotonic(), is_present,
+                                           gcmd=gcmd)
                 # Filament arrived at or left a channel: it rests, or stops resting.
                 self._schedule_rest()
             self._prev_present[lane.name] = is_present
 
-    def _dispatch_load_runout(self, lane: AFCLane, eventtime: float, load_state: bool) -> None:
+    def _dispatch_load_runout(self, lane: AFCLane, eventtime: float, load_state: bool,
+                              *, gcmd: AFCGcmd) -> None:
         """
         Run a lane's load/runout handler with its failures made visible.
 
@@ -3205,6 +3212,7 @@ class afcBMCU(afcUnit):
         :param lane: lane whose filament-present flag changed
         :param eventtime: reactor event time of the change
         :param load_state: True when filament is now present
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         if (not load_state
             and lane.extruder_obj.lane_loaded == lane.name
@@ -3224,7 +3232,7 @@ class afcBMCU(afcUnit):
                 self.afc.error.AFC_error(f"Lane {lane.name} {kind} handling failed: {e}\n"
                                          "Filament may still be loaded in the toolhead, check "
                                          "the toolhead before resuming.",
-                                         pause=self.afc.function.in_print())
+                                         pause=self.afc.function.in_print(), gcmd=gcmd)
             except Exception:
                 self.logger.debug("Unable to raise AFC error for the failed runout handler",
                                   traceback=traceback.format_exc())
@@ -3277,17 +3285,18 @@ class afcBMCU(afcUnit):
         except Exception:
             pass
 
-    def lane_loaded(self, lane: AFCLane, force: bool = False) -> None:
+    def lane_loaded(self, lane: AFCLane, force: bool = False, *, gcmd: AFCGcmd) -> None:
         """
         Lane LED hook: also show the lane's colour on the BMCU, off the caller's path.
 
         :param lane: the lane
         :param force: forwarded to the base hook
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
-        super().lane_loaded(lane, force)
+        super().lane_loaded(lane, force, gcmd=gcmd)
         self.afc.reactor.register_callback(lambda et, ln=lane: self._push_slot(ln))
 
-    def lane_tool_loaded(self, lane: AFCLane) -> None:
+    def lane_tool_loaded(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
         Lane LED hook, which AFC also runs when a lane is set loaded by hand
         (SET_LANE_LOADED): commit the BMCU's route as BMCU-Klipper's BMCU_ROUTE_CONFIRM
@@ -3306,8 +3315,9 @@ class afcBMCU(afcUnit):
         hub's signal follows its load, from the moment AFC marks it loaded.
 
         :param lane: the lane
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
-        super().lane_tool_loaded(lane)
+        super().lane_tool_loaded(lane, gcmd=gcmd)
         record = self._parked_swap_prestaged.get(self._slot_map.get(lane.name, -1))
         if (record is not None
             and record["engaged"]
@@ -3385,7 +3395,7 @@ class afcBMCU(afcUnit):
                 return
         self.logger.info(f"BMCU {self.name}: {lane.name} follows the extruder again")
 
-    def lane_tool_unloaded(self, lane: AFCLane) -> None:
+    def lane_tool_unloaded(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
         Lane LED hook, which AFC also runs when a lane is set unloaded by hand
         (UNSET_LANE_LOADED): the virtual hub's signal follows the lane out of the toolhead,
@@ -3398,8 +3408,9 @@ class afcBMCU(afcUnit):
         refusal is a warning, never an error. Nothing moves.
 
         :param lane: the lane
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
-        super().lane_tool_unloaded(lane)
+        super().lane_tool_unloaded(lane, gcmd=gcmd)
         self._set_hub_state(lane)
         conn = self._connected()
         if conn is None:
@@ -3436,7 +3447,7 @@ class afcBMCU(afcUnit):
                       f"(Unloaded); its next load carries on from there, another lane's load "
                       "retracts it first")
 
-    def lane_not_ready(self, lane: AFCLane) -> None:
+    def lane_not_ready(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
         Lane LED hook, which AFC also runs when a lane empties (set_unloaded): a channel
         that detects no filament cannot hold a route, so mark it unloaded on the BMCU and
@@ -3444,8 +3455,9 @@ class afcBMCU(afcUnit):
         effort: a missing link or a refusal is a warning, never an error.
 
         :param lane: the lane
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
-        super().lane_not_ready(lane)
+        super().lane_not_ready(lane, gcmd=gcmd)
         conn = self._connected()
         if conn is None:
             self.logger.warning(f"BMCU {self.name}: not connected, {lane.name} not marked "
@@ -3464,15 +3476,16 @@ class afcBMCU(afcUnit):
         self._clear_records(lane)
 
     # Unit interface
-    def prep_load(self, lane: AFCLane) -> None:
+    def prep_load(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
         No-op: the BMCU stages filament in prep_post_load, with a feed, not during prep_load.
 
         :param lane: lane being prepped (unused)
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         pass
 
-    def prep_post_load(self, lane: AFCLane, wait: bool = True) -> None:
+    def prep_post_load(self, lane: AFCLane, gcmd: AFCGcmd, wait: bool = True) -> None:
         """
         Stage a lane's filament at the merger when load_to_hub is set: feed dist_hub, the
         lane's measured distance from the BMCU to the merger, so the tip stops just before the
@@ -3495,6 +3508,7 @@ class afcBMCU(afcUnit):
         :param lane: lane to stage
         :param wait: False for the unit's own call from inside its operation, which stages
             at once
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         if self._unit_load_to_hub is not None:
             load_to_hub = self._unit_load_to_hub
@@ -3643,7 +3657,7 @@ class afcBMCU(afcUnit):
         for name in pending:
             lane = self.lanes.get(name)
             if lane is not None:
-                self.prep_post_load(lane)
+                self.prep_post_load(lane, gcmd="callback")
         return self.afc.reactor.NEVER
 
     def _feed_distance(self, conn: BMCUConnection, channel: int, millimeters: float,
@@ -3942,7 +3956,7 @@ class afcBMCU(afcUnit):
         pulled = self._retract_distance(conn, channel, PULL_MAX_MM)
         return pulled, pulled["encoder_mm"] < PULL_MAX_MM - PULL_CONFIRM_MARGIN_MM
 
-    def eject_lane(self, lane: AFCLane) -> None:
+    def eject_lane(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
         Pull a lane's filament back into the BMCU until its channel switch releases, so the
         spool can be taken out. Refused while the lane is in the toolhead. A parked swap
@@ -3954,6 +3968,7 @@ class afcBMCU(afcUnit):
         no filament to eject; a failed eject keeps them.
 
         :param lane: lane to eject
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         conn = self._connected()
         if conn is None:
@@ -4037,7 +4052,8 @@ class afcBMCU(afcUnit):
             except (BMCUError, ValueError) as e:
                 self.logger.error(f"BMCU {self.name}: lane_move failed for {cur_lane.name}: {e}")
 
-    def _move_lane(self, lane: AFCLane, delay: float=0.0, enable_movement: bool=True) -> bool:
+    def _move_lane(self, lane: AFCLane, delay: float=0.0, enable_movement: bool=True,
+                   *, gcmd: AFCGcmd) -> bool:
         """
         PREP's lane move, on AFC's [AFC_prep] setting like every other unit's: a short pull and
         push that leaves the strand where it was. The pull draws the buffer negative only
@@ -4048,6 +4064,7 @@ class afcBMCU(afcUnit):
         :param lane: lane being prepped
         :param delay: unused (the BMCU reports when each move ends)
         :param enable_movement: False leaves the lane still
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return bool: the lane's prep state
         """
         conn = self._connected()
@@ -4098,7 +4115,7 @@ class afcBMCU(afcUnit):
             self._console(f"{lane.name} is held by the gears of {lane.extruder_obj.name}; "
                           "marking it loaded")
             self._clear_records(lane)
-            lane.set_tool_loaded()
+            lane.set_tool_loaded(gcmd=gcmd)
             self.afc.save_vars()
         return lane.prep_state
 
@@ -4139,31 +4156,33 @@ class afcBMCU(afcUnit):
         except Exception:
             return False
 
-    def on_filament_insert(self, lane: AFCLane) -> None:
+    def on_filament_insert(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
         Filament arrived at a channel: stage it at the hub when configured, then the base
         insert event.
 
         :param lane: the lane
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         try:
-            self.prep_post_load(lane)
+            self.prep_post_load(lane, gcmd=gcmd)
         except Exception as e:
             self.logger.error(f"BMCU {self.name}: prep_post_load error for {lane.name}: {e}")
-        super().on_filament_insert(lane)
+        super().on_filament_insert(lane, gcmd=gcmd)
 
-    def on_filament_remove(self, lane: AFCLane) -> None:
+    def on_filament_remove(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
         Filament left a channel: it is no longer in the unit, at the hub or in the shared
         path, and no parked swap prestage of it stands.
 
         :param lane: the lane
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         self._set_not_ready(lane)
         self._set_hub_state(lane)
 
     def system_Test(self, cur_lane: AFCLane, delay: float, assignTcmd: bool,
-                    enable_movement: bool) -> bool:
+                    enable_movement: bool, gcmd: AFCGcmd) -> bool:
         """
         PREP for one lane: read the channel from the BMCU instead of switches, set the
         lane's prep/loaded/tooled state and LEDs, and report.
@@ -4172,11 +4191,12 @@ class afcBMCU(afcUnit):
         :param delay: unused (kept for interface compatibility)
         :param assignTcmd: when True, assign the lane's tool (Tn) command
         :param enable_movement: unused (kept for interface compatibility)
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return bool: True when the lane passed the prep checks
         """
         msg = ""
         succeeded = True
-        cur_lane.unsync_to_extruder(False)
+        cur_lane.unsync_to_extruder(False, gcmd=gcmd)
         self._wait_first_connect()
         conn = self._connected()
         if conn is not None:
@@ -4199,7 +4219,7 @@ class afcBMCU(afcUnit):
                 with self._operation():
                     self._mark_strand_unloaded(cur_lane)
             if present:
-                self._move_lane(cur_lane, delay, enable_movement)
+                self._move_lane(cur_lane, delay, enable_movement, gcmd=gcmd)
             if not conn.channel_calibrated(channel):
                 msg += ("<span class=warning--text>BUFFER NOT CALIBRATED, run "
                         f"AFC_BMCU_CALIBRATE_BUFFER UNIT={self.name} LANE={cur_lane.name}"
@@ -4216,16 +4236,16 @@ class afcBMCU(afcUnit):
                     and self._head_reads_clear(cur_lane)):
                     # succeeded is only still True with a link.
                     assert conn is not None
-                    self._resume_removed(conn, cur_lane)
+                    self._resume_removed(conn, cur_lane, gcmd=gcmd)
                 if not cur_lane.raw_load_state:
-                    self.lane_not_ready(cur_lane)
+                    self.lane_not_ready(cur_lane, gcmd=gcmd)
                     msg += "<span class=success--text>EMPTY READY FOR SPOOL</span>"
                 else:
-                    self.lane_fault(cur_lane)
+                    self.lane_fault(cur_lane, gcmd=gcmd)
                     msg += "<span class=error--text>CHECK FILAMENT Prep: False - Load: True</span>"
                     succeeded = False
             else:
-                self.lane_loaded(cur_lane)
+                self.lane_loaded(cur_lane, gcmd=gcmd)
                 msg += "<span class=success--text>LOCKED</span>"
                 # The channel switch is the BMCU's load indicator, so LOADED is not gated on
                 # raw_load_state (the virtual hub signal).
@@ -4238,23 +4258,23 @@ class afcBMCU(afcUnit):
                     and self._head_reads_clear(cur_lane)):
                     # succeeded is only still True with a link.
                     assert conn is not None
-                    self._resume_unloaded(conn, cur_lane)
+                    self._resume_unloaded(conn, cur_lane, gcmd=gcmd)
                     msg += "<span class=warning--text> UNLOADED, head sensor clear</span>"
                 elif (cur_lane.tool_loaded
                       and cur_lane.extruder_obj.lane_loaded == cur_lane.name):
                     cur_lane.loaded_to_hub = True
                     self._set_hub_state(cur_lane)
-                    cur_lane.sync_to_extruder()
-                    msg += cur_lane.extruder_obj.prep_on_shuttle_check(cur_lane)
+                    cur_lane.sync_to_extruder(gcmd=gcmd)
+                    msg += cur_lane.extruder_obj.prep_on_shuttle_check(cur_lane, gcmd=gcmd)
                     if self.afc.current == cur_lane.name:
                         self.afc.spool.set_active_spool(cur_lane.spool_id)
                         # The LED hook only: the follower is resumed below, and PREP is
                         # no manual mark (no purge flag).
-                        super().lane_tool_loaded(cur_lane)
+                        super().lane_tool_loaded(cur_lane, gcmd=gcmd)
                         cur_lane.status = AFCLaneState.TOOLED
                         self.printer.send_event("afc:tool_loaded", cur_lane)
                     else:
-                        self.lane_tool_loaded_idle(cur_lane)
+                        self.lane_tool_loaded_idle(cur_lane, gcmd=gcmd)
                     cur_lane.enable_buffer()
                     # The BMCU must follow the extruder again for a lane found in the tool:
                     # now with the toolhead active, else on its next activity.
@@ -4316,7 +4336,7 @@ class afcBMCU(afcUnit):
             self.logger.warning(f"BMCU {self.name}: could not stop {cur_lane.name} following "
                                 f"the extruder: {e}")
 
-    def _resume_removed(self, conn: BMCUConnection, cur_lane: AFCLane) -> None:
+    def _resume_removed(self, conn: BMCUConnection, cur_lane: AFCLane, *, gcmd: AFCGcmd) -> None:
         """
         PREP found a lane AFC restored as loaded in its toolhead while neither its channel nor
         the head's sensors read filament: it was taken out by hand. AFC's lane and extruder
@@ -4324,6 +4344,7 @@ class afcBMCU(afcUnit):
 
         :param conn: the link
         :param cur_lane: the lane, with its channel empty
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         extruder = cur_lane.extruder_obj
         with self._operation():
@@ -4334,13 +4355,13 @@ class afcBMCU(afcUnit):
                 self.logger.debug(f"BMCU {self.name}: status refresh failed: {e}")
         # Not following any more, so lane_tool_unloaded records no strand in the path.
         self._idle_stopped.discard(cur_lane.name)
-        cur_lane.set_tool_unloaded(normal_toolchange=self.afc.current == cur_lane.name)
+        cur_lane.set_tool_unloaded(normal_toolchange=self.afc.current == cur_lane.name, gcmd=gcmd)
         self._set_not_ready(cur_lane)
         self.afc.save_vars()
         self._console(f"{cur_lane.name} was saved as loaded in {extruder.name}, but neither its "
                       "channel nor the head sensor reads filament: recorded empty")
 
-    def _resume_unloaded(self, conn: BMCUConnection, cur_lane: AFCLane) -> None:
+    def _resume_unloaded(self, conn: BMCUConnection, cur_lane: AFCLane, *, gcmd: AFCGcmd) -> None:
         """
         PREP found a lane AFC restored as loaded in its toolhead while the head's sensors read
         no filament (an unload that failed after its assist, say): the lane is Unloaded, out of
@@ -4352,6 +4373,7 @@ class afcBMCU(afcUnit):
 
         :param conn: the link
         :param cur_lane: the lane, with its channel present
+        :param gcmd: command context AFC runs scripts and reports errors through
         """
         channel = self._channel(cur_lane)
         extruder = cur_lane.extruder_obj
@@ -4364,7 +4386,7 @@ class afcBMCU(afcUnit):
             except BMCUError as e:
                 self.logger.debug(f"BMCU {self.name}: status refresh failed: {e}")
         # The channel no longer follows, so lane_tool_unloaded only drops the hub signal.
-        cur_lane.set_tool_unloaded(normal_toolchange=self.afc.current == cur_lane.name)
+        cur_lane.set_tool_unloaded(normal_toolchange=self.afc.current == cur_lane.name, gcmd=gcmd)
         cur_lane.status = AFCLaneState.LOADED
         cur_lane.loaded_to_hub = True
         self._set_hub_state(cur_lane)
@@ -4377,7 +4399,7 @@ class afcBMCU(afcUnit):
 
     # Toolhead load and unload
     def unit_load_lane(self, cur_lane: AFCLane, cur_extruder: AFCExtruder,
-                       gcmd: Optional[GCodeCommand] = None) -> bool:
+                       load_to_gears: bool = False, *, gcmd: AFCGcmd) -> bool:
         """
         Full toolhead load for a BMCU lane (AFC.load_sequence's unit_load_lane hook). Feeds
         with the BMCU until the toolhead sensor triggers, then on a Snapmaker U1 head runs
@@ -4388,13 +4410,22 @@ class afcBMCU(afcUnit):
 
         :param cur_lane: lane to load
         :param cur_extruder: extruder the lane loads into
-        :param gcmd: the command AFC is running, passed by AFC to every unit (unused)
+        :param load_to_gears: stop once the BMCU follows the extruder, without the tool_stn
+            move. A Snapmaker U1 head's load cannot stop there and is refused.
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return bool: True on a verified load, False on failure
         """
+        if (load_to_gears
+            and self._is_u1_head(cur_extruder)):
+            message = (f"{cur_lane.name}: a BMCU load into a Snapmaker U1 head cannot stop at the "
+                       "extruder gears.")
+            self.afc.error.AFC_error(message, pause=self.afc.function.in_print(), gcmd=gcmd)
+            return False
         self._parked_swap_wait_ended(self._channel(cur_lane),
                                      f"the stock load of {cur_lane.name}")
         with self._operation():
-            if not self._load_inner(cur_lane, cur_extruder):
+            if not self._load_inner(cur_lane, cur_extruder, load_to_gears=load_to_gears,
+                                    gcmd=gcmd):
                 return False
         self._clear_records(cur_lane)
         cur_lane.status = AFCLaneState.TOOL_LOADED
@@ -4421,7 +4452,8 @@ class afcBMCU(afcUnit):
         """
         return cur_extruder.filament_sensor_name is not None
 
-    def _load_inner(self, cur_lane: AFCLane, cur_extruder: AFCExtruder) -> bool:
+    def _load_inner(self, cur_lane: AFCLane, cur_extruder: AFCExtruder,
+                    load_to_gears: bool = False, *, gcmd: AFCGcmd) -> bool:
         """
         Load transport: BMCU feed to the toolhead sensor (or to contact without one), then
         the U1 head load, or the follower on and tool_stn into the nozzle.
@@ -4434,6 +4466,8 @@ class afcBMCU(afcUnit):
 
         :param cur_lane: lane to load
         :param cur_extruder: extruder the lane loads into
+        :param load_to_gears: stop once the BMCU follows the extruder, without the tool_stn move
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return bool: True once the filament is in the toolhead; False on any failure
             (reported through handle_lane_failure)
         """
@@ -4441,27 +4475,28 @@ class afcBMCU(afcUnit):
         conn = self._connected()
         if conn is None:
             afc.error.handle_lane_failure(cur_lane, f"BMCU not connected ({self.serial_port})",
-                                          pause=afc.function.in_print())
+                                          pause=afc.function.in_print(), gcmd=gcmd)
             return False
         channel = self._channel(cur_lane)
         if not conn.channel_calibrated(channel):
             afc.error.handle_lane_failure(
                 cur_lane, f"BMCU channel {channel + 1} buffer is not calibrated, run "
                 f"AFC_BMCU_CALIBRATE_BUFFER UNIT={self.name} LANE={cur_lane.name} first",
-                pause=afc.function.in_print())
+                pause=afc.function.in_print(), gcmd=gcmd)
             return False
         if not conn.channel_present(channel):
             afc.error.handle_lane_failure(cur_lane, f"no filament in BMCU channel {channel + 1}",
-                                          pause=afc.function.in_print())
+                                          pause=afc.function.in_print(), gcmd=gcmd)
             return False
         # A head a parked lane swap fed and did not finish: another lane's feed is pulled
         # back first, this lane's own is the start of this load.
-        if not self._parked_swap_clear_others(conn, cur_lane, cur_extruder, channel):
+        if not self._parked_swap_clear_others(conn, cur_lane, cur_extruder, channel, gcmd=gcmd):
             return False
         record = self._parked_swap_prestaged.pop(channel, None)
         if record is not None:
             if self._parked_swap_at_head(cur_lane, cur_extruder, record):
-                return self._load_follow(conn, cur_lane, cur_extruder, channel, record)
+                return self._load_follow(conn, cur_lane, cur_extruder, channel, record,
+                                         load_to_gears=load_to_gears, gcmd=gcmd)
             if record["engaged"]:
                 # The rest is fed as any load: the channel is taken back from the follower.
                 with contextlib.suppress(BMCUError):
@@ -4471,20 +4506,22 @@ class afcBMCU(afcUnit):
             and cur_lane.get_toolhead_pre_sensor_state()):
             where = self._strand_state(conn, cur_lane, cur_extruder)
             if where is not None:
-                return self._carry_forward(conn, cur_lane, cur_extruder, channel, where)
-            if not self._clear_head_sensor(conn, cur_lane, cur_extruder):
+                return self._carry_forward(conn, cur_lane, cur_extruder, channel, where,
+                                           load_to_gears=load_to_gears, gcmd=gcmd)
+            if not self._clear_head_sensor(conn, cur_lane, cur_extruder, gcmd=gcmd):
                 return False
-        if not self._clear_shared_path(conn, cur_lane):
+        if not self._clear_shared_path(conn, cur_lane, gcmd=gcmd):
             return False
         # A route to this head still LOADED that no record explains (a parked swap's feed
         # left before a restart) is refused, as BMCU-Klipper refuses it.
-        if not self._require_exclusive_route(conn, cur_lane, cur_extruder, channel):
+        if not self._require_exclusive_route(conn, cur_lane, cur_extruder, channel, gcmd=gcmd):
             return False
         u1_head = self._is_u1_head(cur_extruder)
         if u1_head:
             refusal = self._u1_prepare_head(cur_lane, cur_extruder)
             if refusal is not None:
-                afc.error.handle_lane_failure(cur_lane, refusal, pause=afc.function.in_print())
+                afc.error.handle_lane_failure(cur_lane, refusal, pause=afc.function.in_print(),
+                                              gcmd=gcmd)
                 return False
 
         budget = self._head_feed_budget(cur_lane)
@@ -4500,7 +4537,7 @@ class afcBMCU(afcUnit):
             result = self._feed_to_head(conn, cur_lane, channel, budget, interrupt, u1_head)
         except (BMCUError, ValueError) as e:
             afc.error.handle_lane_failure(cur_lane, f"BMCU feed failed for {cur_lane.name}: {e}",
-                                          pause=afc.function.in_print())
+                                          pause=afc.function.in_print(), gcmd=gcmd)
             return False
 
         fed = result["measured_mm"]
@@ -4509,22 +4546,25 @@ class afcBMCU(afcUnit):
             if not reached:
                 self._record_short_feed(cur_lane, result)
                 afc.error.handle_lane_failure(cur_lane, self._not_at_head_text(cur_lane, result),
-                                              pause=afc.function.in_print())
+                                              pause=afc.function.in_print(), gcmd=gcmd)
                 return False
         elif not result["ok"]:
             message = (f"BMCU feed for {cur_lane.name} stopped: {result['reason']} after "
                        f"{fed:.0f}mm without meeting the extruder")
-            afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print())
+            afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print(),
+                                          gcmd=gcmd)
             return False
         self._log_delta(f"BMCU load: fed {fed:.0f}mm to the toolhead")
 
         self._set_strand(cur_lane, "at_head")
         cur_lane.loaded_to_hub = True
         return self._load_from_head(conn, cur_lane, cur_extruder, channel,
-                                    feed=f"arrival {result['reason']} {fed:.0f}mm")
+                                    feed=f"arrival {result['reason']} {fed:.0f}mm",
+                                    load_to_gears=load_to_gears, gcmd=gcmd)
 
     def _load_follow(self, conn: BMCUConnection, cur_lane: AFCLane, cur_extruder: AFCExtruder,
-                     channel: int, prestage: Optional[Dict[str, Any]] = None) -> bool:
+                     channel: int, prestage: Optional[Dict[str, Any]] = None,
+                     load_to_gears: bool = False, *, gcmd: AFCGcmd) -> bool:
         """
         The end of a load, with the filament at the toolhead: mark the channel loaded, set
         the BMCU following the extruder and advance tool_stn into the nozzle. A lane a
@@ -4536,6 +4576,8 @@ class afcBMCU(afcUnit):
         :param cur_extruder: extruder the lane loads into
         :param channel: the lane's channel
         :param prestage: the lane's parked swap prestage record, None for a plain load
+        :param load_to_gears: stop once the BMCU follows the extruder, without the tool_stn move
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return bool: True once the filament is in the toolhead; False on failure (reported
             through handle_lane_failure)
         """
@@ -4556,14 +4598,15 @@ class afcBMCU(afcUnit):
             except BMCUError as e:
                 afc.error.handle_lane_failure(cur_lane, f"BMCU could not start following the "
                                               f"extruder for {cur_lane.name}: {e}",
-                                              pause=afc.function.in_print())
+                                              pause=afc.function.in_print(), gcmd=gcmd)
                 return False
 
         tool_stn = max((cur_extruder.tool_stn or 0) - gripped, 0)
         if gripped > 0:
             self.logger.info(f"BMCU load: {cur_lane.name} is already {gripped:.0f}mm into the "
                              "gears from a parked lane swap, advancing that much less")
-        if tool_stn > 0:
+        if (tool_stn > 0
+            and not load_to_gears):
             self.logger.info(f"BMCU load: advancing tool_stn {tool_stn:.0f}mm to nozzle for "
                              f"{cur_lane.name}")
             cur_lane.activate_toolhead_extruder()
@@ -4574,7 +4617,7 @@ class afcBMCU(afcUnit):
         return True
 
     def _require_exclusive_route(self, conn: BMCUConnection, cur_lane: AFCLane,
-                                 cur_extruder: AFCExtruder, channel: int) -> bool:
+                                 cur_extruder: AFCExtruder, channel: int, *, gcmd: AFCGcmd) -> bool:
         """
         Refuse a load while another channel's route to the same head reads LOADED, as
         BMCU-Klipper's _require_exclusive_endpoint_route does with
@@ -4587,6 +4630,7 @@ class afcBMCU(afcUnit):
         :param cur_lane: lane about to load
         :param cur_extruder: extruder it loads into
         :param channel: its channel
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return bool: True when no other route to the head reads LOADED; False on a refusal
             (reported through handle_lane_failure)
         """
@@ -4612,7 +4656,7 @@ class afcBMCU(afcUnit):
                         f"from where it is), or eject it with LANE_UNLOAD LANE={other.name}.")
         if afc.function.in_print():
             message += "\nOnce cleared, click resume to continue printing"
-        afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print())
+        afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print(), gcmd=gcmd)
         return False
 
     def _head_feed_budget(self, cur_lane: AFCLane) -> float:
@@ -4817,7 +4861,8 @@ class afcBMCU(afcUnit):
 
     def _load_from_head(self, conn: BMCUConnection, cur_lane: AFCLane,
                         cur_extruder: AFCExtruder, channel: int,
-                        feed: str = "none") -> bool:
+                        feed: str = "none", load_to_gears: bool = False, *,
+                        gcmd: AFCGcmd) -> bool:
         """
         The load from the toolhead sensor on: on a U1 head BMCU-Klipper's load into the nozzle
         with its coil check, elsewhere the follower on and tool_stn into the nozzle.
@@ -4827,6 +4872,8 @@ class afcBMCU(afcUnit):
         :param cur_extruder: extruder the lane loads into
         :param channel: 0-based channel
         :param feed: what the feed that brought the tip here reported, for the coil log
+        :param load_to_gears: stop once the BMCU follows the extruder, without the tool_stn move
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return bool: True once the filament is in the toolhead; False on any failure
             (reported through handle_lane_failure)
         """
@@ -4837,7 +4884,8 @@ class afcBMCU(afcUnit):
             if failure is not None:
                 with contextlib.suppress(BMCUError):
                     conn.stop_channel(channel)
-                afc.error.handle_lane_failure(cur_lane, failure, pause=afc.function.in_print())
+                afc.error.handle_lane_failure(cur_lane, failure, pause=afc.function.in_print(),
+                                              gcmd=gcmd)
                 return False
             self._set_hub_state(cur_lane)
             self._log_delta("BMCU load transport complete")
@@ -4849,11 +4897,12 @@ class afcBMCU(afcUnit):
         except BMCUError as e:
             afc.error.handle_lane_failure(cur_lane, f"BMCU could not start following the "
                                           f"extruder for {cur_lane.name}: {e}",
-                                          pause=afc.function.in_print())
+                                          pause=afc.function.in_print(), gcmd=gcmd)
             return False
 
         tool_stn = cur_extruder.tool_stn or 0
-        if tool_stn > 0:
+        if (tool_stn > 0
+            and not load_to_gears):
             self.logger.info(f"BMCU load: advancing tool_stn {tool_stn:.0f}mm to nozzle for "
                              f"{cur_lane.name}")
             cur_lane.activate_toolhead_extruder()
@@ -5035,7 +5084,7 @@ class afcBMCU(afcUnit):
         return None
 
     def _clear_head_sensor(self, conn: BMCUConnection, cur_lane: AFCLane,
-                           cur_extruder: AFCExtruder) -> bool:
+                           cur_extruder: AFCExtruder, *, gcmd: AFCGcmd) -> bool:
         """
         The head sensor reads filament before a load and no record says whose it is. Unless
         the extruder's gears may hold it (_tool_holders, a parked swap's leftover), each lane
@@ -5047,6 +5096,7 @@ class afcBMCU(afcUnit):
         :param conn: the link
         :param cur_lane: lane about to load
         :param cur_extruder: its extruder
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return bool: True when the load can go on with the BMCU feed; False on a refusal
             (reported through handle_lane_failure)
         """
@@ -5095,7 +5145,7 @@ class afcBMCU(afcUnit):
                 message = failure
         if afc.function.in_print():
             message += "\nOnce cleared, click resume to continue printing"
-        afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print())
+        afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print(), gcmd=gcmd)
         return False
 
     def _strand_state(self, conn: BMCUConnection, cur_lane: AFCLane,
@@ -5158,7 +5208,8 @@ class afcBMCU(afcUnit):
                    for lane in self.lanes.values())
 
     def _carry_forward(self, conn: BMCUConnection, cur_lane: AFCLane,
-                       cur_extruder: AFCExtruder, channel: int, where: str) -> bool:
+                       cur_extruder: AFCExtruder, channel: int, where: str,
+                       load_to_gears: bool = False, *, gcmd: AFCGcmd) -> bool:
         """
         Carry a load on from the lane's own strand at the head sensor, without the BMCU
         feed. From the nozzle there is no push and no coil check either (a new baseline would
@@ -5170,6 +5221,8 @@ class afcBMCU(afcUnit):
         :param cur_extruder: its extruder
         :param channel: 0-based channel
         :param where: "in_tool" or "at_head" (see _strand_state)
+        :param load_to_gears: stop once the BMCU follows the extruder, without the tool_stn move
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return bool: True once the filament is in the toolhead; False on any failure
             (reported through handle_lane_failure)
         """
@@ -5177,13 +5230,15 @@ class afcBMCU(afcUnit):
         if self._is_u1_head(cur_extruder):
             refusal = self._u1_prepare_head(cur_lane, cur_extruder)
             if refusal is not None:
-                afc.error.handle_lane_failure(cur_lane, refusal, pause=afc.function.in_print())
+                afc.error.handle_lane_failure(cur_lane, refusal, pause=afc.function.in_print(),
+                                              gcmd=gcmd)
                 return False
         if where == "at_head":
             self._console(f"{cur_lane.name} is already at the head sensor of "
                           f"{cur_extruder.name}; carrying on from the head")
             cur_lane.loaded_to_hub = True
-            return self._load_from_head(conn, cur_lane, cur_extruder, channel)
+            return self._load_from_head(conn, cur_lane, cur_extruder, channel,
+                                        load_to_gears=load_to_gears, gcmd=gcmd)
         try:
             conn.mark_loaded(channel)
             conn.set_motion(channel, MOTION_ON_USE)
@@ -5191,7 +5246,7 @@ class afcBMCU(afcUnit):
         except BMCUError as e:
             afc.error.handle_lane_failure(cur_lane, f"BMCU could not start following the "
                                           f"extruder for {cur_lane.name}: {e}",
-                                          pause=afc.function.in_print())
+                                          pause=afc.function.in_print(), gcmd=gcmd)
             return False
         cur_lane.loaded_to_hub = True
         self._set_hub_state(cur_lane)
@@ -5649,7 +5704,7 @@ class afcBMCU(afcUnit):
                     and (lane.name in self._unretracted
                          or lane.name in self._at_head))]
 
-    def _clear_shared_path(self, conn: BMCUConnection, cur_lane: AFCLane) -> bool:
+    def _clear_shared_path(self, conn: BMCUConnection, cur_lane: AFCLane, *, gcmd: AFCGcmd) -> bool:
         """
         Before a load, deal with another lane's tip in the shared path. With
         rewind_on_unload on or lane_change_retract set to unit the BMCU retracts it first.
@@ -5657,6 +5712,7 @@ class afcBMCU(afcUnit):
 
         :param conn: the link
         :param cur_lane: lane about to load
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return bool: True when the path is free; False when the load must stop (reported
             through handle_lane_failure or AFC_error)
         """
@@ -5670,7 +5726,7 @@ class afcBMCU(afcUnit):
                 message = self._retract_lane(conn, lane)
                 if message is not None:
                     afc.error.handle_lane_failure(cur_lane, message,
-                                                  pause=afc.function.in_print())
+                                                  pause=afc.function.in_print(), gcmd=gcmd)
                     return False
             # The routes as the retracts left them, for the exclusive-route check after this.
             try:
@@ -5684,9 +5740,9 @@ class afcBMCU(afcUnit):
         message = (f"BMCU {self.name}: tip past the merger of {names}, retract before "
                    f"loading {cur_lane.name} (see the prompt)")
         if afc.function.in_print():
-            afc.error.handle_lane_failure(cur_lane, message, pause=True)
+            afc.error.handle_lane_failure(cur_lane, message, pause=True, gcmd=gcmd)
         else:
-            afc.error.AFC_error(message, pause=False)
+            afc.error.AFC_error(message, pause=False, gcmd=gcmd)
         return False
 
     def _prompt_lane_change(self, cur_lane: AFCLane, blockers: List[AFCLane]) -> None:
@@ -6302,7 +6358,7 @@ class afcBMCU(afcUnit):
                 f"and the coil check again, or SET_LANE_LOADED LANE={name} if it is loaded.")
 
     def unit_unload_lane(self, cur_lane: AFCLane, cur_extruder: AFCExtruder,
-                         gcmd: Optional[GCodeCommand] = None) -> bool:
+                         gcmd: AFCGcmd) -> bool:
         """
         Full toolhead unload for a BMCU lane (AFC.unload_sequence's unit_unload_lane hook).
         Runs the shared toolhead phase (quick pull, buffer, sync, cut or tip form) with the
@@ -6312,7 +6368,7 @@ class afcBMCU(afcUnit):
 
         :param cur_lane: lane to unload
         :param cur_extruder: extruder the lane is synced to on entry
-        :param gcmd: the command AFC is running, passed by AFC to every unit (unused)
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return bool: True on success, False on failure
         """
         afc = self.afc
@@ -6322,13 +6378,13 @@ class afcBMCU(afcUnit):
         with self._operation():
             afc.move_e_pos(-2, cur_extruder.tool_unload_speed, "Quick Pull", wait_tool=False)
             cur_lane.disable_buffer()
-            cur_lane.sync_to_extruder()
-            cur_lane.select_lane()
-            if not self._unload_inner(cur_lane, cur_extruder):
+            cur_lane.sync_to_extruder(gcmd=gcmd)
+            cur_lane.select_lane(gcmd=gcmd)
+            if not self._unload_inner(cur_lane, cur_extruder, gcmd=gcmd):
                 return False
         if afc.post_unload_macro is not None:
             self.gcode.run_script_from_command(afc.post_unload_macro)
-        cur_lane.set_tool_unloaded(normal_toolchange=True)
+        cur_lane.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd)
         cur_lane.status = AFCLaneState.NONE
         self._set_hub_state(cur_lane)
         afc.save_vars()
@@ -6356,7 +6412,7 @@ class afcBMCU(afcUnit):
             return 2000.0
         return max(length, 10.0)
 
-    def _unload_inner(self, cur_lane: AFCLane, cur_extruder: AFCExtruder) -> bool:
+    def _unload_inner(self, cur_lane: AFCLane, cur_extruder: AFCExtruder, *, gcmd: AFCGcmd) -> bool:
         """
         Unload transport, from the tip form to the filament out of the head. On a Snapmaker
         U1 head whose sensor still reads filament after the tip form, the BMCU and the
@@ -6368,6 +6424,7 @@ class afcBMCU(afcUnit):
 
         :param cur_lane: lane to unload
         :param cur_extruder: extruder the lane is synced to
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return bool: True once the filament is out of the head (and, with rewind_on_unload,
             behind the merger); False on failure (reported through handle_lane_failure)
         """
@@ -6377,7 +6434,7 @@ class afcBMCU(afcUnit):
         conn = self._connected()
         if conn is None:
             afc.error.handle_lane_failure(cur_lane, f"BMCU not connected ({self.serial_port})",
-                                          pause=afc.function.in_print())
+                                          pause=afc.function.in_print(), gcmd=gcmd)
             return False
         channel = self._channel(cur_lane)
         # An unload ends whatever a parked swap had left of this lane at the head.
@@ -6396,7 +6453,8 @@ class afcBMCU(afcUnit):
         if u1_head:
             message = self._u1_prepare_head(cur_lane, cur_extruder)
             if message is not None:
-                afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print())
+                afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print(),
+                                              gcmd=gcmd)
                 return False
 
         try:
@@ -6405,12 +6463,13 @@ class afcBMCU(afcUnit):
             conn.set_motion(channel, MOTION_BEFORE_PULL_BACK)
         except BMCUError as e:
             afc.error.handle_lane_failure(cur_lane, f"BMCU could not prepare the unload for "
-                                          f"{cur_lane.name}: {e}", pause=afc.function.in_print())
+                                          f"{cur_lane.name}: {e}", pause=afc.function.in_print(),
+                                          gcmd=gcmd)
             return False
         afc.reactor.pause(afc.reactor.monotonic() + 0.2)
-        afc.do_tool_cut_tip_form(cur_lane, cur_extruder)
+        afc.do_tool_cut_tip_form(cur_lane, cur_extruder, gcmd=gcmd)
 
-        cur_lane.unsync_to_extruder()
+        cur_lane.unsync_to_extruder(gcmd=gcmd)
         head_cleared = True
         if u1_head:
             head_cleared = not cur_lane.get_toolhead_pre_sensor_state()
@@ -6425,7 +6484,8 @@ class afcBMCU(afcUnit):
                 and self.u1_park_on_unload):
                 message = self._park_head(cur_extruder)
             if message is not None:
-                afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print())
+                afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print(),
+                                              gcmd=gcmd)
                 return False
         else:
             if cur_extruder.tool_stn_unload > 0:
@@ -6435,7 +6495,7 @@ class afcBMCU(afcUnit):
                                wait_tool=True)
                 afc.function.log_toolhead_pos("BMCU STN unload after ")
 
-            if not self._clear_toolhead_sensor(cur_lane, cur_extruder):
+            if not self._clear_toolhead_sensor(cur_lane, cur_extruder, gcmd=gcmd):
                 return False
 
         self._note_unload_travel(conn, cur_extruder, channel, start_m)
@@ -6449,7 +6509,7 @@ class afcBMCU(afcUnit):
             except BMCUError as e:
                 afc.error.handle_lane_failure(cur_lane, f"BMCU pull-back failed for "
                                               f"{cur_lane.name}: {e}",
-                                              pause=afc.function.in_print())
+                                              pause=afc.function.in_print(), gcmd=gcmd)
                 return False
             rewound = True
             where = "behind the merger" if staged else "to the switch"
@@ -6466,12 +6526,13 @@ class afcBMCU(afcUnit):
                     cur_lane, f"filament of {cur_lane.name} did not return to BMCU channel "
                     f"{channel + 1} after a {pulled['encoder_mm']:.0f}mm pull-back, check "
                     "whether it is stuck in the tube or has left the BMCU",
-                    pause=afc.function.in_print())
+                    pause=afc.function.in_print(), gcmd=gcmd)
                 return False
         if u1_head:
             message = self._u1_finish_unload(conn, cur_lane, cur_extruder, channel, rewound)
             if message is not None:
-                afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print())
+                afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print(),
+                                              gcmd=gcmd)
                 return False
         else:
             # Without a rewind the strand stays in the tube: the route stays occupied (LOADED,
@@ -6496,16 +6557,18 @@ class afcBMCU(afcUnit):
             cur_lane.loaded_to_hub = True
             self._set_unretracted(cur_lane, True)
             self._log_delta("BMCU unload: rewind off, tip left just out of the head")
-        super().lane_tool_unloaded(cur_lane)
+        super().lane_tool_unloaded(cur_lane, gcmd=gcmd)
         return True
 
-    def _clear_toolhead_sensor(self, cur_lane: AFCLane, cur_extruder: AFCExtruder) -> bool:
+    def _clear_toolhead_sensor(self, cur_lane: AFCLane, cur_extruder: AFCExtruder,
+                               *, gcmd: AFCGcmd) -> bool:
         """
         After the extruder's retract the toolhead sensor must read clear; filament still
         detected there is a failed unload. A few extra short retracts are tried first.
 
         :param cur_lane: lane being unloaded
         :param cur_extruder: its extruder
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return bool: True when the sensor reads clear or there is no sensor
         """
         if not self._has_toolhead_sensor(cur_lane):
@@ -6519,7 +6582,8 @@ class afcBMCU(afcUnit):
                            f"after retracting tool_stn_unload ({cur_extruder.tool_stn_unload:.0f}"
                            f"mm) and {tries} extra moves, the unload failed. Check the "
                            "toolhead for a jam before resuming.")
-                afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print())
+                afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print(),
+                                              gcmd=gcmd)
                 return False
             tries += 1
             self.logger.info(f"BMCU unload: toolhead sensor still triggered for {cur_lane.name}, "
@@ -6782,7 +6846,8 @@ class afcBMCU(afcUnit):
         return self._parked_swap_pre_tip_steps(cur_lane, False)
 
     def parked_swap_clear_head(self, cur_lane: AFCLane,
-                               cur_extruder: AFCExtruder) -> Optional[Tuple[bool, str]]:
+                               cur_extruder: AFCExtruder,
+                               *, gcmd: AFCGcmd) -> Optional[Tuple[bool, str]]:
         """
         Parked swap, foreground, after the tip is formed: take the filament out of a U1
         head as this unit's own unload does (_unload_inner). When the head's sensor still
@@ -6793,6 +6858,7 @@ class afcBMCU(afcUnit):
 
         :param cur_lane: lane being released
         :param cur_extruder: the head it is loaded in
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return Optional[tuple]: None when the head is not a U1 head, so the parked swap
             makes AFC's own tool_stn_unload; (True, "") once the sensor reads clear;
             (False, reason) when the filament did not leave the head
@@ -6803,7 +6869,7 @@ class afcBMCU(afcUnit):
         if conn is None:
             return False, f"BMCU not connected ({self.serial_port})"
         channel = self._channel(cur_lane)
-        cur_lane.unsync_to_extruder()
+        cur_lane.unsync_to_extruder(gcmd=gcmd)
         head_cleared = not cur_lane.get_toolhead_pre_sensor_state()
         with contextlib.suppress(BMCUError):
             self._end_unload_follow(conn, channel)
@@ -7576,7 +7642,8 @@ class afcBMCU(afcUnit):
                 and conn.channel_motion(channel) == MOTION_ON_USE)
 
     def _parked_swap_clear_others(self, conn: BMCUConnection, cur_lane: AFCLane,
-                                  cur_extruder: AFCExtruder, channel: int) -> bool:
+                                  cur_extruder: AFCExtruder, channel: int,
+                                  *, gcmd: AFCGcmd) -> bool:
         """
         Before a stock load: clear every prestage another lane of this unit holds at the
         same head. A prestage that cannot be cleared fails the load.
@@ -7585,6 +7652,7 @@ class afcBMCU(afcUnit):
         :param cur_lane: lane about to load
         :param cur_extruder: extruder it loads into
         :param channel: its channel
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return bool: True when the head is free of other prestages; False on failure
             (reported through handle_lane_failure)
         """
@@ -7602,7 +7670,8 @@ class afcBMCU(afcUnit):
                            "after retracting the extruder if the lane is in its gears, then "
                            f"run AFC_BMCU_STOP UNIT={self.name} to forget the parked swap's "
                            "feed.")
-                afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print())
+                afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print(),
+                                              gcmd=gcmd)
                 return False
         return True
 
@@ -7970,7 +8039,7 @@ class afcBMCU(afcUnit):
         return {"accept": True, "point": point, "source": source, "reason": ""}
 
     def calibrate_lane(self, cur_lane: AFCLane, tol: float,
-                       gcmd: Optional[GCodeCommand] = None) -> Tuple[bool, str, float]:
+                       gcmd: GCodeCommand) -> Tuple[bool, str, float]:
         """
         Measure and save a lane's dist_hub, the mm from the BMCU to the merger (AFC's
         CALIBRATE_AFC LANE= on a BMCU lane). The tip is pulled back to the channel switch,
@@ -7983,7 +8052,7 @@ class afcBMCU(afcUnit):
 
         :param cur_lane: lane to calibrate
         :param tol: tolerance (unused)
-        :param gcmd: the command AFC is running, passed by AFC to every unit (unused)
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return tuple: (success, message, 0); the message `calibration_lane` when the user
             is asked
         """
@@ -8026,7 +8095,7 @@ class afcBMCU(afcUnit):
                     and self.afc.park_pre_load):
                     error_msg = ("Printer needs to be homed before calibrating dist_hub "
                                  "to the merger")
-                    if not self.afc.function.check_homed(error_msg):
+                    if not self.afc.function.check_homed(error_msg, gcmd=gcmd):
                         return False, error_msg, 0
                     self.afc.gcode.run_script_from_command(
                         f"AFC_SELECT_TOOL TOOL={extruder.name}")
@@ -8042,7 +8111,7 @@ class afcBMCU(afcUnit):
                     refusal = self._u1_prepare_head(cur_lane, extruder)
                     if refusal is not None:
                         return False, refusal, 0
-                return self._measure_dist_hub(conn, cur_lane, channel)
+                return self._measure_dist_hub(conn, cur_lane, channel, gcmd=gcmd)
             finally:
                 if selected:
                     self.afc.gcode.run_script_from_command("AFC_UNSELECT_TOOL")
@@ -8062,7 +8131,7 @@ class afcBMCU(afcUnit):
             return f"BMCU {self.name}: could not pull {cur_lane.name} back to its switch: {e}"
 
     def _measure_dist_hub(self, conn: BMCUConnection, cur_lane: AFCLane,
-                          channel: int) -> Tuple[bool, str, float]:
+                          channel: int, *, gcmd: AFCGcmd) -> Tuple[bool, str, float]:
         """
         calibrate_lane's measure: zero the tip at the channel switch, feed to the head sensor
         recording the buffer, read the merger from the trace, return the tip to the switch and
@@ -8071,6 +8140,7 @@ class afcBMCU(afcUnit):
         :param conn: the link
         :param cur_lane: lane to measure
         :param channel: the lane's channel
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return tuple: (success, message, 0)
         """
         name = cur_lane.name
@@ -8116,7 +8186,7 @@ class afcBMCU(afcUnit):
                                     route_mm if arrived else None)
         cal = self._save_dist_hub(cur_lane, verdict["point"], route_mm)
         self._measured_routes.pop(name, None)
-        self.prep_post_load(cur_lane, wait=False)
+        self.prep_post_load(cur_lane, wait=False, gcmd=gcmd)
         self._console(f"{name} dist_hub: {cal} mm (merger found by the buffer: "
                       f"{verdict['source']})")
         return True, f"{name} dist_hub {cal} mm", 0
@@ -8386,7 +8456,7 @@ class afcBMCU(afcUnit):
         self._console(message)
 
     def calibrate_bowden(self, cur_lane: AFCLane, dis: float, tol: float,
-                         gcmd: Optional[GCodeCommand] = None) -> Tuple[bool, str, float]:
+                         gcmd: GCodeCommand) -> Tuple[bool, str, float]:
         """
         Measure afc_bowden_length (merger to toolhead sensor) by feeding until the toolhead
         sensor triggers, then pull the filament back and save the length to the config. A
@@ -8396,7 +8466,7 @@ class afcBMCU(afcUnit):
         :param cur_lane: lane to calibrate
         :param dis: step size (unused; the BMCU feeds in one move)
         :param tol: tolerance (unused)
-        :param gcmd: the command AFC is running, passed by AFC to every unit (unused)
+        :param gcmd: command context AFC runs scripts and reports errors through
         :return tuple: (success, message, measured_distance)
         """
         conn = self._connected()
@@ -8863,7 +8933,7 @@ class afcBMCU(afcUnit):
                               "first")
             return
         if lane.tool_loaded:
-            lane.set_tool_unloaded()
+            lane.set_tool_unloaded(gcmd=gcmd)
         self._set_strand(lane, "at_head")
         lane.loaded_to_hub = True
         self._set_hub_state(lane)
@@ -8903,7 +8973,7 @@ class afcBMCU(afcUnit):
         conn = self._connected()
         if (conn is not None
             and conn.channel_present(self._channel(lane))):
-            self.prep_post_load(lane)
+            self.prep_post_load(lane, gcmd=gcmd)
         self._console(f"{lane.name} dist_hub: {cal} mm (set by hand)")
 
     cmd_AFC_BMCU_STOP_help = "Stop every BMCU channel and clear its errors"

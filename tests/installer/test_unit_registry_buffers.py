@@ -64,7 +64,7 @@ class TestBuildBufferConfig:
 
     def test_compensator_embeds_the_adc_pin_and_its_calibrated_adc_range(self) -> None:
         text = build_buffer_config("Compensator", "Buf", adc_pin="U:PSF")
-        assert text.startswith("[AFC_buffer Buf]\ntype: FPS_PSF\nadc_pin: U:PSF\n")
+        assert text.startswith("[AFC_buffer Buf]\ntype: COMP\nadc_pin: U:PSF\n")
         assert "reversed: true  #Test slide by hand" in text
         assert text.endswith("adc_min_val: 0.0\nadc_max_val: 1.0")
 
@@ -78,6 +78,29 @@ class TestBuildBufferConfig:
 
 
 class TestQueryPins:
+    @pytest.mark.parametrize("advance,trailing,expected", [
+        ("^U:TH1", "^U:TH2", ("^U:TH1", "^U:TH2")),
+        ("^U:TH1", "", ("^U:TH1", "^U:TN_TRL")),
+        ("", "^U:TH2", ("^U:TN_ADV", "^U:TH2")),
+    ])
+    def test_board_pin_defaults_override_each_pin_independently(
+        self, advance: str, trailing: str, expected: Tuple[str, str]
+    ) -> None:
+        console, prompter = RecordingConsole(), ScriptedPrompter(["", ""])
+        assert query_tn_pins(console, prompter, "TN", "U", advance, trailing) == expected
+        adv, trl = expected
+        assert prompter.prompts == [
+            f"  Enter the advance pin (default: {adv}): ",
+            f"  Enter the trailing pin (default: {trl}): ",
+        ]
+        assert console.messages == [
+            ("INFO", "\nPlease enter the pin numbers for the TurtleNeck buffer 'TN':"),
+            ("INFO", "(Leave blank to use the default values)"),
+            ("INFO", "Ensure you use a pull-up '^' if you are using a AFC end stop pin."),
+            ("INFO", f"(Default: {adv})"), ("INFO", f"(Default: {trl})"),
+            ("INFO", f"Set TN Advance pin: {adv}"), ("INFO", f"Set TN Trailing pin: {trl}"),
+        ]
+
     def test_turtleneck_defaults_use_the_unit_name_and_explain_them(self) -> None:
         console, prompter = RecordingConsole(), ScriptedPrompter(["", ""])
         pins = query_tn_pins(console, prompter, "TN", "Bob_2")
@@ -139,6 +162,21 @@ class TestQueryPins:
         assert query_fps_pin(RecordingConsole(), ScriptedPrompter(["PB3"]), "F", "U") == "PB3"
         with pytest.raises(InstallerExit):
             query_fps_pin(RecordingConsole(), ScriptedPrompter([]), "F", "U")
+
+    @pytest.mark.parametrize("given,answers,expected", [
+        (("A", "T"), [], ("A", "T")),
+        (("A", ""), ["x"], ("A", "x")),
+        (("", "T"), ["y"], ("y", "T")),
+    ])
+    def test_given_tn_pins_are_not_asked_for(self, given, answers, expected) -> None:
+        console, prompter = RecordingConsole(), ScriptedPrompter(answers)
+        assert query_tn_pins(console, prompter, "TN", "U", "", "", *given) == expected
+        assert len(prompter.prompts) == len(answers)
+
+    def test_given_fps_pin_is_not_asked_for(self) -> None:
+        console, prompter = RecordingConsole(), ScriptedPrompter([])
+        assert query_fps_pin(console, prompter, "FPS_PSF", "U", "", "P1") == "P1"
+        assert prompter.prompts == []
 
 
 class TestAppendBufferConfig:
@@ -247,13 +285,13 @@ TYPES = [u.display_name for u in UNIT_TYPES]
 
 
 def installed(  # type: ignore[no-untyped-def]
-    tree: PrinterTree, itype: str, name: str = "Turtle_1"
+    tree: PrinterTree, itype: str, name: str = "Turtle_1", board: str = "EBB"
 ):
     """A first install of a unit type into the fake tree; returns ctx, unit and selection."""
     ctx = make_ctx(tree)
     unit = unit_for(itype)
     assert unit is not None
-    sel = UnitSelection(installation_type=itype, unit_name=name)
+    sel = UnitSelection(installation_type=itype, unit_name=name, emu_board_type=board)
     (ctx.afc_config_dir / "mcu").mkdir(parents=True)
     (ctx.afc_config_dir / "macros").mkdir()
     unit.copy_files(ctx, RecordingConsole(), ScriptedPrompter([]), sel)
@@ -320,15 +358,83 @@ class TestApplyUnitBuffer:
         block = build_buffer_config("Compensator", target.section_name, adc_pin="PA9")
         assert block in target.extruder_file.read_text()
 
-    def test_emu_defaults_the_adc_pin_to_its_first_lane(self, printer_tree: PrinterTree) -> None:
-        ctx, unit, sel = installed(printer_tree, "EMU", name="EMU_1")
+    @pytest.mark.parametrize("board,pin,alias", [
+        ("EBB", "EMU_1_lane1:TH", "TH=PA3,"),
+        ("SLB", "EMU_1_lane1:TH", "TH=PA3,"),
+        ("EMB_C", "EMU_1:TH1", "TH1=PB0,"),
+    ])
+    def test_emu_defaults_the_adc_pin_to_its_first_lane(
+        self, printer_tree: PrinterTree, board: str, pin: str, alias: str
+    ) -> None:
+        ctx, unit, sel = installed(printer_tree, "EMU", name="EMU_1", board=board)
         target = unit.buffer_target(ctx, sel)
         assert target is not None
-        apply_unit_buffer(ctx, RecordingConsole(), ScriptedPrompter([""]), sel, "FPS_PSF")
-        block = build_buffer_config(
-            "FPS_PSF", target.section_name, adc_pin=f"{target.unit_name}_lane1:TN"
-        )
-        assert block in target.extruder_file.read_text()
+        console, prompter = RecordingConsole(), ScriptedPrompter([""])
+        apply_unit_buffer(ctx, console, prompter, sel, "FPS_PSF")
+        text = target.extruder_file.read_text()
+        assert f"adc_pin: {pin}\n" in text
+        assert text.count("[AFC_buffer EMU_1_buffer]") == 1
+        assert alias in (ctx.afc_config_dir / "mcu" / "EMU_1.cfg").read_text()
+        assert prompter.prompts == [f"  Enter the ADC pin (default: {pin}): "]
+        assert console.messages == [
+            ("INFO", "\nPlease enter the ADC pin for the FPS/PSF buffer 'FPS_PSF':"),
+            ("INFO", "(Leave blank to use the default value)"),
+            ("INFO", "Proportional Sync-Feedback (PSF) sensor is wired to."),
+            ("INFO", f"(Default: {pin})"),
+            ("INFO", f"Set FPS_PSF ADC pin: {pin}"),
+        ]
+
+    @pytest.mark.parametrize("itype,board,advance,trailing", [
+        ("EMU", "EMB_C", "^Mine:TH1", "^Mine:TH2"),
+        ("EMU", "EBB", "^Mine:TN_ADV", "^Mine:TN_TRL"),
+        ("EMU", "SLB", "^Mine:TN_ADV", "^Mine:TN_TRL"),
+        ("BoxTurtle (4-Lane)", "EMB_C", "^Mine:TN_ADV", "^Mine:TN_TRL"),
+    ])
+    def test_emb_c_switch_defaults_apply_only_to_an_emb_c_emu(
+        self, printer_tree: PrinterTree, itype: str, board: str, advance: str, trailing: str
+    ) -> None:
+        ctx, unit, sel = installed(printer_tree, itype, name="Mine", board=board)
+        target = unit.buffer_target(ctx, sel)
+        assert target is not None
+        console, prompter = RecordingConsole(), ScriptedPrompter(["", ""])
+        apply_unit_buffer(ctx, console, prompter, sel, "TurtleNeck")
+        text = target.extruder_file.read_text()
+        assert f"advance_pin: {advance}" in text
+        assert f"trailing_pin: {trailing}" in text
+        assert text.count(f"[AFC_buffer {target.section_name}]") == 1
+        assert "\ntype: FPS_PSF\n" not in text
+        assert prompter.prompts == [
+            f"  Enter the advance pin (default: {advance}): ",
+            f"  Enter the trailing pin (default: {trailing}): ",
+        ]
+        assert console.messages == [
+            ("INFO", "\nPlease enter the pin numbers for the TurtleNeck buffer 'TN':"),
+            ("INFO", "(Leave blank to use the default values)"),
+            ("INFO", "Ensure you use a pull-up '^' if you are using a AFC end stop pin."),
+            ("INFO", f"(Default: {advance})"), ("INFO", f"(Default: {trailing})"),
+            ("INFO", f"Set TN Advance pin: {advance}"),
+            ("INFO", f"Set TN Trailing pin: {trailing}"),
+        ]
+
+    @pytest.mark.parametrize("buffer", ["FPS_PSF", "Compensator"])
+    def test_emb_c_keeps_a_typed_adc_pin(self, printer_tree: PrinterTree, buffer: str) -> None:
+        ctx, unit, sel = installed(printer_tree, "EMU", name="Mine", board="EMB_C")
+        target = unit.buffer_target(ctx, sel)
+        assert target is not None
+        console, prompter = RecordingConsole(), ScriptedPrompter(["Mine:TH2"])
+        apply_unit_buffer(ctx, console, prompter, sel, buffer)
+        text = target.extruder_file.read_text()
+        assert "adc_pin: Mine:TH2\n" in text
+        assert "adc_pin: Mine:TH1\n" not in text
+        assert text.count("[AFC_buffer Mine_buffer]") == 1
+        assert prompter.prompts == ["  Enter the ADC pin (default: Mine:TH1): "]
+        assert console.messages == [
+            ("INFO", f"\nPlease enter the ADC pin for the FPS/PSF buffer '{buffer}':"),
+            ("INFO", "(Leave blank to use the default value)"),
+            ("INFO", "Proportional Sync-Feedback (PSF) sensor is wired to."),
+            ("INFO", "(Default: Mine:TH1)"),
+            ("INFO", f"Set {buffer} ADC pin: Mine:TH2"),
+        ]
 
     def test_openams_defaults_the_adc_pin_to_the_fps_board(
         self, printer_tree: PrinterTree
@@ -375,6 +481,21 @@ class TestApplyUnitBuffer:
         text = target.extruder_file.read_text()
         assert f"[AFC_buffer {target.section_name}]" in text
         assert f"buffer: {target.section_name}" in text
+
+    @pytest.mark.parametrize("buffer,answers", [
+        ("TurtleNeck", {"advance-pin": "^ADV9", "trailing-pin": "^TRL9"}),
+        ("FPS_PSF", {"adc-pin": "ADC9"}),
+    ])
+    def test_pin_answers_are_written_without_asking(self, printer_tree, buffer, answers) -> None:
+        ctx = make_ctx(printer_tree)
+        ctx.answers = answers
+        target = write(ctx.afc_config_dir / "AFC_Turtle_1.cfg", "[AFC_BoxTurtle Turtle_1]\n")
+        prompter = ScriptedPrompter([])
+        sel = UnitSelection(installation_type="BoxTurtle (4-Lane)", unit_name="Turtle_1")
+        apply_unit_buffer(ctx, RecordingConsole(), prompter, sel, buffer)
+        assert prompter.prompts == []
+        for pin in answers.values():
+            assert pin in target.read_text()
 
 
 class TestApplySharedBuffer:
@@ -488,3 +609,9 @@ class TestPromptSharedBufferName:
             "'Gamma' is not one of the existing buffers.",
         ]
 
+    def test_a_given_name_is_returned_without_asking(self, printer_tree: PrinterTree) -> None:
+        ctx = self.ctx_with(printer_tree, ["TN"])
+        ctx.answers = {"share-buffer": "TN"}
+        chosen, console, prompter = self.ask(ctx, [])
+        assert chosen == "TN"
+        assert (prompter.prompts, console.messages) == ([], [])

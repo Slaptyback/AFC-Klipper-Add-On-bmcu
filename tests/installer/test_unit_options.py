@@ -3,10 +3,16 @@ from typing import List, Sequence
 
 import pytest
 
+from installer.cli import LONG_FLAGS
 from installer.platform_core.context import Context
 from installer.unit_registry.base import UnitType
 from installer.unit_registry.options import (
+    EMU_BOARD_TYPES,
+    EMU_EMB_C_LANE_OPTIONS,
+    EMU_LANE_OPTIONS,
     ChoiceOption,
+    EmuBoardOption,
+    EmuLaneOption,
     NameOption,
     UnitOption,
 )
@@ -37,6 +43,13 @@ class TestChoiceOption:
         sel = UnitSelection(htlf_board_type="b")
         assert self.option().value(sel) == "b"
 
+    def test_it_has_no_flag_unless_given_one(self) -> None:
+        assert self.option().flag == ""
+        assert ChoiceOption("Thing", "htlf_board_type", ("a",), flag="board").flag == "board"
+
+    def test_choices_for_is_every_choice(self) -> None:
+        assert self.option().choices_for(UnitSelection()) == ("a", "b", "c")
+
     def test_activate_steps_to_the_next_choice_and_reports_it(self, tmp_path: Path) -> None:
         sel = UnitSelection(htlf_board_type="a")
         assert activate(self.option(), tmp_path, sel) == "Thing: b"
@@ -66,6 +79,82 @@ class TestChoiceOption:
         assert activate(option, tmp_path, sel) == "Lanes: 1"
         assert sel.emu_num_lanes == 1
         assert isinstance(sel.emu_num_lanes, int)
+
+
+class TestEmuLaneOptionActivate:
+    @pytest.mark.parametrize("board,current,expected", [
+        ("EBB", 8, 1), ("SLB", 5, 6), ("EMB_C", 2, 3), ("EMB_C", 3, 4),
+        ("EMB_C", 4, 5), ("EMB_C", 5, 2), ("EMB_C", 1, 2), ("EMB_C", 8, 2),
+    ])
+    def test_cycles_only_supported_counts(
+        self, tmp_path: Path, board: str, current: int, expected: int
+    ) -> None:
+        option = EmuLaneOption("EMU Lane Count", "emu_num_lanes", EMU_LANE_OPTIONS, cast=int)
+        sel = UnitSelection(emu_board_type=board, emu_num_lanes=current)
+        assert activate(option, tmp_path, sel) == f"EMU Lane Count: {expected}"
+        assert sel.emu_num_lanes == expected
+        assert isinstance(sel.emu_num_lanes, int)
+        choices = {"EBB": EMU_LANE_OPTIONS, "SLB": EMU_LANE_OPTIONS,
+                   "EMB_C": EMU_EMB_C_LANE_OPTIONS}
+        assert option.choices == choices[board]
+
+    def test_reusing_the_option_after_a_board_change_restores_all_counts(
+        self, tmp_path: Path
+    ) -> None:
+        option = EmuLaneOption("EMU Lane Count", "emu_num_lanes", EMU_LANE_OPTIONS, cast=int)
+        sel = UnitSelection(emu_board_type="EMB_C", emu_num_lanes=5)
+        assert activate(option, tmp_path, sel) == "EMU Lane Count: 2"
+        assert sel.emu_num_lanes == 2
+        assert option.choices == EMU_EMB_C_LANE_OPTIONS
+        sel.emu_board_type = "SLB"
+        sel.emu_num_lanes = 5
+        assert activate(option, tmp_path, sel) == "EMU Lane Count: 6"
+        assert sel.emu_num_lanes == 6
+        assert option.choices == EMU_LANE_OPTIONS
+
+
+class TestEmuLaneOptionChoicesFor:
+    @pytest.mark.parametrize("board,expected", [
+        ("EBB", ("1", "2", "3", "4", "5", "6", "7", "8")),
+        ("SLB", ("1", "2", "3", "4", "5", "6", "7", "8")),
+        ("EMB_C", ("2", "3", "4", "5")),
+    ])
+    def test_counts_the_board_supports(self, board: str, expected: tuple) -> None:  # type: ignore
+        option = EmuLaneOption("EMU Lane Count", "emu_num_lanes", EMU_LANE_OPTIONS, cast=int)
+        assert option.choices_for(UnitSelection(emu_board_type=board)) == expected
+
+    def test_the_option_keeps_its_own_choices(self) -> None:
+        option = EmuLaneOption("EMU Lane Count", "emu_num_lanes", EMU_LANE_OPTIONS, cast=int)
+        option.choices_for(UnitSelection(emu_board_type="EMB_C"))
+        assert option.choices == EMU_LANE_OPTIONS
+
+
+class TestEmuBoardOptionActivate:
+    @pytest.mark.parametrize("additional", [False, True])
+    @pytest.mark.parametrize("current,lanes,board,expected_lanes,buffer,additional_buffer", [
+        ("EBB", 8, "SLB", 8, "TurtleNeck", "None"),
+        ("SLB", 1, "EMB_C", 2, "Unknown", "None"),
+        ("SLB", 2, "EMB_C", 2, "TurtleNeck", "TurtleNeck"),
+        ("SLB", 3, "EMB_C", 3, "FPS_PSF", "FPS_PSF"),
+        ("SLB", 4, "EMB_C", 4, "None", "None"),
+        ("SLB", 5, "EMB_C", 5, "TurtleNeckV2", "TurtleNeckV2"),
+        ("SLB", 8, "EMB_C", 5, "TurtleNeck", "None"),
+        ("EMB_C", 4, "EBB", 4, "TurtleNeck", "None"),
+    ])
+    def test_limits_emb_c_lanes_without_changing_buffer_choices(
+        self, tmp_path: Path, additional: bool, current: str, lanes: int, board: str,
+        expected_lanes: int, buffer: str, additional_buffer: str,
+    ) -> None:
+        option = EmuBoardOption("EMU Board Type", "emu_board_type", EMU_BOARD_TYPES)
+        sel = UnitSelection(emu_board_type=current, emu_num_lanes=lanes,
+                            is_additional_unit=additional, buffer_type=buffer,
+                            additional_buffer_type=additional_buffer)
+        assert activate(option, tmp_path, sel) == f"EMU Board Type: {board}"
+        assert sel.emu_board_type == board
+        assert sel.emu_num_lanes == expected_lanes
+        assert sel.buffer_type == buffer
+        assert sel.additional_buffer_type == additional_buffer
+        assert sel.is_additional_unit is additional
 
 
 class TestNameOption:
@@ -119,13 +208,70 @@ class TestUnitTypeDefaults:
 
         assert Plain().install_options() == []
         assert Plain().additional_options() == []
+        assert Plain().additional_message(None, UnitSelection()) is None  # type: ignore
 
     @pytest.mark.parametrize("unit", UNIT_TYPES, ids=[u.key for u in UNIT_TYPES])
     def test_buffer_selectable_and_ramming_wording(self, unit) -> None:  # type: ignore
-        no_choice = unit.key in ("ViViD", "OpenAMS")
+        no_choice = unit.key in ("ViViD", "OpenAMS", "CFS")
         assert unit.buffer_selectable is not no_choice
         expected = "an FPS Board" if unit.key == "OpenAMS" else "a TurtleNeck buffer"
         assert unit.ramming_hardware == expected
+
+
+class PlainUnit(UnitType):
+    display_name = "Plain"
+    key = "Plain"
+    additional_name_prefix = "Plain"
+
+    def copy_files(self, ctx, console, prompter, sel) -> None:  # type: ignore
+        pass
+
+    def install_options(self) -> List[UnitOption]:
+        return [
+            NameOption("Plain Name"),
+            ChoiceOption("Plain Size", "htlf_board_type", ("a", "b")),
+            ChoiceOption("Plain Board", "claymore_board_type", ("c",), flag="board"),
+        ]
+
+
+FLAG_ATTRS = {
+    "BoxTurtle_4Lane": {}, "BoxTurtle_8Lane": {}, "OpenAMS": {}, "ViViD": {}, "CFS": {},
+    "BMCU": {},
+    "NightOwl": {"board": "nightowl_board_type"},
+    "HTLF": {"board": "htlf_board_type"},
+    "Claymore": {"board": "claymore_board_type"},
+    "QuattroBox": {"board": "qb_board_type", "motor": "qb_motor_type"},
+    "EMU": {"board": "emu_board_type", "lanes": "emu_num_lanes"},
+    "ACE": {"ace-type": "ace_unit_type"},
+}
+
+
+class TestUnitTypeFlagOptions:
+    @pytest.mark.parametrize("key", FLAG_ATTRS)
+    def test_each_unit_declares_its_flags(self, key: str) -> None:
+        unit = next(item for item in UNIT_TYPES if item.key == key)
+        flags = {flag: option.attr for flag, option in unit.flag_options().items()}
+        assert flags == FLAG_ATTRS[key]
+
+    def test_only_choices_that_name_a_flag_count(self) -> None:
+        options = PlainUnit().flag_options()
+        assert list(options) == ["board"]
+        assert options["board"].attr == "claymore_board_type"
+
+    def test_every_unit_is_covered_above(self) -> None:
+        assert set(FLAG_ATTRS) == {unit.key for unit in UNIT_TYPES}
+
+    def test_every_declared_flag_is_in_the_flag_table(self) -> None:
+        table = {flag.name: flag for flag in LONG_FLAGS}
+        for unit in UNIT_TYPES:
+            for name in unit.flag_options():
+                assert name in table, (unit.key, name)
+                assert table[name].values is None, (unit.key, name)
+
+
+class TestUnitTypeAdditionalRefusal:
+    def test_a_unit_adds_another_by_default(self, tmp_path: Path) -> None:
+        assert PlainUnit().additional_refusal(make_ctx(tmp_path)) is None
 
 
 class TestQuattroBoxCycling:

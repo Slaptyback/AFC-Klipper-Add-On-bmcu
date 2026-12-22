@@ -14,10 +14,13 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from unittest.mock import MagicMock, patch, call
+from unittest.mock import ANY, MagicMock, patch, call
 import pytest
 
 from extras.AFC_prep import afcPrep
+
+# The command context the tests pass where the code only hands it on
+GCMD = MagicMock(name="gcmd")
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -130,7 +133,7 @@ class TestTd1Prep:
         prep.afc.td1_present = False
         prep.afc.function.get_current_lane_obj.return_value = None
         # Should not raise or try to iterate lanes
-        prep._td1_prep(overrall_status=True)
+        prep._td1_prep(overrall_status=True, gcmd=MagicMock())
 
     def test_td1_present_no_current_lane_no_error_captures_data(self):
         prep = _make_prep({"get_td1_data": True})
@@ -142,7 +145,7 @@ class TestTd1Prep:
         lane.prep_state = True
         lane.get_td1_data.return_value = (True, "data")
         prep.afc.lanes = {"lane1": lane}
-        prep._td1_prep(overrall_status=True)
+        prep._td1_prep(overrall_status=True, gcmd=MagicMock())
         lane.get_td1_data.assert_called()
 
     def test_td1_present_with_current_lane_skips_capture(self):
@@ -155,7 +158,7 @@ class TestTd1Prep:
         lane = MagicMock()
         lane.get_td1_data = MagicMock()
         prep.afc.lanes = {"lane1": lane}
-        prep._td1_prep(overrall_status=True)
+        prep._td1_prep(overrall_status=True, gcmd=MagicMock())
         lane.get_td1_data.assert_not_called()
 
     def test_overall_status_false_skips_capture(self):
@@ -166,12 +169,13 @@ class TestTd1Prep:
         lane = MagicMock()
         lane.get_td1_data = MagicMock()
         prep.afc.lanes = {"lane1": lane}
-        prep._td1_prep(overrall_status=False)
+        prep._td1_prep(overrall_status=False, gcmd=MagicMock())
         lane.get_td1_data.assert_not_called()
 
 
 class TestPrepRestoreFilamentInfo:
-    def _run_prep(self, lane_vars, spoolman=None, tmp_path=None, current_lane_obj=None):
+    def _run_prep(self, lane_vars, spoolman=None, tmp_path=None, current_lane_obj=None,
+                  filament_id="", snapmaker_printer=False):
         from tests.conftest import MockConfig, MockPrinter, MockAFC
 
         afc = MockAFC()
@@ -190,7 +194,7 @@ class TestPrepRestoreFilamentInfo:
         afc.spoolman = spoolman
         afc.tools = {}
         afc.buffers = {}
-        afc.snapmaker_printer = False
+        afc.snapmaker_printer = snapmaker_printer
         afc.current = "lane1"
         afc.bypass = MagicMock()
         afc.bypass.name = "bypass"
@@ -211,12 +215,18 @@ class TestPrepRestoreFilamentInfo:
         unit.lanes = _Lanes()
         unit.full_name = ["unit1"]
         unit.system_Test.return_value = True
+        # Fixed rather than left as a bare MagicMock, so the "Prepping lanes" and logo
+        # log messages are deterministic and assertable by tests that check the exact
+        # message list.
+        unit.type = "Box_Turtle"
+        unit.logo = "<logo>"
         lane = MagicMock()
         lane.name = "lane1"
         lane.unit = "unit1"
         lane.spool_id = None
         lane.spool_vendor = ""
         lane.filament_name = ""
+        lane.filament_id = filament_id
         lane.runout_lane = None
         lane.map = None
         lane.unit_obj = unit
@@ -225,7 +235,9 @@ class TestPrepRestoreFilamentInfo:
         afc.function.get_current_lane_obj.return_value = (
             lane if current_lane_obj is True else current_lane_obj)
 
-        prep.PREP(MagicMock())
+        gcmd = MagicMock()
+        afc._test_gcmd = gcmd
+        prep.PREP(gcmd)
         return lane, afc
 
     def test_restores_vendor_and_name_without_spoolman(self, tmp_path):
@@ -233,6 +245,21 @@ class TestPrepRestoreFilamentInfo:
                                "filament_name": "PolyTerra PLA"}, tmp_path=tmp_path)
         assert lane.spool_vendor == "Polymaker"
         assert lane.filament_name == "PolyTerra PLA"
+
+    def test_restores_multi_color_without_spoolman(self, tmp_path):
+        lane, _ = self._run_prep({"color": "#FFD700",
+                                  "multi_color_hexes": ["FFD700", "C0C0C0"],
+                                  "color_mode": "coaxial"}, tmp_path=tmp_path)
+        assert lane.color == "#FFD700"
+        assert lane.multi_color == ["FFD700", "C0C0C0"]
+        assert lane.color_mode == "coaxial"
+
+    def test_null_multi_color_values_restore_as_empty(self, tmp_path):
+        lane, _ = self._run_prep({"color": "#FFD700",
+                                  "multi_color_hexes": None,
+                                  "color_mode": None}, tmp_path=tmp_path)
+        assert lane.multi_color == []
+        assert lane.color_mode == ""
 
     def test_missing_keys_leave_vendor_and_name_unchanged(self, tmp_path):
         lane, _ = self._run_prep({"material": "PLA"}, tmp_path=tmp_path)
@@ -261,6 +288,7 @@ class TestPrepRestoreFilamentInfo:
         assert args == (lane, 5)
         assert kwargs["save_vars"] is False
         assert callable(kwargs["on_done"])
+        assert kwargs["gcmd"] is afc._test_gcmd
         assert (lane.spool_vendor, lane.filament_name) == ("Saved", "Saved name")
         assert (lane.material, lane.color, lane.weight) == ("PLA", "#3584E4", 53.7)
 
@@ -294,6 +322,23 @@ class TestPrepRestoreFilamentInfo:
         afc.spool.set_spoolID.assert_not_called()
         assert lane.spool_vendor == "Elegoo"
         assert lane.filament_name == "PLA"
+
+    def test_restores_filament_id_without_spoolman(self, tmp_path):
+        lane, _ = self._run_prep({"filament_id": "OFDSrzZ8"}, tmp_path=tmp_path)
+        assert lane.filament_id == "OFDSrzZ8"
+
+    def test_restores_filament_id_with_a_spoolman_spool(self, tmp_path):
+        """A saved filament_id is kept, since a Spoolman filament may carry none."""
+        lane, afc = self._run_prep({"spool_id": 5, "filament_id": "OFDSrzZ8"},
+                                   spoolman=MagicMock(), tmp_path=tmp_path)
+        afc.spool.set_spoolID.assert_called_once_with(lane, 5, save_vars=False, on_done=ANY,
+                                                      gcmd=afc._test_gcmd)
+        assert lane.filament_id == "OFDSrzZ8"
+
+    def test_missing_key_leaves_filament_id_unchanged(self, tmp_path):
+        lane, _ = self._run_prep({"filament_name": "PLA"}, tmp_path=tmp_path,
+                                 filament_id="OFDSrzZ8")
+        assert lane.filament_id == "OFDSrzZ8"
 
 
 class TestPrepWaitForSpoolman:
@@ -509,7 +554,7 @@ class TestPrepWaitsForSpoolDataBeforeUnits:
         assert order == ["wait", "system_Test"]
 
     def test_on_done_removes_the_lane_from_the_wait(self, tmp_path):
-        def _apply_now(cur_lane, spool_id, save_vars, on_done):
+        def _apply_now(cur_lane, spool_id, save_vars, on_done, gcmd):
             on_done()
 
         afc, order, seen = self._run_prep(tmp_path, MagicMock(), 5, _apply_now)
@@ -540,9 +585,9 @@ class TestPrepSelectCurrentLane(TestPrepRestoreFilamentInfo):
     happening as part of loading a lane", which is not what PREP is doing."""
 
     def test_select_lane_called_with_no_direction_flag(self, tmp_path):
-        lane, _ = self._run_prep({}, tmp_path=tmp_path, current_lane_obj=True)
+        lane, afc = self._run_prep({}, tmp_path=tmp_path, current_lane_obj=True)
 
-        lane.unit_obj.select_lane.assert_called_once_with(lane)
+        lane.unit_obj.select_lane.assert_called_once_with(lane, gcmd=afc._test_gcmd)
 
     def test_select_lane_not_called_when_no_current_lane(self, tmp_path):
         lane, _ = self._run_prep({}, tmp_path=tmp_path, current_lane_obj=None)
@@ -553,7 +598,8 @@ class TestPrepSelectCurrentLane(TestPrepRestoreFilamentInfo):
 class TestPrepRegistersTcmds:
     """PREP registers every mapped T(n), whatever a lane's check returned."""
 
-    def _run_prep(self, tmp_path, check_ok=True, assign_tcmd=True, lane_map=None):
+    def _run_prep(self, tmp_path, check_ok=True, assign_tcmd=True, lane_map=None,
+                  snapmaker=True):
         from tests.conftest import MockConfig, MockPrinter, MockAFC
 
         afc = MockAFC()
@@ -582,7 +628,8 @@ class TestPrepRegistersTcmds:
         afc.verify_macro_positions = MagicMock(return_value="")
         afc.function.get_current_lane_obj.return_value = None
         afc.function.TcmdAssign.side_effect = lambda lane: order.append("assign")
-        afc.spool.sync_snapmaker_slots.side_effect = lambda: order.append("sync")
+        afc.spool.snapmaker_sync_cb.side_effect = lambda: order.append("sync")
+        afc.snapmaker_printer = snapmaker
 
         lane = MagicMock()
         lane.name = "lane1"
@@ -635,7 +682,40 @@ class TestPrepRegistersTcmds:
         afc, lane, order = self._run_prep(tmp_path, assign_tcmd=False, lane_map=[])
         afc.function.TcmdAssign.assert_not_called()
 
-    def test_the_slots_are_written_after_every_prep(self, tmp_path):
+    def test_the_slots_are_written_after_every_prep_on_a_snapmaker(self, tmp_path):
         afc, lane, order = self._run_prep(tmp_path, assign_tcmd=False, lane_map=[])
-        afc.spool.sync_snapmaker_slots.assert_called_once_with()
+        afc.spool.snapmaker_sync_cb.assert_called_once_with()
         assert order == ["system_Test", "sync"]
+
+    def test_the_slots_are_not_written_on_another_printer(self, tmp_path):
+        afc, lane, order = self._run_prep(tmp_path, assign_tcmd=False, lane_map=[],
+                                          snapmaker=False)
+        afc.spool.snapmaker_sync_cb.assert_not_called()
+        assert order == ["system_Test"]
+
+
+class TestPrepSyncsExtruderMapTable:
+    """GH #824: PREP must push AFC's mapping into snapmaker's print_task_config
+    so the live extruder_map_table doesn't drift from AFC's own mapping."""
+
+    def _run_prep(self, *args, **kwargs):
+        return TestPrepRestoreFilamentInfo()._run_prep(*args, **kwargs)
+
+    def test_syncs_when_snapmaker_printer(self, tmp_path):
+        _, afc = self._run_prep({}, tmp_path=tmp_path, snapmaker_printer=True)
+        afc.spool.snapmaker_sync_cb.assert_called_once()
+        assert afc.logger.messages == [
+            ("info", "Snapmaker Printer Detected"),
+            ("info", "Box_Turtle unit1 Prepping lanes"),
+            ("raw", "<logo>"),
+            ("info", "Filament loaded in bypass, toolchanges deactivated"),
+        ]
+
+    def test_does_not_sync_when_not_snapmaker_printer(self, tmp_path):
+        _, afc = self._run_prep({}, tmp_path=tmp_path, snapmaker_printer=False)
+        afc.spool.snapmaker_sync_cb.assert_not_called()
+        assert afc.logger.messages == [
+            ("info", "Box_Turtle unit1 Prepping lanes"),
+            ("raw", "<logo>"),
+            ("info", "Filament loaded in bypass, toolchanges deactivated"),
+        ]
